@@ -9,7 +9,10 @@ const dbMocks = {
   deleteBroadcast: vi.fn(),
   getLineAccountById: vi.fn(),
 };
-vi.mock('@line-crm/db', () => dbMocks);
+vi.mock('@line-crm/db', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@line-crm/db')>(),
+  ...dbMocks,
+}));
 
 const { broadcasts } = await import('./broadcasts.js');
 
@@ -47,10 +50,10 @@ const row = {
   alt_text: null,
 };
 
-function setupApp() {
-  const app = new Hono<{ Bindings: { DB: D1Database } }>();
+function setupApp(db = {} as D1Database) {
+  const app = new Hono<{ Bindings: { DB: D1Database; LINE_CHANNEL_ACCESS_TOKEN: string } }>();
   app.use('*', async (c, next) => {
-    c.env = { DB: {} as D1Database };
+    c.env = { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default' };
     await next();
   });
   app.route('/', broadcasts);
@@ -63,6 +66,7 @@ beforeEach(() => {
 describe('POST /api/broadcasts idempotency', () => {
   test('creates with the idempotency key as the stable broadcast id', async () => {
     dbMocks.getBroadcastById.mockResolvedValueOnce(null);
+    dbMocks.getLineAccountById.mockResolvedValueOnce({ id: requestBody.lineAccountId });
     dbMocks.createBroadcast.mockResolvedValueOnce(row);
 
     const response = await setupApp().request('/api/broadcasts', {
@@ -72,6 +76,7 @@ describe('POST /api/broadcasts idempotency', () => {
     });
 
     expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({ data: { lineAccountId: requestBody.lineAccountId } });
     expect(dbMocks.createBroadcast).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       id: KEY,
       lineAccountId: 'account-1',
@@ -117,5 +122,94 @@ describe('POST /api/broadcasts idempotency', () => {
     expect(response.status).toBe(400);
     expect(dbMocks.getBroadcastById).not.toHaveBeenCalled();
     expect(dbMocks.createBroadcast).not.toHaveBeenCalled();
+  });
+});
+
+
+test.each(['unknown-account', '', 42])('rejects invalid sender %s before inserting a broadcast', async (lineAccountId) => {
+  dbMocks.getLineAccountById.mockResolvedValueOnce(null);
+  dbMocks.createBroadcast.mockResolvedValueOnce(row);
+
+  const response = await setupApp().request('/api/broadcasts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...requestBody, lineAccountId }),
+  });
+
+  expect(response.status).toBe(400);
+  expect(dbMocks.createBroadcast).not.toHaveBeenCalled();
+});
+
+describe('POST /api/broadcasts/:id/fetch-insight', () => {
+  function setupInsight(accountId: string | null, insight: {
+    line_request_id: string | null;
+    aggregation_unit: string | null;
+  }, registered = true) {
+    dbMocks.getBroadcastById.mockResolvedValueOnce({ ...row, status: 'sent', sent_at: row.scheduled_at });
+    const db = {
+      prepare: vi.fn((sql: string) => {
+        if (sql.includes('FROM line_accounts')) {
+          return { first: vi.fn().mockResolvedValue(registered ? { id: 'registered-account' } : null) };
+        }
+        return {
+          bind: vi.fn().mockReturnValue({
+            first: vi.fn().mockResolvedValue(sql.includes('FROM broadcasts')
+              ? { ...insight, line_account_id: accountId, target_type: row.target_type }
+              : null),
+            run: vi.fn().mockResolvedValue({}),
+          }),
+        };
+      }),
+    } as unknown as D1Database;
+    return setupApp(db);
+  }
+
+  const event = { line_request_id: 'request', aggregation_unit: null };
+  const unit = { line_request_id: null, aggregation_unit: 'unit' };
+  const path = '/api/broadcasts/example/fetch-insight';
+  const options = { method: 'POST' };
+
+  test.each([event, unit])('rejects insights for a deleted sender (%j)', async (insight) => {
+    dbMocks.getLineAccountById.mockResolvedValueOnce(null);
+    const fetch = vi.fn().mockRejectedValue(new Error('Unexpected LINE call'));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const response = await setupInsight(row.line_account_id, insight).request(path, options);
+      expect(response.status).toBe(400);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test('rejects unbound insights when a LINE account is registered', async () => {
+    const fetch = vi.fn().mockRejectedValue(new Error('Unexpected LINE call'));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const response = await setupInsight(null, event).request(path, options);
+      expect(response.status).toBe(400);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  test.each([
+    { accountId: 'account-1', registered: true, token: 'synthetic-account' },
+    { accountId: null, registered: false, token: 'synthetic-default' },
+  ])('uses the expected channel for historical insights (%j)', async ({ accountId, registered, token }) => {
+    dbMocks.getLineAccountById.mockResolvedValueOnce({ is_active: 0, channel_access_token: 'synthetic-account' });
+    const fetch = vi.fn().mockResolvedValue(Response.json({ overview: { delivered: 3 } }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const response = await setupInsight(accountId, event, registered).request(path, options);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ data: { delivered: 3 } });
+      expect(fetch).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: `Bearer ${token}` }),
+      }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

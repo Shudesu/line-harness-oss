@@ -13,7 +13,7 @@ import {
 import type { Broadcast as DbBroadcast, BroadcastMessageType, BroadcastTargetType } from '@line-crm/db';
 import { LineClient } from '@line-crm/line-sdk';
 import { processBroadcastSend, buildMessage, processQueuedBroadcasts } from '../services/broadcast.js';
-import { BroadcastSenderError, resolveBroadcastSender } from '../services/broadcast-sender.js';
+import { BroadcastSenderError, resolveBroadcastSender, resolveSingleBroadcastClient } from '../services/broadcast-sender.js';
 import { LinePlanQuotaError } from '../services/quota-alert.js';
 import {
   getQuotaUsage,
@@ -387,6 +387,15 @@ broadcasts.post('/api/broadcasts', async (c) => {
         }
         c.header('Idempotency-Replayed', 'true');
         return c.json({ success: true, data: serializeBroadcast(existing) }, 200);
+      }
+    }
+
+    if (body.lineAccountId != null) {
+      if (typeof body.lineAccountId !== 'string' || !body.lineAccountId.trim()) {
+        return c.json({ success: false, error: 'lineAccountId must be a non-empty string' }, 400);
+      }
+      if (!await getLineAccountById(c.env.DB, body.lineAccountId)) {
+        return c.json({ success: false, error: 'LINE account not found' }, 400);
       }
     }
 
@@ -1078,14 +1087,9 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
 
     if (lineRequestId) {
       // broadcast API ('all') 経由の insight: 単一 lineRequestId で取れる
-      const accountId = rawBroadcast?.line_account_id || null;
-      let accessToken = c.env.LINE_CHANNEL_ACCESS_TOKEN;
-      if (accountId) {
-        const { getLineAccountById } = await import('@line-crm/db');
-        const account = await getLineAccountById(c.env.DB, accountId);
-        if (account) accessToken = account.channel_access_token;
-      }
-      const lineClient = new LineClient(accessToken);
+      const lineClient = await resolveSingleBroadcastClient(
+        c.env.DB, rawBroadcast?.line_account_id ?? null, new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN), 'insight',
+      );
       const response = await lineClient.getMessageEventInsight(lineRequestId) as Record<string, unknown>;
       const overview = response.overview as Record<string, unknown> | undefined;
       delivered = (overview?.delivered as number) ?? null;
@@ -1154,14 +1158,9 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       rawResponse = JSON.stringify({ perAccount: responses });
     } else if (aggregationUnit) {
       // tag broadcast (単一アカ): 既存パス
-      const accountId = rawBroadcast?.line_account_id || null;
-      let accessToken = c.env.LINE_CHANNEL_ACCESS_TOKEN;
-      if (accountId) {
-        const { getLineAccountById } = await import('@line-crm/db');
-        const account = await getLineAccountById(c.env.DB, accountId);
-        if (account) accessToken = account.channel_access_token;
-      }
-      const lineClient = new LineClient(accessToken);
+      const lineClient = await resolveSingleBroadcastClient(
+        c.env.DB, rawBroadcast?.line_account_id ?? null, new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN), 'insight',
+      );
       const response = await lineClient.getUnitInsight(aggregationUnit, sentDate, sentDate) as Record<string, unknown>;
       const messages = response.messages as Array<Record<string, unknown>> | undefined;
       const overview = messages?.[0] || {};
@@ -1204,6 +1203,7 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       data: { delivered, uniqueImpression, uniqueClick, uniqueMediaPlayed, openRate, clickRate },
     });
   } catch (err) {
+    if (err instanceof BroadcastSenderError) return c.json({ success: false, error: err.message }, 400);
     console.error('POST /api/broadcasts/:id/fetch-insight error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
