@@ -155,8 +155,9 @@ test('does not validate lineAccountId for multi-account-dedup broadcasts', async
     }),
   });
 
-  expect(response.status).not.toBe(400);
+  expect(response.status).toBe(201);
   expect(dbMocks.getLineAccountById).not.toHaveBeenCalled();
+  expect(dbMocks.createBroadcast).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ targetType: 'multi-account-dedup', accountIds: ['account-1'] }));
 });
 
 describe('POST /api/broadcasts/:id/fetch-insight', () => {
