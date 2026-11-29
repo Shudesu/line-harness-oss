@@ -140,6 +140,25 @@ test.each(['unknown-account', '', 42])('rejects invalid sender %s before inserti
   expect(dbMocks.createBroadcast).not.toHaveBeenCalled();
 });
 
+test('does not validate lineAccountId for multi-account-dedup broadcasts', async () => {
+  dbMocks.createBroadcast.mockResolvedValueOnce(row);
+
+  const response = await setupApp().request('/api/broadcasts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...requestBody,
+      targetType: 'multi-account-dedup',
+      accountIds: ['account-1'],
+      dedupPriority: [],
+      lineAccountId: 'stale-account',
+    }),
+  });
+
+  expect(response.status).not.toBe(400);
+  expect(dbMocks.getLineAccountById).not.toHaveBeenCalled();
+});
+
 describe('POST /api/broadcasts/:id/fetch-insight', () => {
   function setupInsight(accountId: string | null, insight: {
     line_request_id: string | null;

@@ -390,7 +390,8 @@ broadcasts.post('/api/broadcasts', async (c) => {
       }
     }
 
-    if (body.lineAccountId != null) {
+    // multi-account-dedup picks senders from accountIds; lineAccountId is not used there.
+    if (body.lineAccountId != null && body.targetType !== 'multi-account-dedup') {
       if (typeof body.lineAccountId !== 'string' || !body.lineAccountId.trim()) {
         return c.json({ success: false, error: 'lineAccountId must be a non-empty string' }, 400);
       }
