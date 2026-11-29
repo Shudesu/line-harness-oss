@@ -549,6 +549,10 @@ async function runSetupInner(
         if (!/^[a-z0-9][a-z0-9-]*$/.test(value)) {
           return "英小文字・数字・ハイフンのみ使用できます（例: my-line-bot）";
         }
+        // R2 bucket name is `${projectName}-images` and must be <= 63 chars
+        if (value.length > 63 - "-images".length) {
+          return "プロジェクト名が長すぎます（R2 バケット名の上限のため 56 文字以内）";
+        }
       },
     });
     if (p.isCancel(projectName)) {
