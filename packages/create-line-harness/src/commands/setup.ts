@@ -494,14 +494,8 @@ async function runSetupInner(
   }
   // Pin all wrangler commands to this account
   setAccountId(state.accountId);
-  // Patch wrangler.toml's account_id placeholder immediately — d1/worker
-  // commands consult the toml file directly, and an unsubstituted
-  // `YOUR_DEV_ACCOUNT_ID` would 404 every API call.
-  applyPatchedConfig(state, repoDir, state.accountId);
-  saveState(repoDir, state);
-
   // Step 1: Cloudflare R2 billing setup
-  if (!isDone(state, "r2billing")) {
+  if (!isDone(state, "r2") && !isDone(state, "r2billing")) {
     p.log.step("═══ Step 1. Cloudflare 設定 ═══");
     p.log.message(
       [
@@ -517,10 +511,29 @@ async function runSetupInner(
         "完了したら Enter を押してください",
       ].join("\n"),
     );
-    await p.text({
+    const confirmation = await p.text({
       message: "R2 の有効化が完了したら Enter を押してください",
       defaultValue: "done",
     });
+    if (p.isCancel(confirmation)) {
+      p.cancel("セットアップをキャンセルしました");
+      process.exit(0);
+    }
+  }
+
+  // Patch wrangler.toml's account_id placeholder before provisioning — d1/worker
+  // commands consult the toml file directly, and an unsubstituted
+  // `YOUR_DEV_ACCOUNT_ID` would 404 every API call.
+  applyPatchedConfig(state, repoDir, state.accountId);
+  saveState(repoDir, state);
+
+  const workerDir = join(repoDir, "apps", "worker");
+
+  // Older checkpoints recorded only that the user pressed Enter. Recheck
+  // whenever bucket creation is still pending, even on resume.
+  if (!isDone(state, "r2")) {
+    p.log.info("選択した Cloudflare アカウントで R2 の有効化を確認中...");
+    await wrangler(["r2", "bucket", "list"], { cwd: workerDir, input: "" });
     markDone(state, "r2billing");
     saveState(repoDir, state);
   }
@@ -657,13 +670,14 @@ async function runSetupInner(
     const s = p.spinner();
     s.start("R2 バケット作成中...");
     try {
-      await wrangler(["r2", "bucket", "create", r2BucketName]);
+      await wrangler(["r2", "bucket", "create", r2BucketName], { cwd: workerDir });
       s.stop("R2 バケット作成完了");
     } catch (error: any) {
       if (error?.stderr?.includes("already exists")) {
         s.stop("R2 バケットは既に存在します");
       } else {
-        s.stop("R2 バケット作成完了");
+        s.stop("R2 バケット作成失敗");
+        throw error;
       }
     }
     state.r2BucketName = r2BucketName;
