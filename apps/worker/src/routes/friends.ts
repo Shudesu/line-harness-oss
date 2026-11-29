@@ -1,3 +1,4 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { Hono } from 'hono';
 import {
   getFriends,
@@ -21,7 +22,7 @@ import { runIdempotent } from '../services/idempotency.js';
 import { runIdempotentLineSend } from '../services/idempotent-line-send.js';
 import type { Env } from '../index.js';
 
-const friends = new Hono<Env>();
+const friends = createAuthorizedRouter<Env>();
 
 /**
  * Convert a D1 snake_case Friend row to the shared camelCase shape.
@@ -600,7 +601,7 @@ friends.get('/api/friends/:id/messages', async (c) => {
         `SELECT id, direction, message_type as messageType, content, created_at as createdAt
          FROM messages_log WHERE friend_id = ?
            AND (delivery_type IS NULL OR delivery_type != 'test')
-         ORDER BY created_at DESC LIMIT 200`,
+         ORDER BY created_at DESC, rowid DESC LIMIT 200`,
       )
       .bind(friendId)
       .all<{ id: string; direction: string; messageType: string; content: string; createdAt: string }>();
