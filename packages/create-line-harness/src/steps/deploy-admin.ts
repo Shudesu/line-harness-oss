@@ -11,6 +11,7 @@ import { repoPnpm } from "../lib/pnpm.js";
 
 const TTY_REQUIRED =
   /non[- ]?interactive|cloudflare_api_token|consent denied|authentication error|expired/i;
+const PAGES_PRODUCTION_BRANCH = "main";
 
 interface DeployAdminOptions {
   repoDir: string;
@@ -99,7 +100,7 @@ export async function deployAdmin(
     const projectSpinner = p.spinner();
     projectSpinner.start("Pages プロジェクト準備中...");
     try {
-      await wrangler(["pages", "project", "create", options.projectName, "--production-branch", "main"]);
+      await wrangler(["pages", "project", "create", options.projectName, "--production-branch", PAGES_PRODUCTION_BRANCH]);
     } catch (error) {
       if (
         error instanceof WranglerError &&
@@ -107,7 +108,7 @@ export async function deployAdmin(
       ) {
         projectSpinner.stop("Pages プロジェクト認証を更新します");
         await wrangler(
-          ["pages", "project", "create", options.projectName, "--production-branch", "main"],
+          ["pages", "project", "create", options.projectName, "--production-branch", PAGES_PRODUCTION_BRANCH],
           { tty: true },
         );
         projectSpinner.start("Pages プロジェクト準備中...");
@@ -120,8 +121,12 @@ export async function deployAdmin(
     // Deploy to CF Pages — hand TTY over to wrangler
     p.log.info("Admin UI をデプロイしています（wrangler の出力が表示されます）...");
     try {
+      // Release tag checkouts leave HEAD detached, so Wrangler cannot infer the production branch.
       await wrangler(
-        ["pages", "deploy", deployDir, "--project-name", options.projectName, "--commit-dirty=true"],
+        [
+          "pages", "deploy", deployDir, "--project-name", options.projectName,
+          "--branch", PAGES_PRODUCTION_BRANCH, "--commit-dirty=true",
+        ],
         { cwd: deployCwd, tty: true },
       );
 
