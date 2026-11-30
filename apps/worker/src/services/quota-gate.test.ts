@@ -46,6 +46,7 @@ function makeDb(counts: { friends?: number; monthly?: number }) {
       const stmt = {
         bind() { return stmt; },
         async first() {
+          if (sql.includes('missing_name')) return { total: counts.friends ?? 0, missing_name: 0 };
           if (sql.includes('FROM friends')) return { count: counts.friends ?? 0 };
           if (sql.includes('FROM messages_log')) return { count: counts.monthly ?? 0 };
           return null;
@@ -715,7 +716,7 @@ describe('send routes projected-audience guard', () => {
 
   test('/send-segment: projected segment count over the monthly limit → 403', async () => {
     dbMocks.getBroadcastById.mockResolvedValue(draftRow);
-    const { db } = makeDb({ friends: 500, monthly: 4999 });
+    const { db, executed } = makeDb({ friends: 500, monthly: 4999 });
     const res = await setupApp(db, { QUOTA_MONTHLY_MESSAGES_MAX: '5000' }).request(
       `/api/broadcasts/${draftRow.id}/send-segment`,
       {
@@ -725,6 +726,7 @@ describe('send routes projected-audience guard', () => {
       },
     );
     expect(res.status).toBe(403);
+    expect(executed.find(sql => sql.includes('missing_name'))).toContain('line_account_id IS NULL');
     const body = await res.json() as { error: string };
     expect(body.error).toBe('quota_exceeded');
   });
