@@ -356,35 +356,30 @@ export async function claimPendingRefClicks(
   friendId: string,
 ): Promise<string | null> {
   const cutoff = toJstString(new Date(Date.now() - PENDING_REF_TTL_MS));
-  const rows = await db
-    .prepare(
-      `SELECT id, ref_code, source_url FROM ref_tracking
-       WHERE friend_id IS NULL AND source_url LIKE ? AND created_at >= ?
-       ORDER BY created_at DESC`,
-    )
-    .bind(`${PENDING_REF_MARKER}%:${lineUserId}`, cutoff)
-    .all<{ id: string; ref_code: string; source_url: string }>();
-  const mine = rows.results.filter((row) => {
-    const rest = row.source_url.slice(PENDING_REF_MARKER.length);
-    const sep = rest.lastIndexOf(':');
-    if (sep < 0 || rest.slice(sep + 1) !== lineUserId) return false;
-    const account = rest.slice(0, sep);
-    // アカウント未特定（既定アカウント）は未特定同士でだけ一致。別アカウントの保留行は取らない。
-    return account === (lineAccountId ?? '');
-  });
-  if (mine.length === 0) return null;
-  for (const row of mine) {
-    await db
-      .prepare(`UPDATE ref_tracking SET friend_id = ?, source_url = NULL WHERE id = ? AND friend_id IS NULL`)
-      .bind(friendId, row.id)
-      .run();
-  }
-  const latest = mine[0].ref_code;
-  await db
-    .prepare(
-      `UPDATE friends SET ref_code = COALESCE(ref_code, ?), last_ref_code = ?, last_ref_at = ? WHERE id = ?`,
-    )
-    .bind(latest, latest, jstNow(), friendId)
-    .run();
-  return latest;
+  const marker = `${PENDING_REF_MARKER}${lineAccountId ?? ''}:${lineUserId}`;
+  const [attribution, clicks] = await db.batch<{ ref_code: string; created_at: string; id: string }>([
+    db.prepare(
+      `WITH latest AS (
+         SELECT ref_code, created_at FROM ref_tracking
+         WHERE friend_id IS NULL AND source_url = ? AND created_at >= ?
+         ORDER BY created_at DESC, id DESC LIMIT 1
+       )
+       UPDATE friends
+       SET ref_code = COALESCE(ref_code, (SELECT ref_code FROM latest)),
+           last_ref_code = CASE WHEN last_ref_at IS NULL OR last_ref_at <= (SELECT created_at FROM latest)
+             THEN (SELECT ref_code FROM latest) ELSE last_ref_code END,
+           last_ref_at = CASE WHEN last_ref_at IS NULL OR last_ref_at <= (SELECT created_at FROM latest)
+             THEN (SELECT created_at FROM latest) ELSE last_ref_at END
+       WHERE id = ? AND EXISTS (SELECT 1 FROM latest)`,
+    ).bind(marker, cutoff, friendId),
+    db.prepare(
+      `UPDATE ref_tracking SET friend_id = ?, source_url = NULL
+       WHERE friend_id IS NULL AND source_url = ? AND created_at >= ?
+       RETURNING ref_code, created_at, id`,
+    ).bind(friendId, marker, cutoff),
+  ]);
+  if (!attribution.meta.changes) return null;
+  const claimed = clicks.results;
+  claimed.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
+  return claimed[0]?.ref_code ?? null;
 }

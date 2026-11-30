@@ -45,7 +45,7 @@ export function parseSavedSegmentConditions(input: unknown): SegmentCondition | 
  * no saved conditions or uses a target that does not support them.
  */
 export function savedSegmentAudience(broadcast: BroadcastLike): SegmentCondition | null {
-  if (broadcast.target_type !== 'all' && broadcast.target_type !== 'tag') return null;
+  if (broadcast.target_type !== 'all' && broadcast.target_type !== 'tag' && broadcast.target_type !== 'segment') return null;
   const raw = (broadcast as unknown as Record<string, unknown>).segment_conditions;
   let saved: SegmentCondition | null;
   try {
@@ -53,6 +53,10 @@ export function savedSegmentAudience(broadcast: BroadcastLike): SegmentCondition
   } catch {
     // Fail closed: a corrupt saved condition must never widen to "everyone".
     throw new Error('Saved segment conditions are invalid; edit the broadcast conditions before sending');
+  }
+  if (broadcast.target_type === 'segment') {
+    if (!saved) throw new Error('Segment broadcast has no saved audience');
+    return saved;
   }
   if (!saved) return null;
   const rules: SegmentCondition['rules'] = [{ type: 'is_following', value: true }];
@@ -74,14 +78,17 @@ export async function countSegmentAudience(
   conditions: SegmentCondition,
 ): Promise<{ total: number; missingName: number }> {
   const { sql, bindings } = buildSegmentQuery(conditions);
+  const followingSql = broadcast.target_type === 'segment'
+    ? sql.replace('WHERE', 'WHERE f.is_following = 1 AND')
+    : sql;
   const accountId = (broadcast as unknown as Record<string, unknown>).line_account_id as string | null;
   const scopedBindings = [...bindings];
   let scopedSql: string;
   if (accountId) {
-    scopedSql = sql.replace('WHERE', 'WHERE f.line_account_id = ? AND');
+    scopedSql = followingSql.replace('WHERE', 'WHERE f.line_account_id = ? AND');
     scopedBindings.unshift(accountId);
   } else {
-    scopedSql = sql.replace('WHERE', 'WHERE f.line_account_id IS NULL AND');
+    scopedSql = followingSql.replace('WHERE', 'WHERE f.line_account_id IS NULL AND');
   }
   const row = await db
     .prepare(

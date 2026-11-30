@@ -31,11 +31,14 @@ const dbMocks = vi.hoisted(() => ({
   // しか無いときだけ line_accounts を正とする実装の、単体テスト側のスタブ。
   // 既定は「1本に決まらない」= null（＝従来どおり env / 既存の解決に委ねる）。
   resolveDefaultLineAccount: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
-  addTagToFriend: vi.fn(),
+  getScenarios: vi.fn(async () => []),
+  enqueueMileageEvent: vi.fn(async () => undefined),
   jstNow: vi.fn(),
   toJstString: vi.fn(),
 }));
 vi.mock('@line-crm/db', () => dbMocks);
+
+const insertReachTag = vi.fn();
 
 const lineClientMock = vi.hoisted(() => ({
   pushMessage: vi.fn(),
@@ -101,7 +104,10 @@ function makeDb(opts: { registered?: boolean; cooldownHit?: boolean; enrollmentL
             if (sql.includes('FROM friend_scenarios')) return opts.enrollmentLookup ?? null;
             return null;
           },
-          run: async () => ({ meta: { changes: 1 } }),
+          run: async () => ({
+            meta: { changes: sql.includes('INSERT OR IGNORE INTO friend_tags')
+              ? insertReachTag(db, args[0], args[1]) : 1 },
+          }),
         };
       },
     }),
@@ -554,8 +560,7 @@ describe('on_reach_tag', () => {
       delivery_mode: 'relative',
       steps: [TAGGED, STEP2],
     });
-    // addTagToFriend reports whether the INSERT OR IGNORE added a row.
-    dbMocks.addTagToFriend.mockResolvedValue(true);
+    insertReachTag.mockReturnValue(1);
   });
 
   it('attaches the reach tag after advancing', async () => {
@@ -563,9 +568,9 @@ describe('on_reach_tag', () => {
     await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
-    expect(dbMocks.addTagToFriend).toHaveBeenCalledWith(db, 'friend-1', 'tag-9');
+    expect(insertReachTag).toHaveBeenCalledWith(db, 'friend-1', 'tag-9');
     expect(dbMocks.advanceFriendScenario.mock.invocationCallOrder[0]).toBeLessThan(
-      dbMocks.addTagToFriend.mock.invocationCallOrder[0],
+      insertReachTag.mock.invocationCallOrder[0],
     );
   });
 
@@ -586,13 +591,13 @@ describe('on_reach_tag', () => {
   });
 
   it('does NOT fire tag_change when the friend already had the tag (attach is a no-op)', async () => {
-    dbMocks.addTagToFriend.mockResolvedValue(false);
+    insertReachTag.mockReturnValue(0);
     const { db } = makeDb();
     const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
     expect(sent).toBe(true);
-    expect(dbMocks.addTagToFriend).toHaveBeenCalledTimes(1);
+    expect(insertReachTag).toHaveBeenCalledTimes(1);
     expect(eventBusMocks.fireEvent).not.toHaveBeenCalled();
   });
 
@@ -607,14 +612,14 @@ describe('on_reach_tag', () => {
     await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
-    expect(dbMocks.addTagToFriend).not.toHaveBeenCalled();
+    expect(insertReachTag).not.toHaveBeenCalled();
     expect(eventBusMocks.fireEvent).not.toHaveBeenCalled();
   });
 
   it('cooldown hit (racer delivered the step): the event fires once across both callers', async () => {
     // The racer that actually sent the step attaches first and sees `added`;
     // this cooldown-branch caller then gets a no-op attach.
-    dbMocks.addTagToFriend.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    insertReachTag.mockReturnValueOnce(1).mockReturnValueOnce(0);
     const racer = makeDb();
     await pushImmediateFirstStep(racer.db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
@@ -624,7 +629,7 @@ describe('on_reach_tag', () => {
       enrollment: { id: 'fs-2', current_step_order: 0 },
     });
     expect(sent).toBe(false);
-    expect(dbMocks.addTagToFriend).toHaveBeenCalledTimes(2);
+    expect(insertReachTag).toHaveBeenCalledTimes(2);
     expect(tagChangeCalls()).toHaveLength(1);
   });
 
@@ -644,7 +649,7 @@ describe('on_reach_tag', () => {
     const { db } = makeDb({ enrollmentLookup: { id: 'fs-1', current_step_order: 1 } });
     const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, { mode: 'every-click' });
     expect(sent).toBe(true); // the click still gets the message
-    expect(dbMocks.addTagToFriend).not.toHaveBeenCalled();
+    expect(insertReachTag).not.toHaveBeenCalled();
     expect(eventBusMocks.fireEvent).not.toHaveBeenCalled();
   });
 

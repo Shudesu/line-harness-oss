@@ -12,6 +12,7 @@ import {
   upsertFriend,
   getEntryRouteByRefCode,
   recordRefTracking,
+  recordPendingRefClick,
   addTagToFriend,
   getLineAccountByChannelId,
   getLineAccountById,
@@ -31,6 +32,7 @@ import {
 } from '@line-crm/db';
 import { buildIntroMessage } from '../services/intro-message.js';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
+import { applyPendingReferral } from '../services/pending-referral.js';
 import { pushImmediateFirstStep } from '../services/immediate-first-step.js';
 import { notifyAffiliateFriendAdd } from '../services/affiliate-notifier.js';
 import { verifyCallerLineUserId } from '../services/liff-auth.js';
@@ -1255,9 +1257,29 @@ liffRoutes.post('/api/liff/link', async (c) => {
     const matchedAccount = matchedLoginChannelId
       ? dbAccounts.find((a) => a.login_channel_id === matchedLoginChannelId) ?? null
       : null;
-    const friend = await getFriendByLineUserIdForAccount(
-      db, lineUserId, matchedAccount?.id ?? null,
-    );
+    const accountId = matchedAccount?.id ?? null;
+    let friend = await getFriendByLineUserIdForAccount(db, lineUserId, accountId);
+    let refClickRecorded = false;
+    if ((!friend || friend.line_account_id !== accountId || !friend.is_following)
+      && body.ref && !body.ref.startsWith('xh:') && !isReservedRef(body.ref)) {
+      const route = await getEntryRouteByRefCode(db, body.ref);
+      if (route?.is_active) {
+        await recordPendingRefClick(db, { lineUserId, lineAccountId: accountId, refCode: body.ref, entryRouteId: route.id });
+        refClickRecorded = true;
+        // Follow may have created the friend just before the tracking write.
+        const refreshed = await getFriendByLineUserIdForAccount(db, lineUserId, accountId);
+        if (refreshed?.line_account_id === accountId && refreshed.is_following) {
+          await applyPendingReferral(db, {
+            lineUserId, lineAccountId: accountId, friendId: refreshed.id,
+            defaultAccessToken: matchedAccount?.channel_access_token ?? c.env.LINE_CHANNEL_ACCESS_TOKEN,
+            workerUrl: c.env.WORKER_URL,
+          });
+          friend = refreshed;
+        } else {
+          return c.json({ success: false, error: 'Friend not found' }, 404);
+        }
+      }
+    }
     if (!friend) {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
@@ -1300,7 +1322,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
       // would otherwise miss tracked-link campaigns triggered by /api/liff/link.
       // Mirror the new-link branch's recordRefTracking call so analytics
       // (/api/analytics/ref-summary) include LIFF hits from existing friends.
-      if (body.ref && !body.ref.startsWith('xh:')) {
+      if (body.ref && !body.ref.startsWith('xh:') && !refClickRecorded) {
         try {
           const route = await getEntryRouteByRefCode(db, body.ref);
           await recordRefTracking(db, {
@@ -1369,16 +1391,17 @@ liffRoutes.post('/api/liff/link', async (c) => {
       await db.prepare('UPDATE friends SET ref_code = ? WHERE id = ? AND ref_code IS NULL')
         .bind(body.ref, friend.id).run();
 
-      // Record ref tracking
-      try {
-        const route = await getEntryRouteByRefCode(db, body.ref);
-        await recordRefTracking(db, {
-          refCode: body.ref,
-          friendId: friend.id,
-          entryRouteId: route?.id ?? null,
-          sourceUrl: null,
-        });
-      } catch { /* silent */ }
+      if (!refClickRecorded) {
+        try {
+          const route = await getEntryRouteByRefCode(db, body.ref);
+          await recordRefTracking(db, {
+            refCode: body.ref,
+            friendId: friend.id,
+            entryRouteId: route?.id ?? null,
+            sourceUrl: null,
+          });
+        } catch { /* silent */ }
+      }
 
       // Apply ref attribution (tag + scenario push) for newly-linked friends
       await applyRefAttribution(c, body.ref, friend, lineUserId, {

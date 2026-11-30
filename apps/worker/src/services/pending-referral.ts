@@ -20,14 +20,18 @@ export async function applyPendingReferral(
   const ref = await claimPendingRefClicks(db, input.lineUserId, input.lineAccountId, input.friendId);
   if (!ref) return null;
   const route = await getEntryRouteByRefCode(db, ref);
-  if (route?.tag_id) {
-    await attachTagAndFireSideEffects(
-      db,
-      input.friendId,
-      route.tag_id,
-      { defaultAccessToken: input.defaultAccessToken, workerUrl: input.workerUrl },
-      { lineAccountId: input.lineAccountId },
-    );
+  if (route?.is_active && route.tag_id) {
+    try {
+      await attachTagAndFireSideEffects(
+        db,
+        input.friendId,
+        route.tag_id,
+        { defaultAccessToken: input.defaultAccessToken, workerUrl: input.workerUrl },
+        { lineAccountId: input.lineAccountId },
+      );
+    } catch {
+      console.error('[pending-referral] could not apply referral tag effects');
+    }
   }
   return ref;
 }

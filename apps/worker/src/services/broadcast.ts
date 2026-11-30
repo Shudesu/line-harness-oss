@@ -706,7 +706,7 @@ async function processQueuedBroadcastBatches(
     const condition = JSON.parse(segmentConditionsStr);
     const { sql, bindings } = buildSegmentQuery(condition);
     // アカウントフィルタを追加（line_account_idで絞り込み）
-    let accountSql = broadcast.target_type === 'tag'
+    let accountSql = broadcast.target_type === 'tag' || broadcast.target_type === 'segment'
       ? sql.replace('WHERE', 'WHERE f.is_following = 1 AND')
       : sql;
     const accountBindings = [...bindings];

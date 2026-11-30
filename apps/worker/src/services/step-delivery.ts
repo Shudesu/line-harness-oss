@@ -15,7 +15,6 @@ import {
   jstNow,
   computeNextDeliveryAt,
   resolveStepContent,
-  addTagToFriend,
   type DeliveryMode,
   type Friend,
 } from '@line-crm/db';
@@ -23,7 +22,8 @@ import type { LineClient } from '@line-crm/line-sdk';
 import type { Message } from '@line-crm/line-sdk';
 import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
 import { getQuotaUsage, quotaEnabled, type QuotaEnv } from './quota.js';
-import { fireEvent } from './event-bus.js';
+import { attachTagAndFireSideEffects } from './friend-tag-attach.js';
+import { describeStepDeliveryError, recordStepDeliveryError } from './step-delivery-errors.js';
 
 /**
  * Replace template variables in message content.
@@ -135,7 +135,8 @@ export function getLineApiErrorStatus(err: unknown): number | null {
 
 export function isPermanentLineDeliveryError(err: unknown): boolean {
   const status = getLineApiErrorStatus(err);
-  return status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status);
+  if (status === 429) return describeStepDeliveryError(err).reason === 'monthly_message_limit';
+  return status !== null && status >= 400 && status < 500 && ![408, 409].includes(status);
 }
 
 export async function processStepDeliveries(
@@ -179,25 +180,26 @@ export async function processStepDeliveries(
     if (sendCount >= sendBudget || attemptCount >= MAX_ATTEMPTS_PER_CRON) break;
     const fs = dueFriendScenarios[i];
     attemptCount++;
+    let deliveryAccountId: string | null = null;
     try {
       // Stealth: add small random delay between deliveries to avoid burst patterns
       if (i > 0) {
         await sleep(addJitter(50, 200));
       }
-      const sent = await processSingleDelivery(db, lineClient, fs, workerUrl);
+      const sent = await processSingleDelivery(db, lineClient, fs, (id) => { deliveryAccountId = id; }, workerUrl);
       if (sent) sendCount++;
     } catch (err) {
       console.error(`Error processing friend_scenario ${fs.id}:`, err);
       // A permanent LINE 4xx (invalid/unreachable recipient, invalid payload,
       // unauthorized channel, etc.) must not be recovered and retried forever.
-      // 408/409/429 are transient and retain the existing 5-minute recovery.
+      // 408/409 and ordinary rate limits retain the existing 5-minute recovery.
       if (isPermanentLineDeliveryError(err)) {
         await pauseFriendScenarioDelivery(db, fs.id);
         console.warn(
           `[step-delivery] paused enrollment=${fs.id} after permanent LINE ${getLineApiErrorStatus(err)}`,
         );
       }
-      // Continue with next one.
+      await recordStepDeliveryError(db, fs.id, err, deliveryAccountId);
     }
   }
 }
@@ -252,6 +254,7 @@ async function processSingleDelivery(
     next_delivery_at: string | null;
     started_at: string;
   },
+  setDeliveryAccount: (id: string | null) => void,
   workerUrl?: string,
 ): Promise<boolean> {
   // Optimistic lock: claim this delivery (prevents duplicate sends from parallel workers)
@@ -383,6 +386,7 @@ async function processSingleDelivery(
   // リンクの所有アカウントは実際に配信するアカウント (= friend の account) に合わせる
   const friendAccountId = friend.line_account_id;
   const deliveryAccountId = scenarioRow.line_account_id ?? friendAccountId;
+  setDeliveryAccount(deliveryAccountId);
   const { decorateForFriendPush } = await import('./auto-track.js');
   const tracked = await decorateForFriendPush(db, resolved.messageType, expandedContent, workerUrl, {
     lineAccountId: deliveryAccountId ?? null,
@@ -431,29 +435,12 @@ async function processSingleDelivery(
     await completeFriendScenario(db, fs.id);
   }
 
-  // 到達タグ付与 (advance / complete の後 = 再送が起きてもタグ付与は影響しない順序)
-  // 失敗してもログに残すだけで配信フローは止めない。
-  // 新しくタグが付いたときだけ tag_change をイベントバスへ発火し、手動タグ付与
-  // (routes/friends.ts) と同じく automation (switch_rich_menu 等)・スコアリング・
-  // 外向き Webhook が到達タグでも動くようにする。すでに付いていた場合
-  // (INSERT OR IGNORE が no-op) は何も変わっていないので発火しない
-  // — friend-tag-attach.ts の自動付与経路と同じ規則。
+  // Attach after advancing so a tag automation failure never retries the send.
   if (currentStep.on_reach_tag_id) {
     try {
-      const added = await addTagToFriend(db, friend.id, currentStep.on_reach_tag_id);
-      if (added) {
-        // 友だちがまだどのアカウントにも割り当てられていないときは、実際に配信した
-        // アカウントをイベントの所属にする (複数アカウント運用で automation の
-        // アカウント絞り込み・LINE アクションの認証情報が決まらなくなるのを防ぐ)。
-        // 割り当て済みならその友だち自身のアカウントが正。
-        await fireEvent(
-          db,
-          'tag_change',
-          { friendId: friend.id, eventData: { tagId: currentStep.on_reach_tag_id, action: 'add' } },
-          undefined,
-          friend.line_account_id ?? deliveryAccountId ?? undefined,
-        );
-      }
+      await attachTagAndFireSideEffects(db, friend.id, currentStep.on_reach_tag_id, undefined, {
+        lineAccountId: friend.line_account_id ?? deliveryAccountId ?? undefined,
+      });
     } catch (err) {
       console.error(`[scenario] reach tag attach / tag_change failed step=${currentStep.id}:`, err);
     }

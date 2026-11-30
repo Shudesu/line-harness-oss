@@ -1,3 +1,4 @@
+import { applyPendingReferral } from '../services/pending-referral.js';
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { timingSafeEqualString } from '@line-crm/shared';
 import { handleXGateWebhook } from '../services/x-gate-webhook.js';
@@ -371,6 +372,16 @@ async function handleEvent(
 
     if(gateEnv && await handleXGateWebhook(gateEnv,{proxyDispatch,type:'follow',friendId:friend.id,lineAccountId,lineUserId:userId,replyToken:event.replyToken,sourceId:(event as any).webhookEventId ?? 'follow:'+userId+':'+event.timestamp}))return;
 
+    let pendingRef: string | null = null;
+    try {
+      pendingRef = await applyPendingReferral(db, {
+        lineUserId: userId, lineAccountId, friendId: friend.id,
+        defaultAccessToken: lineAccessToken, workerUrl,
+      });
+    } catch {
+      console.error('[follow] could not apply pending referral');
+    }
+
     // Resolve referral link (entry_route) for this friend.
     // /auth/callback (OAuth path) writes friends.ref_code in parallel with
     // this follow webhook, so the field can briefly be NULL when LINE
@@ -378,7 +389,7 @@ async function handleEvent(
     // otherwise override mode and intro pushes silently fall back to the
     // account default whenever the webhook wins the race.
     const { getFriendById } = await import('@line-crm/db');
-    let friendRefCode = (friend as { ref_code?: string | null }).ref_code ?? null;
+    let friendRefCode = (friend as { ref_code?: string | null }).ref_code ?? pendingRef;
     if (!friendRefCode) {
       for (let attempt = 0; attempt < 5; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 200));

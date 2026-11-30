@@ -640,6 +640,7 @@ describe('on_reach_tag_id fires tag_change on the event bus', () => {
       { friendId: 'f1', eventData: { tagId: 'tag-Z', action: 'add' } },
       undefined, // token: resolved by the event bus from the account
       undefined, // account: neither the friend nor the scenario is account-bound
+      expect.objectContaining({ effects: expect.any(Set) }),
     );
   });
 
