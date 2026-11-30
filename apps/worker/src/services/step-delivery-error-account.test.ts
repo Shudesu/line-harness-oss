@@ -11,7 +11,7 @@ import { processStepDeliveries } from './step-delivery.js';
 /**
  * PR #211 review round 2 [P2]: a step-delivery diagnostic must be filed under
  * the account the delivery resolved to. `GET /api/notifications?lineAccountId=`
- * filters by exact match, so a NULL line_account_id hides a monthly-limit pause
+ * filters by exact match, so a NULL line_account_id hides a monthly-limit rejection
  * from the per-account screen and monitors.
  */
 const schema = readFileSync(new URL('../../../../packages/db/bootstrap.sql', import.meta.url), 'utf8');
@@ -83,7 +83,7 @@ function failPushWithMonthlyLimit() {
 }
 const unusedDefaultClient = () => ({ pushMessage: vi.fn().mockRejectedValue(new Error('default client must not send')) }) as unknown as LineClient;
 
-it('files a monthly-limit pause under the scenario account end to end', async () => {
+it('files a monthly-limit rejection under the scenario account end to end', async () => {
   seedDueEnrollment({ scenarioAccountId: 'account-a', friendAccountId: 'account-a' });
   const fetchMock = failPushWithMonthlyLimit();
   const defaultClient = unusedDefaultClient();
@@ -92,12 +92,20 @@ it('files a monthly-limit pause under the scenario account end to end', async ()
 
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expect((defaultClient.pushMessage as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
-  expect(fixture.sqlite.prepare(`SELECT status FROM friend_scenarios WHERE id = 'enrollment-1'`).get()).toEqual({ status: 'paused' });
+  expect(fixture.sqlite.prepare(`SELECT status FROM friend_scenarios WHERE id = 'enrollment-1'`).get()).toEqual({ status: 'delivering' });
   const listed = await listFor('account-a');
   expect(listed).toHaveLength(1);
   expect(listed[0]).toMatchObject({ id: 'step-delivery-error:enrollment-1', eventType: 'step_delivery_error' });
   expect(listed[0].metadata).toMatchObject({ reason: 'monthly_message_limit', httpStatus: 429 });
   expect(await listFor('account-b')).toHaveLength(0);
+
+  // Simulate the existing recovery interval elapsing and LINE accepting again.
+  fixture.sqlite.prepare("UPDATE friend_scenarios SET updated_at = '2000-01-01' WHERE id = 'enrollment-1'").run();
+  fetchMock.mockResolvedValue(new Response('{}', { status: 200 }));
+  await processStepDeliveries(fixture.db, defaultClient);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(fixture.sqlite.prepare("SELECT status FROM friend_scenarios WHERE id = 'enrollment-1'").get())
+    .toEqual({ status: 'completed' });
 });
 
 it('falls back to the friend account when the scenario is not account-bound', async () => {

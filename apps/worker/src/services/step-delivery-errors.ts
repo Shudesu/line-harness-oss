@@ -32,7 +32,7 @@ export async function recordStepDeliveryError(
 ): Promise<void> {
   const detail = describeStepDeliveryError(error);
   const body = detail.reason === 'monthly_message_limit' && detail.httpStatus === 429
-    ? 'LINEの月間送信上限に達したため、ステップ配信を一時停止しました。LINE側の送信枠と配信日時を確認してから再開してください。'
+    ? 'LINEの月間送信上限に達したため、ステップ配信に失敗しました。自動で再試行します。LINE側の送信枠を確認してください。'
     : 'ステップ配信に失敗しました。原因: ' + detail.reason;
   try {
     await db.prepare(`INSERT INTO notifications (id, event_type, title, body, channel, status, metadata, line_account_id)

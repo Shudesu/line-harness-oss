@@ -1255,7 +1255,11 @@ liffRoutes.post('/api/liff/link', async (c) => {
     // friend 行とプッシュ先をそのアカウントに揃える (同一プロバイダーの兄弟アカウント
     // では line_user_id が同一で、無指定の先頭一致だと別アカウントに吸われるため)。
     const matchedAccount = matchedLoginChannelId
-      ? dbAccounts.find((a) => a.login_channel_id === matchedLoginChannelId) ?? null
+      ? dbAccounts.find((a) => a.login_channel_id === matchedLoginChannelId)
+        ?? (matchedLoginChannelId === c.env.LINE_LOGIN_CHANNEL_ID
+          ? dbAccounts.find((a) => a.is_active && a.channel_id === c.env.LINE_CHANNEL_ID)
+          : null)
+        ?? null
       : null;
     const accountId = matchedAccount?.id ?? null;
     let friend = await getFriendByLineUserIdForAccount(db, lineUserId, accountId);

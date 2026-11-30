@@ -816,13 +816,13 @@ describe('processStepDeliveries crash recovery', () => {
 
 
 describe('monthly LINE quota exhaustion', () => {
-  it('requires intervention for monthly exhaustion but keeps transient 429 retryable', () => {
-    expect(isPermanentLineDeliveryError(new Error('LINE API error: 429 Too Many Requests — {"message":"You have reached your monthly limit."}'))).toBe(true);
+  it('keeps monthly exhaustion and transient 429 retryable', () => {
+    expect(isPermanentLineDeliveryError(new Error('LINE API error: 429 Too Many Requests — {"message":"You have reached your monthly limit."}'))).toBe(false);
     expect(isPermanentLineDeliveryError(new Error('LINE API error: 429 Too Many Requests — {"message":"Rate limit exceeded"}'))).toBe(false);
     expect(isPermanentLineDeliveryError(new Error('monthly limit'))).toBe(false);
   });
 
-  it('pauses the failed enrollment without advancing or logging a sent message', async () => {
+  it('preserves retry eligibility without advancing or logging a sent message', async () => {
     const writes: string[] = [];
     const due = { id: 'enrollment', friend_id: 'friend', scenario_id: 'scenario', current_step_order: 1, status: 'active', next_delivery_at: '2026-01-01T00:00:00Z', started_at: '2026-01-01T00:00:00Z' };
     const db = { prepare(sql: string) {
@@ -846,7 +846,7 @@ describe('monthly LINE quota exhaustion', () => {
     try {
       await processStepDeliveries(db, { pushMessage } as unknown as LineClient);
       expect(pushMessage).toHaveBeenCalledTimes(1);
-      expect(writes.some(sql => sql.includes("SET status = 'paused'"))).toBe(true);
+      expect(writes.some(sql => sql.includes("SET status = 'paused'"))).toBe(false);
       expect(writes.some(sql => sql.includes('INSERT INTO notifications'))).toBe(true);
       expect(writes.some(sql => sql.includes('INSERT INTO messages_log'))).toBe(false);
       expect(writes.some(sql => sql.includes('SET current_step_order'))).toBe(false);

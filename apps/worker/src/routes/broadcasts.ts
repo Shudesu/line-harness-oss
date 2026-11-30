@@ -368,6 +368,10 @@ broadcasts.post('/api/broadcasts', async (c) => {
       );
     }
 
+    if (body.targetType === 'segment' && body.scheduledAt) {
+      return c.json({ success: false, error: 'Create a draft and save the segment conditions before scheduling' }, 400);
+    }
+
     if (body.targetType === 'multi-account-dedup') {
       if (!Array.isArray(body.accountIds) || body.accountIds.length < 1) {
         return c.json({ success: false, error: 'accountIds (length >= 1) required for multi-account-dedup' }, 400);
@@ -482,11 +486,11 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       } catch (e) {
         return c.json({ success: false, error: `Invalid segment conditions: ${(e as Error).message}` }, 400);
       }
-      if (parsed && effectiveTarget !== 'all' && effectiveTarget !== 'tag') {
-        return c.json({ success: false, error: 'Segment conditions are only supported for all / tag targets' }, 400);
+      if (parsed && effectiveTarget === 'multi-account-dedup') {
+        return c.json({ success: false, error: 'Segment conditions are unavailable for multi-account dedup targets' }, 400);
       }
       segmentUpdate = parsed ? JSON.stringify(parsed) : null;
-    } else if (effectiveTarget !== 'all' && effectiveTarget !== 'tag') {
+    } else if (effectiveTarget === 'multi-account-dedup') {
       // Switching to a target that cannot carry conditions clears them.
       segmentUpdate = null;
     }
@@ -506,6 +510,17 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
     let statusUpdate: 'draft' | 'scheduled' | undefined;
     if (body.scheduledAt !== undefined) {
       statusUpdate = body.scheduledAt ? 'scheduled' : 'draft';
+    }
+
+    if (effectiveTarget === 'segment' && (statusUpdate ?? existing.status) === 'scheduled') {
+      const storedConditions = segmentUpdate === undefined
+        ? (existing as unknown as { segment_conditions?: string | null }).segment_conditions
+        : segmentUpdate;
+      try {
+        if (!parseSavedSegmentConditions(storedConditions)) throw new Error('missing conditions');
+      } catch {
+        return c.json({ success: false, error: 'A scheduled segment requires valid segment conditions' }, 400);
+      }
     }
 
     const edited = await editBroadcastSnapshot(c.env.DB, existing, {

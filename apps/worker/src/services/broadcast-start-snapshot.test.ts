@@ -6,6 +6,7 @@ import { LineClient } from '@line-crm/line-sdk';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import { broadcasts } from '../routes/broadcasts.js';
 import { processScheduledBroadcasts } from './broadcast.js';
+import type { QuotaEnv } from './quota.js';
 
 const schema = readFileSync(new URL('../../../../packages/db/bootstrap.sql', import.meta.url), 'utf8');
 const closes: Array<() => void> = [];
@@ -77,8 +78,8 @@ function setup(lane: Lane, edit?: string) {
   const app = new Hono();
   app.route('/', broadcasts);
   const row = () => sqlite.prepare("SELECT * FROM broadcasts WHERE id='campaign'").get() as Record<string, unknown>;
-  const run = () => lane === 'scheduled'
-    ? processScheduledBroadcasts(db, new LineClient('synthetic-default'))
+  const run = (quotaEnv?: QuotaEnv) => lane === 'scheduled'
+    ? processScheduledBroadcasts(db, new LineClient('synthetic-default'), undefined, quotaEnv)
     : app.request(`/api/broadcasts/campaign/${lane === 'segment' ? 'send-segment' : 'send'}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       ...(lane === 'segment' ? { body: JSON.stringify({ conditions: { operator: 'AND', rules: [{ type: 'is_following', value: true }] } }) } : {}),
@@ -111,6 +112,16 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(s.row()).toMatchObject({ status: 'sending', segment_conditions: conditions, batch_offset: 0 });
     expect(s.send).not.toHaveBeenCalled();
     expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  it('continues with other scheduled broadcasts when a segment has no saved audience', async () => {
+    const s = setup('scheduled');
+    s.sqlite.exec(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,scheduled_at,created_at)
+      VALUES('invalid','Incomplete segment','text','Original','segment','scheduled','2000-01-01','2099-01-01')`);
+    await s.run({ QUOTA_MONTHLY_MESSAGES_MAX: '1000' });
+    expect(s.sqlite.prepare("SELECT status FROM broadcasts WHERE id = 'invalid'").get()).toEqual({ status: 'scheduled' });
+    expect(s.row()).toMatchObject({ status: 'sent' });
+    expect(s.send).toHaveBeenCalledTimes(1);
   });
 
   it('edits a draft and clears only its old delivery state and insights', async () => {

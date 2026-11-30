@@ -496,41 +496,41 @@ export async function processScheduledBroadcasts(
   );
 
   for (const broadcast of scheduled) {
-    // Bulk sends pause while over quota. Re-checked per broadcast (not once
-    // per tick) because an earlier due send in this same loop can cross the
-    // limit. The check runs before the claim, so remaining rows stay
-    // 'scheduled' and are picked up again once back under the limit.
-    if (quotaEnv && quotaEnabled(quotaEnv)) {
-      const usage = await getQuotaUsage(db, quotaEnv);
-      if (usage.exceeded) return;
-      // Same projected-audience refusal as the /send route: a due send whose
-      // estimate would cross the monthly limit is skipped before the claim
-      // (it stays 'scheduled' and is re-evaluated next tick). Dedup targets
-      // have no cheap COUNT (estimateSendAudience → null), so they get the
-      // same preview-based projected total as the /send route — computed only
-      // when a dedup broadcast is actually due, so normal ticks pay nothing
-      // extra. All estimate queries run only while a monthly limit is
-      // configured.
-      if (usage.monthlyMessages.max > 0) {
-        // Each target is estimated against its real send population: dedup
-        // uses the preview projection, personalized sends use their exact
-        // account-filtered audience (same figure as the /send guard — the
-        // generic tag estimate is deliberately unfiltered and would
-        // over-estimate them), and everything else uses the cheap generic
-        // estimate.
-        let estimate: number | null;
-        if (broadcast.target_type === 'multi-account-dedup') {
-          estimate = await (await import('./dedup-broadcast.js')).projectedDedupAudience(db, broadcast);
-        } else if (hasRecipientVariables(broadcast.message_content)) {
-          estimate = await personalizedAudienceCount(db, broadcast);
-        } else {
-          estimate = await estimateSendAudience(db, broadcast);
-        }
-        if (wouldExceedMonthlyQuota(usage, estimate)) continue;
-      }
-    }
     let claimed = false;
     try {
+      // Bulk sends pause while over quota. Re-checked per broadcast (not once
+      // per tick) because an earlier due send in this same loop can cross the
+      // limit. The check runs before the claim, so remaining rows stay
+      // 'scheduled' and are picked up again once back under the limit.
+      if (quotaEnv && quotaEnabled(quotaEnv)) {
+        const usage = await getQuotaUsage(db, quotaEnv);
+        if (usage.exceeded) return;
+        // Same projected-audience refusal as the /send route: a due send whose
+        // estimate would cross the monthly limit is skipped before the claim
+        // (it stays 'scheduled' and is re-evaluated next tick). Dedup targets
+        // have no cheap COUNT (estimateSendAudience → null), so they get the
+        // same preview-based projected total as the /send route — computed only
+        // when a dedup broadcast is actually due, so normal ticks pay nothing
+        // extra. All estimate queries run only while a monthly limit is
+        // configured.
+        if (usage.monthlyMessages.max > 0) {
+          // Each target is estimated against its real send population: dedup
+          // uses the preview projection, personalized sends use their exact
+          // account-filtered audience (same figure as the /send guard — the
+          // generic tag estimate is deliberately unfiltered and would
+          // over-estimate them), and everything else uses the cheap generic
+          // estimate.
+          let estimate: number | null;
+          if (broadcast.target_type === 'multi-account-dedup') {
+            estimate = await (await import('./dedup-broadcast.js')).projectedDedupAudience(db, broadcast);
+          } else if (hasRecipientVariables(broadcast.message_content)) {
+            estimate = await personalizedAudienceCount(db, broadcast);
+          } else {
+            estimate = await estimateSendAudience(db, broadcast);
+          }
+          if (wouldExceedMonthlyQuota(usage, estimate)) continue;
+        }
+      }
       await resolveBroadcastSender(db, broadcast, lineClient);
       // Optimistic lock: claim this broadcast (scheduled → sending)
       claimed = await claimBroadcastStart(db, broadcast);

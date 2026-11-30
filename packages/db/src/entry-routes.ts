@@ -318,36 +318,33 @@ export async function getRefTrackingStats(
   return row ?? { ref_code: refCode, count: 0 };
 }
 
-// ── Pending referral attribution (clicked before becoming a friend) ─────────
-// /api/liff/link runs BEFORE the follow webhook for first-time users, so there
-// is no friends row yet. The click is still recorded as a ref_tracking row with
-// friend_id = NULL, and the verified LINE userId is kept in source_url as an
-// internal marker (`liff-pending:<lineAccountId>:<lineUserId>`; the LIFF/OAuth
-// writers never set source_url otherwise). The follow webhook claims those
-// rows: friend_id is filled in and the marker cleared, so each row becomes an
-// ordinary ref_tracking touch of the friend. Uses existing columns only.
+// Park verified pre-follow referral clicks under an account/user digest in the
+// primary key. A range lookup can claim them without scanning other accounts'
+// history or changing the schema. Claimed rows retain their stable tracking ID.
 
 /** Pending clicks older than this are not attributed (the click did not lead to the add). */
 export const PENDING_REF_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const PENDING_REF_MARKER = 'liff-pending:';
+
+async function pendingRefPrefix(lineUserId: string, lineAccountId: string | null): Promise<string> {
+  const key = new TextEncoder().encode(JSON.stringify([lineAccountId, lineUserId]));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', key));
+  return 'liff-pending:' + Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
 
 export async function recordPendingRefClick(
   db: D1Database,
   input: { lineUserId: string; lineAccountId: string | null; refCode: string; entryRouteId: string | null },
 ): Promise<void> {
-  await recordRefTracking(db, {
-    refCode: input.refCode,
-    friendId: null,
-    entryRouteId: input.entryRouteId,
-    sourceUrl: `${PENDING_REF_MARKER}${input.lineAccountId ?? ''}:${input.lineUserId}`,
-  });
+  const prefix = await pendingRefPrefix(input.lineUserId, input.lineAccountId);
+  const createdAt = jstNow();
+  await db.prepare(
+    `INSERT INTO ref_tracking (id, ref_code, entry_route_id, created_at) VALUES (?, ?, ?, ?)`,
+  ).bind(`${prefix}:${createdAt}:${crypto.randomUUID()}`, input.refCode, input.entryRouteId, createdAt).run();
 }
 
 /**
- * Attaches this LINE user's fresh pending clicks to the friend and returns the
- * latest ref (the click that led to the friend add), or null when none.
- * Clicks parked for a different LINE account are left untouched.
- * friends.ref_code stays first-touch.
+ * Attaches fresh clicks for this exact account and user and returns the most
+ * recent claimed ref. The friend update preserves first-touch attribution.
  */
 export async function claimPendingRefClicks(
   db: D1Database,
@@ -356,12 +353,20 @@ export async function claimPendingRefClicks(
   friendId: string,
 ): Promise<string | null> {
   const cutoff = toJstString(new Date(Date.now() - PENDING_REF_TTL_MS));
-  const marker = `${PENDING_REF_MARKER}${lineAccountId ?? ''}:${lineUserId}`;
-  const [attribution, clicks] = await db.batch<{ ref_code: string; created_at: string; id: string }>([
+  const prefix = await pendingRefPrefix(lineUserId, lineAccountId);
+  const from = `${prefix}:${cutoff}`;
+  const to = `${prefix};`; // Exclusive upper bound, immediately after ':'.
+  // The inner range reads the primary-key index, even on a database with many
+  // recent, unrelated rows that also have friend_id IS NULL.
+  const pending = `rowid IN (SELECT rowid FROM ref_tracking WHERE id >= ? AND id < ?)
+                   AND friend_id IS NULL AND created_at >= ?`;
+  const [latest] = await db.batch<{ ref_code: string }>([
+    db.prepare(
+      `SELECT ref_code FROM ref_tracking NOT INDEXED WHERE ${pending} ORDER BY created_at DESC, id DESC LIMIT 1`,
+    ).bind(from, to, cutoff),
     db.prepare(
       `WITH latest AS (
-         SELECT ref_code, created_at FROM ref_tracking
-         WHERE friend_id IS NULL AND source_url = ? AND created_at >= ?
+         SELECT ref_code, created_at FROM ref_tracking NOT INDEXED WHERE ${pending}
          ORDER BY created_at DESC, id DESC LIMIT 1
        )
        UPDATE friends
@@ -371,15 +376,10 @@ export async function claimPendingRefClicks(
            last_ref_at = CASE WHEN last_ref_at IS NULL OR last_ref_at <= (SELECT created_at FROM latest)
              THEN (SELECT created_at FROM latest) ELSE last_ref_at END
        WHERE id = ? AND EXISTS (SELECT 1 FROM latest)`,
-    ).bind(marker, cutoff, friendId),
+    ).bind(from, to, cutoff, friendId),
     db.prepare(
-      `UPDATE ref_tracking SET friend_id = ?, source_url = NULL
-       WHERE friend_id IS NULL AND source_url = ? AND created_at >= ?
-       RETURNING ref_code, created_at, id`,
-    ).bind(friendId, marker, cutoff),
+      `UPDATE ref_tracking NOT INDEXED SET friend_id = ? WHERE ${pending}`,
+    ).bind(friendId, from, to, cutoff),
   ]);
-  if (!attribution.meta.changes) return null;
-  const claimed = clicks.results;
-  claimed.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
-  return claimed[0]?.ref_code ?? null;
+  return latest.results[0]?.ref_code ?? null;
 }

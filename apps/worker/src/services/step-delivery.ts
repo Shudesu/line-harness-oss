@@ -23,7 +23,7 @@ import type { Message } from '@line-crm/line-sdk';
 import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
 import { getQuotaUsage, quotaEnabled, type QuotaEnv } from './quota.js';
 import { attachTagAndFireSideEffects } from './friend-tag-attach.js';
-import { describeStepDeliveryError, recordStepDeliveryError } from './step-delivery-errors.js';
+import { recordStepDeliveryError } from './step-delivery-errors.js';
 
 /**
  * Replace template variables in message content.
@@ -135,8 +135,7 @@ export function getLineApiErrorStatus(err: unknown): number | null {
 
 export function isPermanentLineDeliveryError(err: unknown): boolean {
   const status = getLineApiErrorStatus(err);
-  if (status === 429) return describeStepDeliveryError(err).reason === 'monthly_message_limit';
-  return status !== null && status >= 400 && status < 500 && ![408, 409].includes(status);
+  return status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status);
 }
 
 export async function processStepDeliveries(
@@ -192,7 +191,7 @@ export async function processStepDeliveries(
       console.error(`Error processing friend_scenario ${fs.id}:`, err);
       // A permanent LINE 4xx (invalid/unreachable recipient, invalid payload,
       // unauthorized channel, etc.) must not be recovered and retried forever.
-      // 408/409 and ordinary rate limits retain the existing 5-minute recovery.
+      // 408/409/429 retain the 5-minute recovery, including monthly-quota rejections.
       if (isPermanentLineDeliveryError(err)) {
         await pauseFriendScenarioDelivery(db, fs.id);
         console.warn(
