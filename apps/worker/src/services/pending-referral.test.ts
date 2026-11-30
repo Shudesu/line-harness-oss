@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { URL } from 'node:url';
 import { expect, it } from 'vitest';
 import { claimPendingRefClicks, recordPendingRefClick } from '@line-crm/db';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';

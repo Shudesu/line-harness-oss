@@ -13,7 +13,7 @@ describe('update banner deployment toggle', () => {
     expect(updateBanner).toContain('NEXT_PUBLIC_UPDATE_BANNER_ENABLED');
     expect(updateBanner).toContain("!== 'false'");
     expect(updateBanner).toContain('if (!updateBannerEnabled) return');
-    expect(updateBanner).toContain('getCurrentVersion()');
+    expect(updateBanner).toContain('getCurrentVersionCached()');
     expect(updateBanner).toContain('detectFork(current, manifest)');
   });
 });
