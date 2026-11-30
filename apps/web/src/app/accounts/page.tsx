@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import dynamic from 'next/dynamic'
 import { ArrowsDownUpIcon, CheckCircleIcon, PencilSimpleIcon, PlusIcon, TrashIcon } from '@phosphor-icons/react'
 import { Badge } from '@cloudflare/kumo/components/badge'
@@ -12,7 +12,7 @@ import { Input } from '@cloudflare/kumo/components/input'
 import { LayerCard } from '@cloudflare/kumo/components/layer-card'
 import { Loader } from '@cloudflare/kumo/components/loader'
 import { Switch } from '@cloudflare/kumo/components/switch'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
 import CcPromptButton from '@/components/cc-prompt-button'
@@ -27,6 +27,8 @@ import {
 import AccountSetupUrls from '@/components/accounts/account-setup-urls'
 import LinkBaseUrlSetting from '@/components/accounts/link-base-url-setting'
 import FollowerImportButton from '@/components/accounts/follower-import-button'
+import LineConnectFields, { type VerifyState } from '@/components/accounts/line-connect-fields'
+import { allFormatOk, nextActionAfterConnect } from '@/lib/line-credentials'
 
 const ReorderMode = dynamic(() => import('@/components/accounts/reorder-mode'), { ssr: false })
 const AccountEditModal = dynamic(() => import('@/components/accounts/account-edit-modal'), { ssr: false })
@@ -87,6 +89,10 @@ export default function AccountsPage() {
   const [createError, setCreateError] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [justCreated, setJustCreated] = useState<{ liffId: string | null } | null>(null)
+  const [verify, setVerify] = useState<VerifyState>({ status: 'idle' })
+  const autoOpened = useRef(false)
+  // 確認中に入力が変わったら、古い応答を捨てるための通し番号
+  const verifyTicket = useRef(0)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -108,13 +114,53 @@ export default function AccountsPage() {
 
   useEffect(() => { void load() }, [load])
 
-  const updateForm = (partial: Partial<AccountFormState>) =>
+  // 未接続なら、一覧ではなく接続画面を最初から開く（1回だけ）
+  useEffect(() => {
+    if (!loading && !error && accounts.length === 0 && !autoOpened.current) {
+      autoOpened.current = true
+      setShowCreate(true)
+    }
+  }, [loading, error, accounts.length])
+
+  const updateForm = (partial: Partial<AccountFormState>) => {
     setForm((current) => ({ ...current, ...partial }))
+    // 接続情報を変えたら、前回の確認結果は無効
+    if ('channelId' in partial || 'channelSecret' in partial || 'channelAccessToken' in partial) {
+      verifyTicket.current++
+      setVerify({ status: 'idle' })
+    }
+  }
+
+  const handleVerify = async () => {
+    const ticket = ++verifyTicket.current
+    setVerify({ status: 'checking' })
+    try {
+      const res = await api.lineAccounts.verifyCredentials({
+        channelId: form.channelId.trim(),
+        channelSecret: form.channelSecret.trim(),
+        channelAccessToken: form.channelAccessToken.trim(),
+      })
+      if (ticket !== verifyTicket.current) return
+      if (res.success && res.data) {
+        setVerify({ status: 'ok', displayName: res.data.displayName, basicId: res.data.basicId })
+        // 名前が空なら LINE 側の表示名を入れる（入力欄を1つ減らす）。入力済みなら触らない
+        const shown = res.data.displayName
+        if (shown) setForm((c) => (c.name.trim() ? c : { ...c, name: shown }))
+      } else {
+        setVerify({ status: 'fail', reason: res.reason ?? 'network' })
+      }
+    } catch (e) {
+      if (ticket !== verifyTicket.current) return
+      setVerify({ status: 'fail', reason: e instanceof ApiError && e.status === 400 ? 'bad_format' : 'network' })
+    }
+  }
 
   const closeCreate = () => {
     setShowCreate(false)
     setForm(emptyAccountFormState)
     setCreateError('')
+    verifyTicket.current++
+    setVerify({ status: 'idle' })
   }
 
   const handleCreate = async (event: React.FormEvent) => {
@@ -122,6 +168,10 @@ export default function AccountsPage() {
     setCreateError('')
     if (!form.channelId || !form.name || !form.channelAccessToken || !form.channelSecret) {
       setCreateError('Messaging APIの必須項目を入力してください')
+      return
+    }
+    if (!allFormatOk(form)) {
+      setCreateError('赤字で示した入力の間違いを直してください')
       return
     }
     setSubmitting(true)
@@ -143,6 +193,7 @@ export default function AccountsPage() {
         return
       }
       setJustCreated({ liffId: form.liffId.trim() || null })
+      setVerify({ status: 'idle' })
       closeCreate()
       await reloadAccounts()
     } catch {
@@ -252,7 +303,8 @@ export default function AccountsPage() {
             <CheckCircleIcon className="text-kumo-success" size={20} weight="fill" />
             <p className="text-sm font-semibold text-kumo-strong">アカウントを登録しました</p>
           </div>
-          <p className="mb-3 text-xs text-kumo-subtle">次にLINE Developers Consoleへ以下のURLを登録してください。</p>
+          <p className="mb-1 text-sm font-semibold text-kumo-strong">次にやること：{nextActionAfterConnect({ webhookConfirmed: false, friendCount: 0 }).label}</p>
+          <p className="mb-3 text-xs text-kumo-subtle">{nextActionAfterConnect({ webhookConfirmed: false, friendCount: 0 }).hint}</p>
           <AccountSetupUrls liffId={justCreated.liffId} heading="登録するURL" />
           <Button type="button" size="xs" variant="ghost" className="mt-3" onClick={() => setJustCreated(null)}>閉じる</Button>
         </LayerCard>
@@ -269,7 +321,8 @@ export default function AccountsPage() {
               onValueChange={(value) => updateForm({ name: value })}
               placeholder="メインアカウント"
             />
-            <AccountFormSections state={form} update={updateForm} showMessagingRequired />
+            <LineConnectFields value={form} onChange={updateForm} verify={verify} onVerify={() => void handleVerify()} />
+            <AccountFormSections state={form} update={updateForm} showMessagingRequired hideMessaging />
             <AccountSetupUrls liffId={form.liffId.trim() || null} />
             {createError ? <Banner variant="error" title="登録できません" description={createError} /> : null}
             <div className="flex gap-2">

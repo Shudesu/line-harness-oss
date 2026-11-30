@@ -705,6 +705,14 @@ export const api = {
         body: JSON.stringify(data),
       })
     },
+    // 接続前の実接続テスト。何も保存しない。失敗時は reason（日本語化は line-credentials.ts）
+    verifyCredentials: (data: { channelId: string; channelSecret: string; channelAccessToken: string }) =>
+      fetchApi<{
+        success: boolean
+        reason?: 'token_invalid' | 'secret_mismatch' | 'channel_id_mismatch' | 'credentials_mismatch' | 'network' | 'bad_format'
+        data?: { displayName: string | null; basicId: string | null; pictureUrl: string | null }
+        error?: string
+      }>('/api/line-accounts/verify-credentials', { method: 'POST', body: JSON.stringify(data) }),
     delete: (id: string) =>
       fetchApi<ApiResponse<null>>(`/api/line-accounts/${id}`, { method: 'DELETE' }),
     updateOrder: (ordered: Array<{ id: string; displayOrder: number }>) =>

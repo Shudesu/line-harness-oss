@@ -33,6 +33,8 @@ interface AccountContextValue {
   setSelectedAccountId: (id: string) => void
   refreshAccounts: () => Promise<void>
   loading: boolean
+  /** 取得に成功し、かつ 0 件のとき true（通信失敗では false）。未接続の初回導線に使う */
+  confirmedEmpty: boolean
 }
 
 const AccountContext = createContext<AccountContextValue | null>(null)
@@ -42,6 +44,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
   const authStatus = useAuthStatus()
   const [selectedAccountId, setSelectedAccountIdState] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [confirmedEmpty, setConfirmedEmpty] = useState(false)
 
   const setSelectedAccountId = useCallback((id: string) => {
     setSelectedAccountIdState(id)
@@ -58,6 +61,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
       if (res.success && res.data.length > 0) {
         const list = res.data as AccountWithStats[]
         setAccounts(list)
+        setConfirmedEmpty(false)
 
         // If current selection is invalid (e.g. deleted), fall back to first
         setSelectedAccountIdState((prev) => {
@@ -75,6 +79,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
       } else {
         setAccounts([])
         setSelectedAccountIdState(null)
+        setConfirmedEmpty(res.success)
       }
     } catch {
       // Failed to load accounts
@@ -94,7 +99,7 @@ export function AccountProvider({ children }: { children: ReactNode }) {
 
   return (
     <AccountContext.Provider
-      value={{ accounts, selectedAccountId, selectedAccount, setSelectedAccountId, refreshAccounts, loading }}
+      value={{ accounts, selectedAccountId, selectedAccount, setSelectedAccountId, refreshAccounts, loading, confirmedEmpty }}
     >
       {children}
     </AccountContext.Provider>

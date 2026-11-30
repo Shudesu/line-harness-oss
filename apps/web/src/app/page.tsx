@@ -3,6 +3,7 @@
 
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { api } from '@/lib/api'
 import type { AccountDeliveryHealth } from '@/lib/api'
 import { getApiBase } from '@/lib/api-base'
@@ -257,7 +258,13 @@ function DeliveryHealthSection() {
 }
 
 export default function DashboardPage() {
-  const { selectedAccountId, selectedAccount } = useAccount()
+  const { selectedAccountId, selectedAccount, confirmedEmpty } = useAccount()
+  const router = useRouter()
+
+  // ログイン直後に LINE が未接続なら、ダッシュボードより先に接続画面へ
+  useEffect(() => {
+    if (confirmedEmpty) router.replace('/accounts')
+  }, [confirmedEmpty, router])
   const [stats, setStats] = useState<DashboardStats>({
     friendCount: null,
     activeScenarioCount: null,
