@@ -1,6 +1,7 @@
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { Hono, type Context } from 'hono';
 import { resolveIgLink, type ResolvedIgLink } from '../lib/ig-link.js';
+import { applyPendingReferral } from '../services/pending-referral.js';
 import { createLiffQueryReader } from '../lib/liff-query.js';
 import {
   claimIgLinkToken,
@@ -11,6 +12,7 @@ import {
   linkFriendToUser,
   upsertFriend,
   getEntryRouteByRefCode,
+  recordPendingRefClick,
   recordRefTracking,
   addTagToFriend,
   getLineAccountByChannelId,
@@ -1259,6 +1261,36 @@ liffRoutes.post('/api/liff/link', async (c) => {
       db, lineUserId, matchedAccount?.id ?? null,
     );
     if (!friend) {
+      // First-time visitor from a referral link: LIFF calls this BEFORE the
+      // user adds the bot, so there is no friends row yet. Record the click as
+      // a pending ref_tracking row so the follow webhook can attribute it
+      // (friends.ref_code / route tag); otherwise the 流入元 is lost whenever
+      // the user doesn't return to LIFF after adding the bot.
+      if (body.ref && !body.ref.startsWith('xh:')) {
+        try {
+          const route = await getEntryRouteByRefCode(db, body.ref);
+          await recordPendingRefClick(db, {
+            lineUserId,
+            lineAccountId: matchedAccount?.id ?? null,
+            refCode: body.ref,
+            entryRouteId: route?.id ?? null,
+          });
+          // 競合対策: 保存前に follow が友だちを作り終えていると follow 側は保留行を
+          // 見つけられない。保存後にもう一度友だちを探し、いれば結び直す。
+          const late = await getFriendByLineUserIdForAccount(db, lineUserId, matchedAccount?.id ?? null);
+          if (late) {
+            await applyPendingReferral(db, {
+              lineUserId,
+              lineAccountId: matchedAccount?.id ?? null,
+              friendId: late.id,
+              defaultAccessToken: c.env.LINE_CHANNEL_ACCESS_TOKEN,
+              workerUrl: c.env.WORKER_URL,
+            });
+          }
+        } catch (err) {
+          console.error('Failed to record pending ref click:', err);
+        }
+      }
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 

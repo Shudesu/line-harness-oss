@@ -2,6 +2,7 @@ import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { timingSafeEqualString } from '@line-crm/shared';
 import { handleXGateWebhook } from '../services/x-gate-webhook.js';
 import { Hono } from 'hono';
+import { applyPendingReferral } from '../services/pending-referral.js';
 import { verifySignature, LineClient } from '@line-crm/line-sdk';
 import type { WebhookRequestBody, WebhookEvent, TextEventMessage } from '@line-crm/line-sdk';
 import { createStickerMessageContent } from '@line-crm/shared';
@@ -379,6 +380,27 @@ async function handleEvent(
     // account default whenever the webhook wins the race.
     const { getFriendById } = await import('@line-crm/db');
     let friendRefCode = (friend as { ref_code?: string | null }).ref_code ?? null;
+    if (!friendRefCode) {
+      // LIFF path: the referral link was opened BEFORE the friend add, so
+      // /api/liff/link recorded the click as a pending ref_tracking row (no
+      // friends row existed yet). Claim it now — this is the only place a
+      // first-time LIFF friend gets 流入元 (friends.ref_code) and the route tag.
+      try {
+        const pendingRef = await applyPendingReferral(db, {
+          lineUserId: userId,
+          lineAccountId,
+          friendId: friend.id,
+          defaultAccessToken: lineAccessToken,
+          workerUrl,
+        });
+        if (pendingRef) {
+          friendRefCode = pendingRef;
+          console.log('[follow] pending referral applied');
+        }
+      } catch (err) {
+        console.error('[follow] pending referral attribution failed', err);
+      }
+    }
     if (!friendRefCode) {
       for (let attempt = 0; attempt < 5; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 200));

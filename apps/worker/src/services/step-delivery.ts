@@ -1,3 +1,4 @@
+import { recordStepDeliveryError, describeStepDeliveryError } from './step-delivery-errors.js';
 import { parseMessageGroup, packMessageItems } from '@line-crm/shared';
 import { buildMessages, messagesToLogPayload } from './message-group.js';
 import { extractFlexAltText } from '../utils/flex-alt-text.js';
@@ -135,7 +136,8 @@ export function getLineApiErrorStatus(err: unknown): number | null {
 
 export function isPermanentLineDeliveryError(err: unknown): boolean {
   const status = getLineApiErrorStatus(err);
-  return status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status);
+  const monthlyLimit = status === 429 && describeStepDeliveryError(err).reason === 'monthly_message_limit';
+  return monthlyLimit || (status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status));
 }
 
 export async function processStepDeliveries(
@@ -179,24 +181,29 @@ export async function processStepDeliveries(
     if (sendCount >= sendBudget || attemptCount >= MAX_ATTEMPTS_PER_CRON) break;
     const fs = dueFriendScenarios[i];
     attemptCount++;
+    // Filled in by processSingleDelivery once the delivery account is known,
+    // so a failure diagnostic is filed under that account.
+    const deliveryContext: StepDeliveryContext = { lineAccountId: null };
     try {
       // Stealth: add small random delay between deliveries to avoid burst patterns
       if (i > 0) {
         await sleep(addJitter(50, 200));
       }
-      const sent = await processSingleDelivery(db, lineClient, fs, workerUrl);
+      const sent = await processSingleDelivery(db, lineClient, fs, workerUrl, deliveryContext);
       if (sent) sendCount++;
     } catch (err) {
       console.error(`Error processing friend_scenario ${fs.id}:`, err);
       // A permanent LINE 4xx (invalid/unreachable recipient, invalid payload,
       // unauthorized channel, etc.) must not be recovered and retried forever.
-      // 408/409/429 are transient and retain the existing 5-minute recovery.
+      // 408/409 and rate-limit 429 retain the existing recovery. A confirmed
+      // monthly-quota 429 needs operator review before resuming stale steps.
       if (isPermanentLineDeliveryError(err)) {
         await pauseFriendScenarioDelivery(db, fs.id);
         console.warn(
-          `[step-delivery] paused enrollment=${fs.id} after permanent LINE ${getLineApiErrorStatus(err)}`,
+          `[step-delivery] paused enrollment=${fs.id} after LINE ${getLineApiErrorStatus(err)} requiring operator review`,
         );
       }
+      await recordStepDeliveryError(db, fs.id, err, deliveryContext.lineAccountId);
       // Continue with next one.
     }
   }
@@ -240,6 +247,11 @@ export async function resolveScenarioDeliveryFriend(
   return enrolledFriend.line_account_id === null ? enrolledFriend : null;
 }
 
+/** Out-parameter: what a delivery attempt resolved before it returned or threw. */
+interface StepDeliveryContext {
+  lineAccountId: string | null;
+}
+
 async function processSingleDelivery(
   db: D1Database,
   lineClient: LineClient,
@@ -253,6 +265,7 @@ async function processSingleDelivery(
     started_at: string;
   },
   workerUrl?: string,
+  context?: StepDeliveryContext,
 ): Promise<boolean> {
   // Optimistic lock: claim this delivery (prevents duplicate sends from parallel workers)
   const claimed = await claimFriendScenarioForDelivery(db, fs.id, fs.current_step_order);
@@ -291,6 +304,10 @@ async function processSingleDelivery(
     await completeFriendScenario(db, fs.id);
     return false;
   }
+
+  // 実際に配信するアカウント。シナリオに紐づけがあればそれ、無ければ友だちの所属。
+  const deliveryAccountId = scenarioRow.line_account_id ?? friend.line_account_id ?? null;
+  if (context) context.lineAccountId = deliveryAccountId;
 
   // Get all steps for this scenario
   const steps = await getScenarioSteps(db, fs.scenario_id);
@@ -381,8 +398,6 @@ async function processSingleDelivery(
   // Auto-wrap URLs with tracking links + bake f=<friendId> into /t links —
   // shared pipeline with the instant first-step push (immediate-first-step.ts).
   // リンクの所有アカウントは実際に配信するアカウント (= friend の account) に合わせる
-  const friendAccountId = friend.line_account_id;
-  const deliveryAccountId = scenarioRow.line_account_id ?? friendAccountId;
   const { decorateForFriendPush } = await import('./auto-track.js');
   const tracked = await decorateForFriendPush(db, resolved.messageType, expandedContent, workerUrl, {
     lineAccountId: deliveryAccountId ?? null,
