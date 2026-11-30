@@ -70,6 +70,17 @@ export async function getScenarios(db: D1Database): Promise<ScenarioWithStepCoun
   return result.results;
 }
 
+export async function getActiveTagScenarios(
+  db: D1Database, tagId: string,
+): Promise<Pick<Scenario, 'id' | 'line_account_id'>[]> {
+  const { results } = await db.prepare(
+    `SELECT id, line_account_id FROM scenarios
+     WHERE trigger_type = 'tag_added' AND is_active = 1 AND trigger_tag_id = ?
+     ORDER BY created_at DESC`,
+  ).bind(tagId).all<Pick<Scenario, 'id' | 'line_account_id'>>();
+  return results;
+}
+
 export async function getScenarioById(
   db: D1Database,
   id: string,

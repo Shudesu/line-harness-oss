@@ -82,7 +82,7 @@ function setup(lane: Lane, edit?: string) {
     ? processScheduledBroadcasts(db, new LineClient('synthetic-default'), undefined, quotaEnv)
     : app.request(`/api/broadcasts/campaign/${lane === 'segment' ? 'send-segment' : 'send'}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      ...(lane === 'segment' ? { body: JSON.stringify({ conditions: { operator: 'AND', rules: [{ type: 'is_following', value: true }] } }) } : {}),
+      ...(lane === 'segment' ? { body: JSON.stringify({ conditions: { operator: 'AND', rules: [{ type: 'tag_exists', value: 'tag' }] } }) } : {}),
     }, { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default' });
   const fail = (phase: 'sender' | 'claim' | 'after-claim', competing = false) => { fault = { phase, competing }; };
   const editRequest = (body: Record<string, unknown>) => app.request('/api/broadcasts/campaign', {
@@ -122,6 +122,16 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(s.sqlite.prepare("SELECT status FROM broadcasts WHERE id = 'invalid'").get()).toEqual({ status: 'scheduled' });
     expect(s.row()).toMatchObject({ status: 'sent' });
     expect(s.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('excludes non-followers from explicit segment personalization preflight', async () => {
+    const s = setup('segment');
+    s.sqlite.exec(`UPDATE broadcasts SET target_type='segment',message_content='Hello {{name}}' WHERE id='campaign';
+      INSERT INTO friends(id,line_user_id,line_account_id,is_following) VALUES('non-follower','line-inactive','a',0);
+      INSERT INTO friend_tags(friend_id,tag_id) VALUES('non-follower','tag');`);
+    const response = await s.run();
+    expect((response as Response).status).toBe(202);
+    expect(s.row().status).toBe('sending');
   });
 
   it('edits a draft and clears only its old delivery state and insights', async () => {

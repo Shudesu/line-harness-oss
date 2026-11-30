@@ -13,6 +13,7 @@ import {
   getEntryRouteByRefCode,
   recordRefTracking,
   recordPendingRefClick,
+  getPendingRefReceipt,
   addTagToFriend,
   getLineAccountByChannelId,
   getLineAccountById,
@@ -1263,12 +1264,25 @@ liffRoutes.post('/api/liff/link', async (c) => {
       : null;
     const accountId = matchedAccount?.id ?? null;
     let friend = await getFriendByLineUserIdForAccount(db, lineUserId, accountId);
-    let refClickRecorded = false;
+    const receiptId = c.req.header('X-LIFF-Referral-Receipt');
+    const receipt = receiptId && body.ref
+      ? await getPendingRefReceipt(db, { id: receiptId, lineUserId, lineAccountId: accountId, refCode: body.ref })
+      : null;
+    let refClickRecorded = Boolean(receipt && (!receipt.friend_id || receipt.friend_id === friend?.id));
+    if (receipt?.friend_id === null && friend?.line_account_id === accountId && friend.is_following) {
+      await applyPendingReferral(db, {
+        lineUserId, lineAccountId: accountId, friendId: friend.id,
+        defaultAccessToken: matchedAccount?.channel_access_token ?? c.env.LINE_CHANNEL_ACCESS_TOKEN,
+        workerUrl: c.env.WORKER_URL,
+      });
+    }
     if ((!friend || friend.line_account_id !== accountId || !friend.is_following)
       && body.ref && !body.ref.startsWith('xh:') && !isReservedRef(body.ref)) {
       const route = await getEntryRouteByRefCode(db, body.ref);
       if (route?.is_active) {
-        await recordPendingRefClick(db, { lineUserId, lineAccountId: accountId, refCode: body.ref, entryRouteId: route.id });
+        const id = refClickRecorded && receiptId ? receiptId
+          : await recordPendingRefClick(db, { lineUserId, lineAccountId: accountId, refCode: body.ref, entryRouteId: route.id });
+        c.header('X-LIFF-Referral-Receipt', id);
         refClickRecorded = true;
         // Follow may have created the friend just before the tracking write.
         const refreshed = await getFriendByLineUserIdForAccount(db, lineUserId, accountId);

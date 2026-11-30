@@ -334,12 +334,26 @@ async function pendingRefPrefix(lineUserId: string, lineAccountId: string | null
 export async function recordPendingRefClick(
   db: D1Database,
   input: { lineUserId: string; lineAccountId: string | null; refCode: string; entryRouteId: string | null },
-): Promise<void> {
+): Promise<string> {
   const prefix = await pendingRefPrefix(input.lineUserId, input.lineAccountId);
   const createdAt = jstNow();
+  const id = `${prefix}:${createdAt}:${crypto.randomUUID()}`;
   await db.prepare(
     `INSERT INTO ref_tracking (id, ref_code, entry_route_id, created_at) VALUES (?, ?, ?, ?)`,
-  ).bind(`${prefix}:${createdAt}:${crypto.randomUUID()}`, input.refCode, input.entryRouteId, createdAt).run();
+  ).bind(id, input.refCode, input.entryRouteId, createdAt).run();
+  return id;
+}
+
+export async function getPendingRefReceipt(
+  db: D1Database,
+  input: { id: string; lineUserId: string; lineAccountId: string | null; refCode: string },
+): Promise<{ friend_id: string | null } | null> {
+  const prefix = await pendingRefPrefix(input.lineUserId, input.lineAccountId);
+  if (input.id.length > 150 || !input.id.startsWith(prefix + ':')) return null;
+  const cutoff = toJstString(new Date(Date.now() - PENDING_REF_TTL_MS));
+  return db.prepare(
+    'SELECT friend_id FROM ref_tracking WHERE id = ? AND ref_code = ? AND created_at >= ?',
+  ).bind(input.id, input.refCode, cutoff).first<{ friend_id: string | null }>();
 }
 
 /**

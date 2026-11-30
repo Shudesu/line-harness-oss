@@ -24,6 +24,8 @@ const dbMocks = {
   getAffiliateById: vi.fn().mockResolvedValue(null),
   addTagToFriend: vi.fn().mockResolvedValue(undefined),
   recordRefTracking: vi.fn().mockResolvedValue(undefined),
+  recordPendingRefClick: vi.fn().mockResolvedValue('synthetic-receipt'),
+  getPendingRefReceipt: vi.fn().mockResolvedValue(null),
   getLineAccountByChannelId: vi.fn().mockResolvedValue(null),
   getLineAccountById: vi.fn().mockResolvedValue(null),
 };
@@ -80,11 +82,11 @@ function installVerifyMock() {
   );
 }
 
-function link(ref: string) {
+function link(ref: string, receipt?: string) {
   return worker.fetch(
     new Request('https://worker.example.com/api/liff/link', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(receipt ? { 'X-LIFF-Referral-Receipt': receipt } : {}) },
       body: JSON.stringify({ idToken: 'tok', ref }),
     }),
     env,
@@ -110,6 +112,24 @@ describe('POST /api/liff/link — offer tag/scenario on affiliate-link friend ad
     dbMocks.getTrackedLinkById.mockResolvedValue(null);
     dbMocks.getAffiliateLinkByRefCode.mockResolvedValue(null);
     dbMocks.getAffiliateOfferById.mockResolvedValue(null);
+  });
+
+  it('carries the pre-follow tracking receipt across the LIFF retry', async () => {
+    dbMocks.getEntryRouteByRefCode.mockResolvedValue({ id: 'route', is_active: 1, tag_id: null, scenario_id: null });
+    dbMocks.getFriendByLineUserId.mockResolvedValue(null);
+    const first = await link('referral');
+    expect(first.status).toBe(404);
+    const receipt = first.headers.get('X-LIFF-Referral-Receipt');
+    expect(receipt).toBe('synthetic-receipt');
+
+    dbMocks.getFriendByLineUserId.mockResolvedValue({ id: 'F-1', line_account_id: null, user_id: 'U-uuid', is_following: 1 });
+    dbMocks.getPendingRefReceipt.mockResolvedValue({ friend_id: 'F-1' });
+    expect((await link('referral', receipt!)).status).toBe(200);
+    expect(dbMocks.recordPendingRefClick).toHaveBeenCalledTimes(1);
+    expect(dbMocks.recordRefTracking).not.toHaveBeenCalled();
+
+    expect((await link('referral')).status).toBe(200);
+    expect(dbMocks.recordRefTracking).toHaveBeenCalledTimes(1);
   });
 
   it('applies the offer tag when the ref is an offer-scoped affiliate link', async () => {

@@ -73,6 +73,23 @@ describe('tag automation side effects with real SQLite and mocked LINE transport
     } finally { s.sqlite.close(); }
   });
 
+  it('looks up matching scenarios without scanning unrelated steps', async () => {
+    const s = setup();
+    try {
+      s.scenario('matched', 'a');
+      s.scenario('unrelated', 'a', 'tag-b');
+      s.sqlite.exec(`WITH RECURSIVE seq(n) AS (
+        VALUES (1) UNION ALL SELECT n + 1 FROM seq WHERE n < 1000
+      )
+      INSERT INTO scenario_steps (id, scenario_id, step_order, message_type, message_content)
+      SELECT 'unrelated-' || n, 'unrelated', n, 'text', 'Synthetic step' FROM seq`);
+      const prepare = vi.spyOn(s.db, 'prepare');
+      await attachTagAndFireSideEffects(s.db, 'friend-a', 'tag-a');
+      expect(s.sqlite.prepare('SELECT scenario_id FROM friend_scenarios').all()).toEqual([{ scenario_id: 'matched' }]);
+      expect(prepare.mock.calls.some(([sql]) => sql.includes('JOIN scenario_steps'))).toBe(false);
+    } finally { s.sqlite.close(); }
+  });
+
   it('automatic tag attachment without a push context resolves the friend account token for menu switching', async () => {
     const s = setup();
     try {

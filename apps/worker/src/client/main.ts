@@ -50,14 +50,16 @@ const UUID_STORAGE_KEY = 'lh_uuid';
 // Bot basic ID — resolved dynamically from API after liff.init()
 let BOT_BASIC_ID = '';
 
-function apiCall(path: string, options?: RequestInit): Promise<Response> {
-  return fetch(path, {
-    ...options,
-    headers: {
-      'Content-Type': 'application/json',
-      ...options?.headers,
-    },
-  });
+let referralReceipt: string | null = null;
+
+async function apiCall(path: string, options?: RequestInit): Promise<Response> {
+  const headers = new Headers(options?.headers);
+  headers.set('Content-Type', 'application/json');
+  const linking = path === '/api/liff/link';
+  if (linking && referralReceipt) headers.set('X-LIFF-Referral-Receipt', referralReceipt);
+  const response = await fetch(path, { ...options, headers });
+  if (linking) referralReceipt = response.headers.get('X-LIFF-Referral-Receipt') ?? referralReceipt;
+  return response;
 }
 
 function getPage(): string | null {

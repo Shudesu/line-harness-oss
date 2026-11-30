@@ -31,7 +31,7 @@ const dbMocks = vi.hoisted(() => ({
   // しか無いときだけ line_accounts を正とする実装の、単体テスト側のスタブ。
   // 既定は「1本に決まらない」= null（＝従来どおり env / 既存の解決に委ねる）。
   resolveDefaultLineAccount: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
-  getScenarios: vi.fn(async () => []),
+  getActiveTagScenarios: vi.fn(async () => []),
   enqueueMileageEvent: vi.fn(async () => undefined),
   jstNow: vi.fn(),
   toJstString: vi.fn(),

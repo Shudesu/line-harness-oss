@@ -917,43 +917,16 @@ broadcasts.post('/api/broadcasts/:id/send-segment', async (c) => {
     if (quota.exceeded) {
       return c.json({ success: false, error: 'quota_exceeded', quota }, 403);
     }
-    if (quota.monthlyMessages.max > 0) {
-      const { buildSegmentQuery } = await import('../services/segment-query.js');
-      const { sql, bindings } = buildSegmentQuery(body.conditions);
-      const segAccountId = (existing as unknown as Record<string, unknown>).line_account_id as string | null;
-      let countSql = `SELECT COUNT(*) as count FROM (${sql}) q`;
-      const countBindings = [...bindings];
-      if (segAccountId) {
-        countSql = `SELECT COUNT(*) as count FROM (${sql.replace('WHERE', 'WHERE f.line_account_id = ? AND')}) q`;
-        countBindings.unshift(segAccountId);
-      }
-      const segCount = await c.env.DB.prepare(countSql).bind(...countBindings).first<{ count: number }>();
-      if (wouldExceedMonthlyQuota(quota, segCount?.count ?? 0)) {
+    const personalized = hasRecipientVariables(existing.message_content);
+    if (quota.monthlyMessages.max > 0 || personalized) {
+      const { total, missingName } = await countSegmentAudience(c.env.DB, existing, body.conditions);
+      if (quota.monthlyMessages.max > 0 && wouldExceedMonthlyQuota(quota, total)) {
         return c.json({ success: false, error: 'quota_exceeded', quota }, 403);
       }
-    }
-
-    if (hasRecipientVariables(existing.message_content)) {
-      const { buildSegmentQuery } = await import('../services/segment-query.js');
-      const { sql, bindings } = buildSegmentQuery(body.conditions);
-      const accountId = (existing as unknown as Record<string, unknown>).line_account_id as string | null;
-      let audienceSql = `SELECT COUNT(*) AS total,
-                                SUM(CASE WHEN q.display_name IS NULL OR trim(q.display_name) = '' THEN 1 ELSE 0 END) AS missing_name
-                           FROM (${sql}) q`;
-      const audienceBindings = [...bindings];
-      if (accountId) {
-        audienceSql = `SELECT COUNT(*) AS total,
-                              SUM(CASE WHEN q.display_name IS NULL OR trim(q.display_name) = '' THEN 1 ELSE 0 END) AS missing_name
-                         FROM (${sql.replace('WHERE', 'WHERE f.line_account_id = ? AND')}) q`;
-        audienceBindings.unshift(accountId);
-      }
-      const audience = await c.env.DB.prepare(audienceSql)
-        .bind(...audienceBindings)
-        .first<{ total: number; missing_name: number | null }>();
-      if (Number(audience?.missing_name ?? 0) > 0) {
+      if (personalized && missingName > 0) {
         return c.json({
           success: false,
-          error: `Cannot personalize broadcast: ${audience!.missing_name} recipient(s) have no display name`,
+          error: `Cannot personalize broadcast: ${missingName} recipient(s) have no display name`,
         }, 400);
       }
     }

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { URL } from 'node:url';
 import { expect, it, vi } from 'vitest';
-import { claimPendingRefClicks, recordPendingRefClick } from '@line-crm/db';
+import { claimPendingRefClicks, getPendingRefReceipt, recordPendingRefClick } from '@line-crm/db';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 
 it('claims recent clicks once and only for the matching LINE account', async () => {
@@ -12,7 +12,10 @@ it('claims recent clicks once and only for the matching LINE account', async () 
     const click = { lineUserId: 'synthetic-user', lineAccountId: 'account-a', entryRouteId: null };
     await recordPendingRefClick(db, { ...click, refCode: 'expired' });
     sqlite.exec("UPDATE ref_tracking SET created_at = '2000-01-01' WHERE ref_code = 'expired'");
-    await recordPendingRefClick(db, { ...click, refCode: 'recent' });
+    const id = await recordPendingRefClick(db, { ...click, refCode: 'recent' });
+    const receipt = { ...click, id, refCode: 'recent' };
+    expect(await getPendingRefReceipt(db, receipt)).toEqual({ friend_id: null });
+    expect(await getPendingRefReceipt(db, { ...receipt, lineAccountId: 'account-b' })).toBeNull();
     await recordPendingRefClick(db, { ...click, refCode: 'different-account', lineAccountId: 'account-b' });
 
     sqlite.exec(`WITH RECURSIVE seq(n) AS (
@@ -36,6 +39,7 @@ it('claims recent clicks once and only for the matching LINE account', async () 
     });
     const claim = () => claimPendingRefClicks(db, click.lineUserId, click.lineAccountId, 'friend');
     expect(await Promise.all([claim(), claim()])).toEqual(['recent', null]);
+    expect(await getPendingRefReceipt(db, receipt)).toEqual({ friend_id: 'friend' });
     expect(sqlite.prepare('SELECT ref_code, last_ref_code FROM friends WHERE id = ?').get('friend'))
       .toEqual({ ref_code: 'first-touch', last_ref_code: 'recent' });
     expect(sqlite.prepare('SELECT friend_id, source_url FROM ref_tracking WHERE ref_code = ?').get('recent'))

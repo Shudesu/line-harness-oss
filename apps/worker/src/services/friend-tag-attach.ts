@@ -1,5 +1,5 @@
 import {
-  getScenarios, enrollFriendInScenario, jstNow, enqueueMileageEvent,
+  getActiveTagScenarios, enrollFriendInScenario, jstNow, enqueueMileageEvent,
   getFriendById, getLineAccountById, getLineAccountByChannelId, resolveDefaultLineAccount,
 } from '@line-crm/db';
 import { fireEvent } from './event-bus.js';
@@ -76,41 +76,35 @@ export async function attachTagAndFireSideEffects(
     console.error('tag mileage enqueue failed:', error);
   }
 
-  const scenarios = await getScenarios(db);
+  const scenarios = await getActiveTagScenarios(db, tagId);
   for (const scenario of scenarios) {
-    if (
-      scenario.trigger_type === 'tag_added' &&
-      scenario.is_active &&
-      scenario.trigger_tag_id === tagId
-    ) {
-      const existing = await db
-        .prepare(`SELECT id FROM friend_scenarios WHERE friend_id = ? AND scenario_id = ?`)
-        .bind(friendId, scenario.id)
-        .first();
-      if (!existing) {
-        const enrollment = await enrollFriendInScenario(db, friendId, scenario.id);
-        if (push && enrollment) {
-          // Enrollment may intentionally target a UUID-linked friend in another
-          // account. Reuse the cron resolver instead of rejecting that workflow
-          // or sending another account's scenario through the source friend's bot.
-          const sourceFriend = await getFriendById(db, friendId);
-          const recipient = sourceFriend
-            ? await resolveScenarioDeliveryFriend(db, sourceFriend, scenario.line_account_id)
-            : null;
-          if (recipient?.is_following) {
-            const accountId = scenario.line_account_id ?? recipient.line_account_id;
-            const account = accountId
-              ? await getLineAccountById(db, accountId)
-              : push.accountChannelId
-                ? await getLineAccountByChannelId(db, push.accountChannelId)
-                : await resolveDefaultLineAccount(db);
-            if (account?.is_active && account.channel_access_token?.trim()) {
-              await pushImmediateFirstStep(db, recipient.id, scenario.id, {
-                ...push,
-                accountChannelId: account.channel_id,
-                defaultAccessToken: account.channel_access_token,
-              }, { enrollment, dispatch });
-            }
+    const existing = await db
+      .prepare(`SELECT id FROM friend_scenarios WHERE friend_id = ? AND scenario_id = ?`)
+      .bind(friendId, scenario.id)
+      .first();
+    if (!existing) {
+      const enrollment = await enrollFriendInScenario(db, friendId, scenario.id);
+      if (push && enrollment) {
+        // Enrollment may intentionally target a UUID-linked friend in another
+        // account. Reuse the cron resolver instead of rejecting that workflow
+        // or sending another account's scenario through the source friend's bot.
+        const sourceFriend = await getFriendById(db, friendId);
+        const recipient = sourceFriend
+          ? await resolveScenarioDeliveryFriend(db, sourceFriend, scenario.line_account_id)
+          : null;
+        if (recipient?.is_following) {
+          const accountId = scenario.line_account_id ?? recipient.line_account_id;
+          const account = accountId
+            ? await getLineAccountById(db, accountId)
+            : push.accountChannelId
+              ? await getLineAccountByChannelId(db, push.accountChannelId)
+              : await resolveDefaultLineAccount(db);
+          if (account?.is_active && account.channel_access_token?.trim()) {
+            await pushImmediateFirstStep(db, recipient.id, scenario.id, {
+              ...push,
+              accountChannelId: account.channel_id,
+              defaultAccessToken: account.channel_access_token,
+            }, { enrollment, dispatch });
           }
         }
       }
