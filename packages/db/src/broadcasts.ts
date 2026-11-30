@@ -441,6 +441,34 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
        AND julianday('now', '+9 hours') - julianday(batch_lock_at) > ${STALL_LOCK_REVOKE_DAYS_RESUMABLE}`,
     )
     .run();
+
+  // 4) Inline scheduled sends (target_type 'tag' / 'all') that were claimed by
+  //    processScheduledBroadcasts (scheduled → sending, batch_lock_at = claim
+  //    time) but whose invocation was terminated before processBroadcastSend
+  //    finished. No catch runs in that case, so the row stays 'sending' forever
+  //    with batch_offset = 0 and neither segment_conditions nor account_ids —
+  //    none of the queue recoveries above match it (#371).
+  //    Only rows with no evidence that anything reached LINE are returned to
+  //    'scheduled': no success_count, no line_request_id / aggregation_unit,
+  //    no sent_at and no messages_log row for the broadcast. The claim must be
+  //    older than the no-progress threshold (30 min), well beyond the longest
+  //    possible cron invocation, so a live send is never revoked. The immediate
+  //    send route clears batch_lock_at when it claims, so it never matches.
+  await db
+    .prepare(
+      `UPDATE broadcasts SET status = 'scheduled', batch_lock_at = NULL,
+              last_error = '送信処理が途中で中断されたため、予約配信を再送待ちに戻しました'
+       WHERE status = 'sending' AND batch_offset = 0
+       AND target_type IN ('tag', 'all')
+       AND segment_conditions IS NULL AND account_ids IS NULL
+       AND scheduled_at IS NOT NULL
+       AND sent_at IS NULL AND success_count = 0
+       AND line_request_id IS NULL AND aggregation_unit IS NULL
+       AND batch_lock_at IS NOT NULL
+       AND julianday('now', '+9 hours') - julianday(batch_lock_at) > ${STALL_LOCK_REVOKE_DAYS_NO_PROGRESS}
+       AND NOT EXISTS (SELECT 1 FROM messages_log ml WHERE ml.broadcast_id = broadcasts.id)`,
+    )
+    .run();
 }
 
 export async function updateBroadcastBatchProgress(

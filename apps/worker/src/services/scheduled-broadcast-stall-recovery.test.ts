@@ -1,0 +1,133 @@
+// #371: a scheduled tag / all broadcast whose invocation is terminated after
+// the scheduled → sending claim (CPU limit, deploy, ...) must not stay
+// 'sending' forever with nothing sent.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { URL } from 'node:url';
+import { Hono } from 'hono';
+import { LineClient } from '@line-crm/line-sdk';
+import { recoverStalledBroadcasts } from '@line-crm/db';
+import { sqliteD1 } from '../test-support/sqlite-d1.js';
+import { broadcasts } from '../routes/broadcasts.js';
+import { processScheduledBroadcasts } from './broadcast.js';
+
+vi.mock('./stealth.js', () => ({ sleep: async () => {}, calculateStaggerDelay: () => 0, addMessageVariation: (s: string) => s }));
+const schema = readFileSync(new URL('../../../../packages/db/bootstrap.sql', import.meta.url), 'utf8');
+const closes: Array<() => void> = [];
+afterEach(() => {
+  for (const close of closes.splice(0)) close();
+  vi.restoreAllMocks();
+});
+
+function setup(targetType: 'tag' | 'all') {
+  const { db, sqlite } = sqliteD1();
+  closes.push(() => sqlite.close());
+  sqlite.exec(schema);
+  db.batch = async <T>(statements: D1PreparedStatement[]) => {
+    sqlite.exec('BEGIN');
+    try { const result = []; for (const statement of statements) result.push(await statement.run<T>()); sqlite.exec('COMMIT'); return result; }
+    catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+  };
+  vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Real network forbidden'));
+  vi.spyOn(LineClient.prototype, 'getMessageQuotaConsumption').mockResolvedValue({ totalUsage: 0 });
+  const quota = vi.spyOn(LineClient.prototype, 'getMessageQuota').mockResolvedValue({ type: 'none' });
+  const multicast = vi.spyOn(LineClient.prototype, 'multicast').mockResolvedValue({ data: {}, requestId: 'synthetic' });
+  const sendAll = vi.spyOn(LineClient.prototype, 'broadcast').mockResolvedValue({ data: {}, requestId: 'synthetic' });
+
+  sqlite.exec("INSERT INTO tags(id,name) VALUES('tag','Audience')");
+  sqlite.prepare(
+    'INSERT INTO line_accounts(id,channel_id,name,channel_access_token,channel_secret,is_active) VALUES(?,?,?,?,?,1)',
+  ).run('a', 'a', 'a', 'test-token-a', 'synthetic-secret');
+  for (let i = 0; i < 3; i++) {
+    sqlite.prepare('INSERT INTO friends(id,line_user_id,display_name,line_account_id) VALUES(?,?,?,?)').run(`f${i}`, `line-f${i}`, `f${i}`, 'a');
+    sqlite.prepare("INSERT INTO friend_tags(friend_id,tag_id) VALUES(?,'tag')").run(`f${i}`);
+  }
+  sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,target_tag_id,line_account_id,status,scheduled_at,track_links)
+    VALUES('campaign','Campaign','text','Hello',?,?, 'a','scheduled','2000-01-01T00:00:00Z',0)`)
+    .run(targetType, targetType === 'tag' ? 'tag' : null);
+
+  const state = () => sqlite.prepare(
+    "SELECT status,success_count,sent_at,batch_offset,batch_lock_at,last_error FROM broadcasts WHERE id='campaign'",
+  ).get() as Record<string, unknown>;
+  // Move the recorded claim time into the past, as if the cron ticks kept
+  // failing for a while after the terminated invocation.
+  const ageClaim = (minutes: number) => sqlite.prepare(
+    `UPDATE broadcasts SET batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours', ?) WHERE id = 'campaign'`,
+  ).run(`-${minutes} minutes`);
+
+  /**
+   * Simulates the runtime terminating the cron invocation right after the
+   * claim: the pre-send quota lookup never settles, so neither the success path
+   * nor any catch runs — exactly the state left behind by exceededResources.
+   */
+  async function runTerminatedInvocation() {
+    quota.mockImplementationOnce(() => new Promise(() => {}));
+    void processScheduledBroadcasts(db, new LineClient('test-default'));
+    await vi.waitFor(() => expect(quota).toHaveBeenCalled());
+  }
+
+  return { db, sqlite, state, ageClaim, runTerminatedInvocation, multicast, sendAll };
+}
+
+describe('scheduled inline broadcast terminated mid-send (#371)', () => {
+  for (const targetType of ['tag', 'all'] as const) {
+    it(`${targetType}: is returned to scheduled once the claim is stale, then delivered once`, async () => {
+      const s = setup(targetType);
+      await s.runTerminatedInvocation();
+
+      expect(s.state()).toMatchObject({ status: 'sending', success_count: 0, sent_at: null, batch_offset: 0 });
+      expect(s.state().batch_lock_at).toEqual(expect.any(String));
+
+      // A fresh claim may still belong to a live invocation: leave it alone.
+      s.ageClaim(5);
+      await recoverStalledBroadcasts(s.db);
+      expect(s.state().status).toBe('sending');
+
+      s.ageClaim(31);
+      await recoverStalledBroadcasts(s.db);
+      expect(s.state()).toMatchObject({ status: 'scheduled', batch_lock_at: null });
+      expect(s.state().last_error).toEqual(expect.any(String));
+
+      await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+      expect(s.state()).toMatchObject({ status: 'sent', success_count: 3, last_error: null, batch_lock_at: null });
+      expect(targetType === 'tag' ? s.multicast : s.sendAll).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it('does not revert a stale claim once a batch was logged as sent', async () => {
+    const s = setup('tag');
+    await s.runTerminatedInvocation();
+    s.sqlite.prepare(`INSERT INTO messages_log(id,friend_id,direction,message_type,content,broadcast_id,source,created_at)
+      VALUES('log','f0','outgoing','text','Hello','campaign','broadcast','2000-01-01T00:00:00Z')`).run();
+    s.ageClaim(31);
+    await recoverStalledBroadcasts(s.db);
+    expect(s.state().status).toBe('sending');
+  });
+
+  it('does not revert a stale claim once LINE accepted the broadcast', async () => {
+    const s = setup('all');
+    await s.runTerminatedInvocation();
+    s.sqlite.prepare("UPDATE broadcasts SET line_request_id = 'req' WHERE id = 'campaign'").run();
+    s.ageClaim(31);
+    await recoverStalledBroadcasts(s.db);
+    expect(s.state().status).toBe('sending');
+  });
+
+  it('an immediate send clears a claim time left by an earlier scheduled attempt', async () => {
+    const s = setup('tag');
+    s.sqlite.prepare(
+      "UPDATE broadcasts SET status = 'draft', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours', '-2 hours') WHERE id = 'campaign'",
+    ).run();
+    // The immediate route claims and then stalls before sending.
+    const quota = vi.mocked(LineClient.prototype.getMessageQuota);
+    quota.mockImplementationOnce(() => new Promise(() => {}));
+    const app = new Hono();
+    app.route('/', broadcasts);
+    void app.request('/api/broadcasts/campaign/send', { method: 'POST' }, { DB: s.db, LINE_CHANNEL_ACCESS_TOKEN: 'test-default' });
+    await vi.waitFor(() => expect(quota).toHaveBeenCalled());
+
+    expect(s.state()).toMatchObject({ status: 'sending', batch_lock_at: null });
+    await recoverStalledBroadcasts(s.db);
+    expect(s.state().status).toBe('sending');
+  });
+});

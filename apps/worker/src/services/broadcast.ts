@@ -530,9 +530,17 @@ export async function processScheduledBroadcasts(
     }
     try {
       await resolveBroadcastSender(db, broadcast, lineClient);
-      // Optimistic lock: claim this broadcast (scheduled → sending)
+      // Optimistic lock: claim this broadcast (scheduled → sending).
+      // batch_lock_at records the claim time. If the runtime terminates this
+      // invocation before processBroadcastSend finishes (CPU limit, deploy,
+      // ...), no catch runs and the row stays 'sending'; recoverStalledBroadcasts
+      // uses this timestamp to put an untouched inline (tag / all) send back
+      // to 'scheduled' (#371).
       const lockResult = await db
-        .prepare(`UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'scheduled'`)
+        .prepare(
+          `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
+           WHERE id = ? AND status = 'scheduled'`,
+        )
         .bind(broadcast.id)
         .run();
       if (!lockResult.meta.changes || lockResult.meta.changes === 0) continue;
@@ -543,7 +551,7 @@ export async function processScheduledBroadcasts(
       if (err instanceof BroadcastDeliveryError) continue;
       // Reset to scheduled so it can be retried next cron
       try {
-        await db.prepare(`UPDATE broadcasts SET status = 'scheduled' WHERE id = ? AND status = 'sending'`)
+        await db.prepare(`UPDATE broadcasts SET status = 'scheduled', batch_lock_at = NULL WHERE id = ? AND status = 'sending'`)
           .bind(broadcast.id).run();
       } catch (resetErr) {
         console.error(`Failed to reset broadcast ${broadcast.id} status:`, resetErr);

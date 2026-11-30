@@ -866,18 +866,20 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     // 即時送信パスには recoverStalledBroadcasts がない)
 
     // atomic lock — 'draft' と 'scheduled' を分けて単一 UPDATE で claim する。
+    // batch_lock_at = NULL: 以前の予約 claim の時刻が残っていると、進行中の即時送信を
+    // recoverStalledBroadcasts が「固着した予約配信」と誤認して scheduled に戻し得る (#371)。
     // 各 UPDATE は単一 write statement なので read-then-write transaction の
     // SQLITE_BUSY_SNAPSHOT を引き起こさず、claim 成功時の status も WHERE 句から
     // 一意に確定する (rollback 時の status 復元に使用)。
     let claimedStatus: 'draft' | 'scheduled' | null = null;
     const draftClaim = await c.env.DB.prepare(
-      `UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'draft'`
+      `UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = ? AND status = 'draft'`
     ).bind(id).run();
     if (draftClaim.meta.changes) {
       claimedStatus = 'draft';
     } else {
       const schedClaim = await c.env.DB.prepare(
-        `UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'scheduled'`
+        `UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = ? AND status = 'scheduled'`
       ).bind(id).run();
       if (schedClaim.meta.changes) {
         claimedStatus = 'scheduled';
