@@ -24,6 +24,7 @@ import type { Message } from '@line-crm/line-sdk';
 import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
 import { getQuotaUsage, quotaEnabled, type QuotaEnv } from './quota.js';
 import { fireEvent } from './event-bus.js';
+import { recordStepDeliveryError } from './step-delivery-errors.js';
 
 /**
  * Replace template variables in message content.
@@ -135,7 +136,11 @@ export function getLineApiErrorStatus(err: unknown): number | null {
 
 export function isPermanentLineDeliveryError(err: unknown): boolean {
   const status = getLineApiErrorStatus(err);
-  return status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status);
+  if (status === null) return false;
+  // 429 is normally transient, but LINE's monthly message limit will not clear
+  // on the next tick: pause the enrollment so it is not retried forever.
+  if (status === 429) return /monthly limit|monthly quota/i.test(err instanceof Error ? err.message : '');
+  return status >= 400 && status < 500 && ![408, 409].includes(status);
 }
 
 export async function processStepDeliveries(
@@ -193,6 +198,20 @@ export async function processStepDeliveries(
       // 408/409/429 are transient and retain the existing 5-minute recovery.
       if (isPermanentLineDeliveryError(err)) {
         await pauseFriendScenarioDelivery(db, fs.id);
+        // Internal diagnostic filed under the account the delivery resolved to
+        // (scenario account, else the enrolled friend's). Never throws.
+        let diagnosticAccountId: string | null = null;
+        try {
+          const scenarioRow = await db
+            .prepare('SELECT line_account_id FROM scenarios WHERE id = ?')
+            .bind(fs.scenario_id)
+            .first<{ line_account_id: string | null }>();
+          const enrolled = scenarioRow?.line_account_id ? null : await getFriendById(db, fs.friend_id);
+          diagnosticAccountId = scenarioRow?.line_account_id ?? enrolled?.line_account_id ?? null;
+        } catch {
+          // fall through with an unscoped diagnostic
+        }
+        await recordStepDeliveryError(db, fs.id, err, diagnosticAccountId);
         console.warn(
           `[step-delivery] paused enrollment=${fs.id} after permanent LINE ${getLineApiErrorStatus(err)}`,
         );

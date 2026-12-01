@@ -1,3 +1,5 @@
+import { apiErrorMessage } from './api-error-message'
+import type { VerifyReason } from './line-credentials'
 import type {
   Friend,
   Tag,
@@ -158,11 +160,14 @@ const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
  */
 export class ApiError extends Error {
   readonly status: number
+  /** サーバーが返した `error`（分岐用。画面にはそのまま出さず `message` を使う） */
+  readonly code?: string
 
-  constructor(status: number) {
-    super(`API error: ${status}`)
+  constructor(status: number, code?: string) {
+    super(apiErrorMessage(status, code))
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
 }
 
@@ -183,7 +188,11 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
       ...options?.headers,
     },
   })
-  if (!res.ok) throw new ApiError(res.status)
+  if (!res.ok) {
+    // サーバーの `error` 文字列だけを拾う（本文が JSON でなくても status で投げる）
+    const body = await res.json().catch(() => null) as { error?: unknown } | null
+    throw new ApiError(res.status, typeof body?.error === 'string' ? body.error : undefined)
+  }
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
 }
@@ -650,6 +659,18 @@ export const api = {
     deliveryHealth: () =>
       fetchApi<ApiResponse<{ insightDate: string; accounts: AccountDeliveryHealth[] }>>(
         '/api/line-accounts/delivery-health',
+      ),
+    // 接続前の実接続テスト（何も保存しない）。reason は失敗の種類を表すコード。
+    verifyCredentials: (data: { channelId: string; channelSecret: string; channelAccessToken: string }) =>
+      fetchApi<ApiResponse<{ displayName: string | null; basicId: string | null }> & { reason?: VerifyReason }>(
+        '/api/line-accounts/verify-credentials',
+        { method: 'POST', body: JSON.stringify(data) },
+      ),
+    // Webhook URL を Worker の期待 URL に設定する。別 URL が設定済みなら confirm=true が必要（409）。
+    setWebhookEndpoint: (id: string, confirm: boolean) =>
+      fetchApi<ApiResponse<{ status?: string; warning?: string }>>(
+        `/api/line-accounts/${id}/webhook-endpoint`,
+        { method: 'PUT', body: JSON.stringify({ confirm }) },
       ),
     get: (id: string) =>
       fetchApi<ApiResponse<LineAccount>>(`/api/line-accounts/${id}`),

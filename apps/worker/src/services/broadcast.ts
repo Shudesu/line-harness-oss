@@ -1,6 +1,7 @@
 import { claimBroadcastStart } from './broadcast-start-claim.js';
 import { buildMessages } from './message-group.js';
-import { countSegmentAudience, savedSegmentAudience } from './saved-segment.js';
+import { countSegmentAudience, parseSavedSegmentConditions, savedSegmentAudience } from './saved-segment.js';
+import type { SegmentCondition } from './segment-query.js';
 import { BroadcastDeliveryError, BROADCAST_RECORDING_ERROR, broadcastDeliveryFailure, isDefiniteLineRejection } from './broadcast-delivery-error.js';
 import { BroadcastSenderError, resolveBroadcastSender } from './broadcast-sender.js';
 import { extractFlexAltText } from '../utils/flex-alt-text.js';
@@ -213,6 +214,30 @@ export async function processBroadcastSend(
           SET status = 'sending', batch_offset = 0, total_count = ?, segment_conditions = ?
         WHERE id = ?`,
     ).bind(total, JSON.stringify(segmentAudience), broadcast.id).run();
+    return (await getBroadcastById(db, broadcastId))!;
+  }
+
+  // An explicit segment target carries its own conditions: queue it as-is for
+  // the resumable executor. Without this it would fall through every branch
+  // below and be marked 'sent' with zero recipients and nothing delivered.
+  if (broadcast.target_type === 'segment') {
+    const raw = (broadcast as unknown as Record<string, unknown>).segment_conditions;
+    let conditions: SegmentCondition | null;
+    try {
+      conditions = parseSavedSegmentConditions(raw);
+    } catch {
+      throw new Error('Saved segment conditions are invalid; edit the broadcast conditions before sending');
+    }
+    if (!conditions) {
+      throw new Error('Segment broadcast has no conditions; edit the broadcast before sending');
+    }
+    const { total, missingName } = await countSegmentAudience(db, broadcast, conditions);
+    if (hasRecipientVariables(broadcast.message_content) && missingName > 0) {
+      throw new Error(`Cannot personalize broadcast: ${missingName} recipient(s) have no display name`);
+    }
+    await db.prepare(
+      `UPDATE broadcasts SET status = 'sending', batch_offset = 0, total_count = ? WHERE id = ?`,
+    ).bind(total, broadcast.id).run();
     return (await getBroadcastById(db, broadcastId))!;
   }
 
