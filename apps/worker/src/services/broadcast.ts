@@ -218,7 +218,8 @@ export async function processBroadcastSend(
   }
 
   // An explicit segment target carries its own conditions: queue it as-is for
-  // the resumable executor. Without this it would fall through every branch
+  // the resumable executor (the caller's claim already set status='sending';
+  // only the total is recorded here, never resetting a running queue's progress). Without this it would fall through every branch
   // below and be marked 'sent' with zero recipients and nothing delivered.
   if (broadcast.target_type === 'segment') {
     const raw = (broadcast as unknown as Record<string, unknown>).segment_conditions;
@@ -236,7 +237,7 @@ export async function processBroadcastSend(
       throw new Error(`Cannot personalize broadcast: ${missingName} recipient(s) have no display name`);
     }
     await db.prepare(
-      `UPDATE broadcasts SET status = 'sending', batch_offset = 0, total_count = ? WHERE id = ?`,
+      `UPDATE broadcasts SET total_count = ? WHERE id = ? AND status = 'sending' AND batch_offset = 0`,
     ).bind(total, broadcast.id).run();
     return (await getBroadcastById(db, broadcastId))!;
   }
