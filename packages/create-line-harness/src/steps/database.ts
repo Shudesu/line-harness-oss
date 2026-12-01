@@ -295,7 +295,7 @@ async function applySqlFile(
     }
     try {
       await runD1WithRetry(
-        ["d1", "execute", databaseName, "--remote", "--command", statement],
+        ["d1", "execute", databaseName, "--remote", "--command", head],
         contextLabel,
       );
       if (isAddColumn) addedColumn = true;

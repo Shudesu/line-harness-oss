@@ -11,7 +11,7 @@ const dbMocks = {
   deleteAutomation: vi.fn(),
   getAutomationLogs: vi.fn(),
 };
-vi.mock('@line-crm/db', () => dbMocks);
+vi.mock('@line-crm/db', async () => ({ ...await vi.importActual('@line-crm/db'), ...dbMocks }));
 
 const { automations } = await import('./automations.js');
 
@@ -140,5 +140,22 @@ describe('GET /api/automations?lineAccountId=X', () => {
     expect(res.status).toBe(200);
     const body = (await res.json()) as { success: boolean; data: unknown[] };
     expect(body.data).toEqual([]);
+  });
+});
+
+
+describe('automation action validation errors', () => {
+  test.each(['POST', 'PUT'])('%s returns 400 for invalid actions', async (method) => {
+    const { AutomationActionError } = await import('@line-crm/db');
+    dbMocks.createAutomation.mockRejectedValue(new AutomationActionError('action.tagId is required'));
+    dbMocks.updateAutomation.mockRejectedValue(new AutomationActionError('action.tagId is required'));
+    dbMocks.getAutomationById.mockResolvedValue({ id: 'a-1', ...rowBase });
+    const { db } = makeAutomationDb([]);
+    const response = await setupApp(db).request('/api/automations' + (method === 'PUT' ? '/a-1' : ''), {
+      method, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'rule', eventType: 'follow', actions: [{ type: 'add_tag' }] }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ success: false, error: 'action.tagId is required' });
   });
 });
