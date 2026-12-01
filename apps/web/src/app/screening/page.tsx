@@ -2,7 +2,7 @@
 
 // 軌道（朝活）の「二次審査」タブ：一次を通した人を、いまどの段階にいるかで分けて並べる。
 // 段階は印（軌_1次通過 など）で決まり、残り時間は印が付いた日時から数える。
-// 見るだけの画面。印を付ける操作は今までどおり友だち管理・個別チャットから。
+// 見るだけの画面。印を付ける操作はフォーム回答の画面（審査の欄）か友だち管理から。
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import Link from 'next/link'
 import { fetchApi } from '@/lib/api'

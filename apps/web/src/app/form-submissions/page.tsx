@@ -5,6 +5,9 @@ import Link from 'next/link'
 import { fetchApi } from '@/lib/api'
 import { countryFlag } from '@/lib/country-flag'
 import Header from '@/components/layout/header'
+import { useAccount } from '@/contexts/account-context'
+import { isAsakatsuAccount } from '@/lib/account-look'
+import { APPLY_FORM_ID, useScreeningStatus, ScreeningCell } from '@/components/form-submissions/screening-actions'
 
 interface UsedByAccount {
   id: string
@@ -77,6 +80,10 @@ export default function FormSubmissionsPage() {
   const [subLoading, setSubLoading] = useState(false)
   const [page, setPage] = useState(1)
   const [detailSubmission, setDetailSubmission] = useState<Submission | null>(null)
+  const { selectedAccountId, selectedAccount } = useAccount()
+  // 軌道の入会審査フォームを開いているときだけ、合否の欄を出す
+  const showScreening = selectedFormId === APPLY_FORM_ID && isAsakatsuAccount(selectedAccount)
+  const screening = useScreeningStatus(selectedAccountId, showScreening)
 
   const loadForms = useCallback(async () => {
     setLoading(true)
@@ -245,11 +252,20 @@ export default function FormSubmissionsPage() {
             <div className="bg-white rounded-lg border border-gray-200 p-8 text-center text-gray-400 text-sm">回答がありません</div>
           ) : (
             <>
+              {showScreening && (
+                <p className="text-xs text-gray-500 mb-2">
+                  「審査」の欄のボタンで合否を付けられます。押すとすぐ本人の LINE に案内が届きます。
+                  {screening.error && <span className="text-red-600 ml-2">{screening.error}</span>}
+                </p>
+              )}
               <div className="bg-white rounded-lg border border-gray-200 overflow-x-auto">
                 <table className="w-full min-w-[700px]">
                   <thead className="bg-gray-50 border-b border-gray-200">
                     <tr>
                       <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase whitespace-nowrap">名前</th>
+                      {showScreening && (
+                        <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase whitespace-nowrap">審査</th>
+                      )}
                       <th className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase whitespace-nowrap">日時</th>
                       {fieldKeys.slice(0, 4).map((key) => (
                         <th key={key} className="px-4 py-3 text-left text-xs font-semibold text-gray-500 uppercase whitespace-nowrap">
@@ -281,6 +297,22 @@ export default function FormSubmissionsPage() {
                             <span>{sub.friendName || '不明'}</span>
                           )}
                         </td>
+                        {showScreening && (
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            {sub.friendId ? (
+                              <ScreeningCell
+                                friendId={sub.friendId}
+                                name={sub.friendName || '不明'}
+                                isHighSchool={String(sub.data.age_attribute ?? '').includes('高校生')}
+                                tagIdOf={screening.tagIdOf}
+                                tags={screening.tagsByFriend.get(sub.friendId)}
+                                onDone={screening.reload}
+                              />
+                            ) : (
+                              <span className="text-[11px] text-gray-300">—</span>
+                            )}
+                          </td>
+                        )}
                         <td className="px-4 py-3 text-xs text-gray-400 whitespace-nowrap">
                           {new Date(sub.createdAt).toLocaleString('ja-JP', {
                             month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
