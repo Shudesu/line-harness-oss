@@ -289,12 +289,25 @@ export default function Sidebar() {
       }
     }
     fetchCount()
-    const id = setInterval(fetchCount, 5 * 60_000)
-    const onRefresh = () => { void fetchCount() }
+    // 画面を見ていない間は数字を更新しない（開きっぱなしのタブで D1 の読み取りを
+    // 消費しないため・2026-12-02）。戻ってきたとき前回から 5 分以上たっていれば読み直す。
+    let lastFetchedAt = Date.now()
+    const fetchIfVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      lastFetchedAt = Date.now()
+      void fetchCount()
+    }
+    const id = setInterval(fetchIfVisible, 5 * 60_000)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && Date.now() - lastFetchedAt >= 5 * 60_000) fetchIfVisible()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    const onRefresh = () => { lastFetchedAt = Date.now(); void fetchCount() }
     window.addEventListener(UNANSWERED_REFRESH_EVENT, onRefresh)
     return () => {
       cancelled = true
       clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisible)
       window.removeEventListener(UNANSWERED_REFRESH_EVENT, onRefresh)
     }
   }, [])

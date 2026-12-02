@@ -87,8 +87,20 @@ export default function InboxPage() {
 
   useEffect(() => {
     loadAll()
-    const id = setInterval(loadAll, POLL_INTERVAL_MS)
-    return () => clearInterval(id)
+    // 画面を見ていない間（別タブ・最小化・スマホのロック中）は自動更新しない。
+    // 開きっぱなしのタブが 30 秒ごとに未対応判定を走らせ、D1 の 1 日の読み取り上限を
+    // 使い切ったため（2026-12-02）。戻ってきたら即座に 1 回読み直す。
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible') loadAll()
+    }, POLL_INTERVAL_MS)
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') loadAll()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      clearInterval(id)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
   }, [loadAll])
 
   // ── client-side filter ──
