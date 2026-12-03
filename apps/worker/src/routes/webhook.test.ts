@@ -28,6 +28,7 @@ vi.mock('@line-crm/db', () => ({
   getMessageTemplateById: vi.fn(),
   getFriendById: vi.fn(),
   getScenarioAccountId: vi.fn(),
+  getLineAccountById: vi.fn(),
   hasFollowingLinkedFriend: vi.fn(),
   getTemplateById: vi.fn(),
   recordSignatureFailure: vi.fn().mockResolvedValue(undefined),
@@ -68,6 +69,7 @@ import {
   enrollFriendInScenario,
   getEntryRouteByRefCode,
   getFriendByLineUserId,
+  getLineAccountById,
   getLineAccounts,
   getScenarioAccountId,
   hasFollowingLinkedFriend,
@@ -671,14 +673,18 @@ describe('POST /webhook — first-contact existing friends', () => {
 
 describe('POST /webhook — referral route owned by another account', () => {
   test.each([
-    ['enrolls its scenario only', true, 1],
-    ['drops it entirely', false, 0],
-  ])('follow with linked identity: %s (%s)', async (_label, linked, enrollCalls) => {
+    ['enrolls its scenario only', true, 1, true],
+    ['drops it entirely', false, 0, true],
+    ['drops it on a webhook matching no account row', false, 0, false],
+  ])('follow with linked identity: %s (%s)', async (_label, linked, enrollCalls, registered) => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.mocked(verifySignature).mockResolvedValue(true);
-    vi.mocked(getLineAccounts).mockResolvedValue([
-      { id: 'acct-b', is_active: 1, channel_secret: 'env-default-secret', channel_access_token: 'tok-b' },
-    ] as never);
+    vi.mocked(getLineAccounts).mockResolvedValue((registered
+      ? [{ id: 'acct-b', is_active: 1, channel_secret: 'env-default-secret', channel_access_token: 'tok-b' }]
+      : []) as never);
+    vi.mocked(getLineAccountById).mockResolvedValue(
+      { id: 'acct-a', channel_access_token: 'tok-a' } as never,
+    );
     lineClientMocks.getProfile.mockResolvedValue({ displayName: 'Tester' });
     vi.mocked(upsertFriend).mockResolvedValue({
       id: 'f-1', ref_code: 'stale-ref', line_user_id: 'U1', created_at: '2026-01-01',

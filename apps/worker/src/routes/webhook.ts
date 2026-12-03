@@ -17,6 +17,7 @@ import {
   getEntryRouteByRefCode,
   getMessageTemplateById,
   getScenarioAccountId,
+  getLineAccountById,
   hasFollowingLinkedFriend,
   recordSignatureFailure,
   recordSignatureSuccess,
@@ -27,6 +28,7 @@ import { fireEvent } from '../services/event-bus.js';
 import { matchAndReply } from '../services/auto-reply.js';
 import { buildMessage } from '../services/step-delivery.js';
 import { pushImmediateFirstStep } from '../services/immediate-first-step.js';
+import { senderOwnsScenario } from '../services/scenario-sender.js';
 import type { Env } from '../index.js';
 import { awardActivityMileage } from '../services/activity-mileage.js';
 import { replyViaHarnessProxy } from '../services/line-proxy-send.js';
@@ -407,15 +409,24 @@ async function handleEvent(
     // follows the owner (e.g. a pool route) — enrolled here, delivered through
     // that identity.
     let linkedScenarioId: string | null = null;
-    if (referralRoute?.scenario_id && lineAccountId) {
+    if (referralRoute?.scenario_id) {
       const routeAccountId = await getScenarioAccountId(db, referralRoute.scenario_id);
-      if (routeAccountId && routeAccountId !== lineAccountId) {
+      // A webhook that matched no account row is judged by its access token.
+      if (
+        routeAccountId &&
+        !senderOwnsScenario(
+          lineAccountId ? null : await getLineAccountById(db, routeAccountId),
+          routeAccountId,
+          lineAccountId,
+          lineAccessToken,
+        )
+      ) {
         if (await hasFollowingLinkedFriend(db, friend.id, routeAccountId)) {
           linkedScenarioId = referralRoute.scenario_id;
         }
         console.error(
           `[follow] referral route ignored: ref=${friendRefCode} belongs to account ` +
-            `${routeAccountId}, not ${lineAccountId} (friend ${friend.id}, ` +
+            `${routeAccountId}, not ${lineAccountId ?? 'default token'} (friend ${friend.id}, ` +
             `linked delivery ${linkedScenarioId ? 'kept' : 'unavailable'})`,
         );
         referralRoute = null;

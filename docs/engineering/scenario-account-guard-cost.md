@@ -8,7 +8,7 @@ writes, cron jobs, polling or retries.
 | --- | --- | --- |
 | `enrollFriendInScenario` | friend by primary key; only on an account mismatch, the friend's `user_id` and, when set, one linked lookup | one row each; then the rows sharing that person's `user_id` (`idx_friends_user_id`) |
 | `pushImmediateFirstStep` | scenario account, friend, and the caller's channel (not for replies); the existing sender resolution | primary key / account registry |
-| follow webhook with a scenario referral | scenario owner; only on a mismatch, the linked lookup | primary key; then one person's rows |
+| follow webhook with a scenario referral | scenario owner (plus its account row when the webhook matched none); only on a mismatch, the linked lookup | primary key; then one person's rows |
 | OAuth callback with a scenario referral | scenario owner and the sender resolution (requested channel, friend's account, or default); the scenario account only when no sender row resolves, plus once per bound friend_add scenario in that case after a route is ignored | primary key / account registry |
 | tag attachment from LIFF/OAuth | one channel lookup per attachment, however many scenarios match | account registry |
 | manual enroll, only when enrollment returns nothing | the enrollment check once more, to report the reason | as above |
