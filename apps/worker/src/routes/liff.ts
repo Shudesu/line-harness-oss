@@ -2,6 +2,7 @@ import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { Hono, type Context } from 'hono';
 import { resolveIgLink, type ResolvedIgLink } from '../lib/ig-link.js';
 import { createLiffQueryReader } from '../lib/liff-query.js';
+import { sanitizeClickIds } from '../lib/liff-click-ids.js';
 import {
   claimIgLinkToken,
   getFriendByLineUserId,
@@ -1199,20 +1200,14 @@ liffRoutes.post('/api/liff/profile', async (c) => {
 });
 
 // Click IDs / UTM / UA / IP for ref_tracking on the LIFF path, mirroring what
-// /auth/callback stores. Without fbclid here, Meta CAPI (sendAdConversions)
-// has nothing to attribute and skips LIFF-path friends silently.
+// /auth/callback stores. Without a click ID here, sendAdConversions has nothing
+// to attribute and skips LIFF-path friends silently.
 function clickIdFields(
   c: { req: { header: (name: string) => string | undefined } },
-  body: { fbclid?: string; gclid?: string; twclid?: string; ttclid?: string; utmSource?: string; utmMedium?: string; utmCampaign?: string },
+  body: object,
 ) {
   return {
-    fbclid: body.fbclid || null,
-    gclid: body.gclid || null,
-    twclid: body.twclid || null,
-    ttclid: body.ttclid || null,
-    utmSource: body.utmSource || null,
-    utmMedium: body.utmMedium || null,
-    utmCampaign: body.utmCampaign || null,
+    ...sanitizeClickIds(body),
     userAgent: c.req.header('User-Agent') || null,
     ipAddress: c.req.header('CF-Connecting-IP') || null,
   };
@@ -1231,7 +1226,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
       igt?: string;
       iga?: string;
       igan?: string;
-      // Ad click IDs / UTM forwarded by the LIFF client (see getClickIds in client/main.ts)
+      // Ad click IDs / UTM forwarded by the LIFF client; validated by sanitizeClickIds
       fbclid?: string;
       gclid?: string;
       twclid?: string;

@@ -3,8 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // /api/liff/link must persist ad click IDs (fbclid etc.) + UA/IP into
 // ref_tracking, mirroring /auth/callback. Without this, Meta CAPI
 // (sendAdConversions) finds no click ID for LIFF-path friends and silently
-// sends nothing. Exercises the already-linked branch (same helper is used by
-// the newly-linked branch).
+// sends nothing. Covers both the already-linked and newly-linked branches.
 const dbMocks = {
   getLineAccounts: vi.fn().mockResolvedValue([]),
   getStaffByApiKey: vi.fn(),
@@ -19,6 +18,9 @@ const dbMocks = {
   getAffiliateById: vi.fn().mockResolvedValue(null),
   addTagToFriend: vi.fn().mockResolvedValue(undefined),
   recordRefTracking: vi.fn().mockResolvedValue(undefined),
+  createUser: vi.fn().mockResolvedValue({ id: 'U-new' }),
+  getUserByEmail: vi.fn().mockResolvedValue(null),
+  linkFriendToUser: vi.fn().mockResolvedValue(undefined),
   getLineAccountByChannelId: vi.fn().mockResolvedValue(null),
   getLineAccountById: vi.fn().mockResolvedValue(null),
 };
@@ -102,5 +104,23 @@ describe('POST /api/liff/link — click IDs into ref_tracking', () => {
     const res = await link({ ref: 'cg-a' });
     expect(res.status).toBe(200);
     expect(dbMocks.recordRefTracking.mock.calls[0][1]).toMatchObject({ fbclid: null, gclid: null, ttclid: null });
+  });
+
+  it('persists click IDs when the friend is linked for the first time', async () => {
+    dbMocks.getFriendByLineUserId.mockResolvedValue({ id: 'F-1', line_account_id: null, user_id: null });
+    const res = await link({ ref: 'cg-a', gclid: 'G123' });
+    expect(await res.json()).toMatchObject({ data: { alreadyLinked: false } });
+    expect(dbMocks.recordRefTracking).toHaveBeenCalledTimes(1);
+    expect(dbMocks.recordRefTracking.mock.calls[0][1]).toMatchObject({
+      gclid: 'G123',
+      userAgent: 'UA-test',
+      ipAddress: '203.0.113.9',
+    });
+  });
+
+  it('still records the touch when a click ID is not a string', async () => {
+    const res = await link({ ref: 'cg-a', fbclid: { nested: true }, utmSource: 'meta' });
+    expect(res.status).toBe(200);
+    expect(dbMocks.recordRefTracking.mock.calls[0][1]).toMatchObject({ fbclid: null, utmSource: 'meta' });
   });
 });

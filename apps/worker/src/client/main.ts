@@ -21,6 +21,7 @@ import { initBooking } from './booking.js';
 import { initXGate } from './x-gate.js';
 import { initForm } from './form.js';
 import { safeRedirectTarget } from '../lib/safe-redirect.js';
+import { readClickIds } from '../lib/liff-click-ids.js';
 
 declare const liff: {
   init(config: { liffId: string }): Promise<void>;
@@ -81,29 +82,11 @@ function getRef(): string | null {
   return params.get('ref');
 }
 
-// Ad click IDs / UTM carried on the LIFF URL (from /go/{ref} or a tracked link).
-// /auth/callback persists these for the OAuth path; /api/liff/link needs the
-// client to forward them, otherwise ref_tracking has no fbclid and
-// sendAdConversions (Meta CAPI) silently sends nothing for LIFF-path friends.
-// After a LINE Login round-trip the original query survives in liff.state,
-// so fall back to that when the top-level query is empty.
-function getClickIds(): Record<string, string | undefined> {
-  const top = new URLSearchParams(window.location.search);
-  let inner: URLSearchParams | null = null;
-  const st = top.get('liff.state');
-  if (st) {
-    try { inner = new URLSearchParams(st.replace(/^[^?]*\?/, '')); } catch { inner = null; }
-  }
-  const pick = (k: string) => top.get(k) || inner?.get(k) || undefined;
-  return {
-    fbclid: pick('fbclid'),
-    gclid: pick('gclid'),
-    twclid: pick('twclid'),
-    ttclid: pick('ttclid'),
-    utmSource: pick('utm_source'),
-    utmMedium: pick('utm_medium'),
-    utmCampaign: pick('utm_campaign'),
-  };
+// Ad click IDs / UTM carried on the LIFF URL (from /r/:ref or a tracked link).
+// /api/liff/link needs the client to forward them, otherwise ref_tracking has no
+// click ID and sendAdConversions has nothing to send for LIFF-path friends.
+function getClickIds() {
+  return readClickIds(window.location.search);
 }
 
 function getSavedUuid(): string | null {
