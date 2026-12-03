@@ -23,7 +23,6 @@ import {
   claimFirstFreeStaff,
   findAssignableStaff,
   getSalonAvailability,
-  poolCapacityGuard,
 } from '../services/staff-assignment.js';
 import {
   removeBookingFromGoogle,
@@ -452,14 +451,13 @@ booking.post('/api/liff/booking/requests', async (c) => {
     googleCredentials: googleCredentials(c.env),
   });
   // 指名なし枠は、空いている実スタッフが優先順に並ぶ。指名ありは本人のみ。
-  const { staffIds: candidateStaffIds, freeStaffIds } = await findAssignableStaff(
+  const candidateStaffIds = await findAssignableStaff(
     c.env.DB,
     latestAvailability,
     startJstDate,
     startJstHHMM,
   );
   if (candidateStaffIds.length === 0) return c.json({ error: 'slot_not_available' }, 422);
-  const guard = poolCapacityGuard(latestAvailability.pool, freeStaffIds, startsAt, blockEndsAt);
 
   const bookingId = crypto.randomUUID();
   const nowIso = new Date().toISOString();
@@ -480,7 +478,7 @@ booking.post('/api/liff/booking/requests', async (c) => {
                AND status IN ('requested','confirmed')
                AND starts_at < ?
                AND block_ends_at > ?
-          )${guard.sql}`,
+          )`,
       )
       .bind(
         bookingId,
@@ -500,7 +498,6 @@ booking.post('/api/liff/booking/requests', async (c) => {
         staffId,
         blockEndsAt.toISOString(),
         startsAt.toISOString(),
-        ...guard.params,
       )
       .run();
     return (insertResult.meta?.changes ?? 0) > 0;
@@ -902,14 +899,13 @@ booking.post('/api/booking/admin/bookings', async (c) => {
     googleCredentials: googleCredentials(c.env),
   });
   // 指名なし枠は、空いている実スタッフが優先順に並ぶ。指名ありは本人のみ。
-  const { staffIds: candidateStaffIds, freeStaffIds } = await findAssignableStaff(
+  const candidateStaffIds = await findAssignableStaff(
     c.env.DB,
     latestAvailability,
     startJstDate,
     startJstHHMM,
   );
   if (candidateStaffIds.length === 0) return c.json({ error: 'slot_not_available' }, 422);
-  const guard = poolCapacityGuard(latestAvailability.pool, freeStaffIds, startsAt, blockEndsAt);
 
   const bookingId = crypto.randomUUID();
   const nowIso = new Date().toISOString();
@@ -930,7 +926,7 @@ booking.post('/api/booking/admin/bookings', async (c) => {
                AND status IN ('requested','confirmed')
                AND starts_at < ?
                AND block_ends_at > ?
-          )${guard.sql}`,
+          )`,
       )
       .bind(
         bookingId,
@@ -950,7 +946,6 @@ booking.post('/api/booking/admin/bookings', async (c) => {
         staffId,
         blockEndsAt.toISOString(),
         startsAt.toISOString(),
-        ...guard.params,
       )
       .run();
     return (insertResult.meta?.changes ?? 0) > 0;

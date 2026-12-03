@@ -5,7 +5,6 @@ import { Hono } from 'hono';
 import type Database from 'better-sqlite3';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import booking from './booking.js';
-import { poolCapacityGuard } from '../services/staff-assignment.js';
 
 // 「指名なし」枠の予約は、仮想スタッフではなく空いている実スタッフに入ること。
 
@@ -143,36 +142,45 @@ describe('指名なし予約の割当', () => {
       )
       .run(`legacy-${staffId}`, ACCOUNT, staffId, AT_10, '2030-01-05T02:00:00.000Z', '2030-01-05T02:00:00.000Z', AT_10);
 
-  test('指名なし枠の行に残っている予約は、実スタッフ 1 名分として数える', async () => {
+  test('指名なし枠の行に残っている予約の時刻は、指名なしでは受け付けない', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 'any2', 1);
+    addStaff(sqlite, 's1', 0);
+    addHours(sqlite, 's1');
+    addLegacyBooking('any2');
+
+    expect(await starts('any')).toEqual([['any', ['11:00']]]);
+    expect((await book('any')).status).toBe(422);
+    // 指名予約はこれまでどおり本人の空きで決まる
+    expect((await book('s1')).status).toBe(201);
+  });
+
+  test('受付時間を持つ指名なし枠は、独立した 1 つの枠のまま', async () => {
     addStaff(sqlite, 'any', 1);
     addStaff(sqlite, 's1', 0);
-    addStaff(sqlite, 's2', 0);
+    addHours(sqlite, 'any');
     addHours(sqlite, 's1');
-    addHours(sqlite, 's2');
-    addLegacyBooking('any');
 
     expect((await book('any')).status).toBe(201);
     expect((await book('any')).status).toBe(422);
-    expect(await starts('any')).toEqual([['any', ['11:00']]]);
+    expect(booked().map((b) => (b as { staff_id: string }).staff_id)).toEqual(['any']);
   });
 
-  test('確認後に他の予約が入ったら、残っている予約の分を超えて確保しない', async () => {
-    addStaff(sqlite, 'any', 1);
+  test('今日以降のシフトか Google カレンダーを持つ指名なし枠もまとめない', async () => {
+    addStaff(sqlite, 'shift', 1);
+    addStaff(sqlite, 'cal', 1);
     addStaff(sqlite, 's1', 0);
-    addStaff(sqlite, 's2', 0);
-    addLegacyBooking('any');
-    const guard = poolCapacityGuard(
-      { assignable: [], optionalStaffIds: ['any'] },
-      ['s1', 's2'],
-      new Date(AT_10),
-      new Date('2030-01-05T02:00:00.000Z'),
-    );
-    const claim = async () =>
-      (await db.prepare(`SELECT 1 AS ok WHERE 1 = 1${guard.sql}`).bind(...guard.params).first()) !== null;
+    addHours(sqlite, 's1');
+    sqlite
+      .prepare('INSERT INTO staff_shifts(id,staff_id,work_date,start_time,end_time) VALUES(?,?,?,?,?)')
+      .run('sh', 'shift', DATE, '11:00', '12:00');
+    sqlite
+      .prepare('INSERT INTO google_calendar_connections(id,line_account_id,staff_id,calendar_id,auth_type) VALUES(?,?,?,?,?)')
+      .run('gc', ACCOUNT, 'cal', 'cal@example.com', 'oauth');
 
-    expect(await claim()).toBe(true);
-    addLegacyBooking('s1');
-    expect(await claim()).toBe(false);
+    expect(await starts('shift')).toEqual([['shift', ['11:00']]]);
+    expect((await book('cal')).status).toBe(422);
+    expect(booked()).toEqual([]);
   });
 
   test('実スタッフが 100 人を超えても空き枠を返せる (バインドは 1 つ)', async () => {
@@ -196,28 +204,6 @@ describe('指名なし予約の割当', () => {
 
     expect((await book('any')).status).toBe(201);
     expect(Math.max(...bound)).toBeLessThanOrEqual(100);
-  });
-
-  test('残っている予約の分は、指名予約でも空けておく', async () => {
-    addStaff(sqlite, 'any', 1);
-    addStaff(sqlite, 's1', 0);
-    addHours(sqlite, 's1');
-    addLegacyBooking('any');
-
-    expect(await starts('s1')).toEqual([['s1', ['11:00']]]);
-    expect((await book('s1')).status).toBe(422);
-    expect((await book('s1', '2030-01-05T02:00:00.000Z')).status).toBe(201);
-  });
-
-  test('別の指名なし枠に残っている予約も、表示と確保で同じように数える', async () => {
-    addStaff(sqlite, 'any', 1);
-    addStaff(sqlite, 'any2', 1);
-    addStaff(sqlite, 's1', 0);
-    addHours(sqlite, 's1');
-    addLegacyBooking('any2');
-
-    expect(await starts('any')).toEqual([['any', ['11:00']]]);
-    expect((await book('any')).status).toBe(422);
   });
 
   test('D1 のクエリ数はスタッフの人数で増えない', async () => {
