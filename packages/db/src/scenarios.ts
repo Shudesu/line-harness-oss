@@ -439,21 +439,29 @@ export async function enrollFriendInScenario(
     .first<FriendScenario>())!;
 }
 
+/** A due enrollment with the parent columns the cron needs to prepare the send. */
+export type DueFriendScenario = FriendScenario & {
+  scenario_delivery_mode: DeliveryMode;
+  scenario_line_account_id: string | null;
+};
+
 export async function getFriendScenariosDueForDelivery(
   db: D1Database,
   now: string,
-): Promise<FriendScenario[]> {
+): Promise<DueFriendScenario[]> {
   // Fetch all active scenarios with a delivery time, then filter by epoch comparison
   // to handle mixed timestamp formats (Z and +09:00) during migration
   const result = await db
     .prepare(
-      `SELECT fs.* FROM friend_scenarios fs
+      `SELECT fs.*, s.delivery_mode AS scenario_delivery_mode,
+              s.line_account_id AS scenario_line_account_id
+       FROM friend_scenarios fs
        INNER JOIN scenarios s ON fs.scenario_id = s.id
        WHERE fs.status = 'active'
          AND s.is_active = 1
          AND fs.next_delivery_at IS NOT NULL`,
     )
-    .all<FriendScenario>();
+    .all<DueFriendScenario>();
   const nowMs = new Date(now).getTime();
   return result.results
     .filter((fs) => new Date(fs.next_delivery_at!).getTime() <= nowMs)
@@ -493,21 +501,27 @@ export interface DeliveryClaim {
   token: string;
 }
 
-/** Refresh campaign and claim state immediately before an external send. */
+/**
+ * Refresh campaign and claim state immediately before an external send.
+ * Pass expectedLineAccountId when the account was read before the claim, so a
+ * scenario moved to another account in between is not sent from the old one.
+ */
 export async function isScenarioDeliveryCurrent(
   db: D1Database,
   scenarioId: string,
   claim?: DeliveryClaim,
+  expectedLineAccountId?: string | null,
 ): Promise<boolean> {
   const row = await db.prepare(`SELECT s.id FROM scenarios s
     WHERE s.id = ? AND s.is_active = 1
+      AND (? = 0 OR s.line_account_id IS ?)
       AND (? IS NULL OR EXISTS (
         SELECT 1 FROM friend_scenarios fs
          WHERE fs.id = ? AND fs.scenario_id = s.id
            AND fs.status = 'delivering' AND fs.current_step_order = ?
            AND fs.updated_at = ?
       ))`)
-    .bind(scenarioId, claim?.id ?? null, claim?.id ?? null, claim?.current_step_order ?? null, claim?.token ?? null)
+    .bind(scenarioId, expectedLineAccountId === undefined ? 0 : 1, expectedLineAccountId ?? null, claim?.id ?? null, claim?.id ?? null, claim?.current_step_order ?? null, claim?.token ?? null)
     .first<{ id: string }>();
   return row !== null;
 }

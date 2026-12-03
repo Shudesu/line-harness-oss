@@ -47,14 +47,15 @@ describe('scenario stop boundaries', () => {
     fixture.sqlite.close();
     vi.restoreAllMocks();
   });
-  function hooked(afterRead: (sql: string) => Promise<void>): D1Database {
+  function hooked(afterRead: (sql: string) => Promise<void>, onQuery: () => void = () => {}): D1Database {
     function prepare(sql: string, values: unknown[] = []): D1PreparedStatement {
       const statement = values.length ? fixture.db.prepare(sql).bind(...values) : fixture.db.prepare(sql);
       return {
         ...statement,
         bind(...params: unknown[]) { return prepare(sql, params); },
-        async first<T>() { const row = await statement.first<T>(); await afterRead(sql); return row; },
-        async all<T>() { const rows = await statement.all<T>(); await afterRead(sql); return rows; },
+        async first<T>() { onQuery(); const row = await statement.first<T>(); await afterRead(sql); return row; },
+        async all<T>() { onQuery(); const rows = await statement.all<T>(); await afterRead(sql); return rows; },
+        async run<T>() { onQuery(); return statement.run<T>(); },
       } as D1PreparedStatement;
     }
     return { prepare } as D1Database;
@@ -145,7 +146,7 @@ describe('scenario stop boundaries', () => {
     it(`${lane}: skips a scenario stopped after the initial eligibility read`, async () => {
       let changed = false;
       const db = hooked(async sql => {
-        const boundary = lane === 'cron' ? sql.includes('SELECT fs.* FROM friend_scenarios')
+        const boundary = lane === 'cron' ? sql.includes('SELECT fs.*, s.delivery_mode')
           : sql.includes('SELECT * FROM scenario_steps WHERE scenario_id');
         if (!changed && boundary) { changed = true; await stop(); }
       });
@@ -217,6 +218,43 @@ describe('scenario stop boundaries', () => {
     expect(sends).toEqual(['LINE-USER']);
     expect(state()).toEqual(before);
   });
+
+  it('does not send from the old account when the scenario moves during preparation', async () => {
+    fixture.sqlite.exec(`INSERT INTO line_accounts(id,channel_id,name,channel_access_token,channel_secret)
+      VALUES('other','other-channel','Other','other-token','other-secret')`);
+    let changed = false;
+    const db = hooked(async sql => {
+      if (!changed && sql.includes('SELECT * FROM line_accounts WHERE id')) {
+        changed = true;
+        fixture.sqlite.exec("UPDATE scenarios SET line_account_id='other' WHERE id='scenario'");
+      }
+    });
+    await run('cron', db);
+    expect(changed).toBe(true);
+    expect(sends).toEqual([]);
+    expect(state()).toMatchObject({ status: 'active', current_step_order: 0 });
+  });
+
+  // Workers Free allows 50 D1 queries per invocation, so one more query per
+  // delivery moves a push past the last query that can still record it.
+  it.each([['account-bound', 'account', 7], ['unbound', null, 6]] as const)(
+    'cron: spends no extra D1 query per %s delivery', async (_name, accountId, perDelivery) => {
+      fixture.sqlite.prepare("UPDATE scenarios SET line_account_id=? WHERE id='scenario'").run(accountId);
+      fixture.sqlite.prepare("UPDATE friends SET line_account_id=? WHERE id='friend'").run(accountId);
+      fixture.sqlite.prepare(`INSERT INTO friends(id,line_user_id,line_account_id) VALUES('friend2','LINE-USER-2',?)`).run(accountId);
+      fixture.sqlite.exec(`INSERT INTO friend_scenarios(id,friend_id,scenario_id,current_step_order,status,next_delivery_at,started_at)
+        VALUES('enrollment2','friend2','scenario',0,'active','2020-01-02T00:00:00Z','2020-01-01T00:00:00Z')`);
+      let queries = 0;
+      const queriesAtSend: number[] = [];
+      vi.spyOn(LineClient.prototype, 'request').mockImplementation(async () => {
+        queriesAtSend.push(queries);
+        return { data: {}, headers: new Headers() };
+      });
+      await run('cron', hooked(async () => {}, () => { queries++; }));
+      expect(queriesAtSend).toHaveLength(2);
+      expect(queriesAtSend[1] - queriesAtSend[0]).toBe(perDelivery);
+    },
+  );
 
   it('applies the final stop check to an automatic reply before consuming its token', async () => {
     const reply = vi.spyOn(LineClient.prototype, 'replyMessage').mockResolvedValue(undefined);

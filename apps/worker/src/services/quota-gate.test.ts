@@ -131,6 +131,8 @@ describe('processStepDeliveries per-tick send budget', () => {
     status: 'active',
     next_delivery_at: '2026-08-21T00:00:00.000+09:00',
     started_at: '2026-08-20T00:00:00.000+09:00',
+    scenario_delivery_mode: 'elapsed',
+    scenario_line_account_id: null,
   });
 
   function makeStepDb(counts: { monthly: number; friends?: number }) {

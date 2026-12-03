@@ -253,6 +253,8 @@ async function processSingleDelivery(
     status: string;
     next_delivery_at: string | null;
     started_at: string;
+    scenario_delivery_mode: DeliveryMode;
+    scenario_line_account_id: string | null;
   },
   workerUrl?: string,
 ): Promise<boolean> {
@@ -267,16 +269,14 @@ async function processSingleDelivery(
     return false;
   }
 
-  // Fetch scenario account together with delivery_mode. Account-bound
-  // scenarios must use that account's friend identity and token.
-  const scenarioRow = await db
-    .prepare(`SELECT delivery_mode, line_account_id FROM scenarios WHERE id = ?`)
-    .bind(fs.scenario_id)
-    .first<{ delivery_mode: DeliveryMode; line_account_id: string | null }>();
-  if (!scenarioRow) {
-    await completeFriendScenario(db, fs.id);
-    return false;
-  }
+  // Account-bound scenarios must use that account's friend identity and token.
+  // Both columns come with the due query: a separate read here would cost one
+  // more D1 query per send (Workers Free allows 50 per invocation). The account
+  // is checked again before the push.
+  const scenarioRow = {
+    delivery_mode: fs.scenario_delivery_mode,
+    line_account_id: fs.scenario_line_account_id,
+  };
 
   const friend = await resolveScenarioDeliveryFriend(
     db,
@@ -409,7 +409,7 @@ async function processSingleDelivery(
   }
   // A failed read deliberately keeps the claim: the 5-minute recovery sweep is
   // the retry backoff, so failing rows cannot fill every tick's attempt budget.
-  if (!(await isScenarioDeliveryCurrent(db, fs.scenario_id, claim))) {
+  if (!(await isScenarioDeliveryCurrent(db, fs.scenario_id, claim, scenarioRow.line_account_id))) {
     // Campaign pause must retain this step for resume. Deleted/paused,
     // already-advanced or re-claimed enrollments are left alone.
     await releaseFriendScenarioClaim(db, claim);

@@ -12,24 +12,19 @@ rules: [cloudflare-cost-review.md](cloudflare-cost-review.md).
     held, one `friend_scenarios` row, both by primary key);
   - only when that check fails: one `UPDATE` of one `friend_scenarios` row by
     primary key. It replaces no write on the successful path.
-- **Upper bound:** for the cron, at most 40 extra `SELECT`s per run
-  (57,600 per day at one run per minute). Rows examined per statement do not
-  depend on how many scenarios or enrollments exist.
-- **Workers Free query limit (known, not solved here):** D1 allows
-  [50 queries per invocation](https://developers.cloudflare.com/d1/platform/limits/)
-  on Workers Free, and the cron has no query budget, so a large due batch can
-  run out between a LINE push and its advance; recovery then sends that step
-  again. A local run of `processStepDeliveries` alone (12 due enrollments, one
-  plain-text step, a stub that fails the 51st query) gave:
-
-  | Scenario | Before this read: sent / completed | With it: sent / completed |
-  |---|---|---|
-  | account-bound | 7 / 6 | 6 / 6 |
-  | not account-bound | 8 / 8 | 7 / 6 |
-
-  The extra read moves where the limit falls but does not create or remove the
-  underlying gap. Other queries in the same invocation, tags, templates and
-  conditions move it too. A per-invocation query budget is a separate change.
+- **Upper bound:** for the cron, at most 40 rechecks per run (57,600 per day at
+  one run per minute), offset by the per-delivery parent read it no longer does.
+  Rows examined per statement do not depend on how many scenarios or enrollments
+  exist.
+- **Workers Free query limit:** D1 allows
+  [50 queries per invocation](https://developers.cloudflare.com/d1/platform/limits/).
+  The cron reads the parent's `delivery_mode` and `line_account_id` in the due
+  query instead of once per delivery, so a successful cron delivery uses the same
+  number of queries as before the recheck was added (7 account-bound, 6 unbound,
+  for one plain-text step). The cron still has no query budget: a large due batch
+  can run out between a push and its advance (account-bound, 12 due: 7 sent, 6
+  completed, both before and after). That is a separate change. The immediate
+  path does use one more query per send.
 - **Retries:** no new retry loop. A stopped scenario is already excluded by the
   due query, so a released row is not reselected while the scenario stays
   stopped. If the pre-send read itself fails, the cron keeps the claim and the
