@@ -70,6 +70,16 @@ describe('buildMessage', () => {
     expect(buildMessage('image', content)).toMatchObject({ type: 'imagemap', actions: [] });
   });
 
+  test('画像 URL があれば baseUrl + baseSize があっても従来の image のまま', () => {
+    const content = JSON.stringify({
+      baseUrl: 'https://example.com/img/x',
+      baseSize: { width: 1040, height: 1040 },
+      originalContentUrl: 'https://example.com/a.jpg',
+      previewImageUrl: 'https://example.com/a.jpg',
+    });
+    expect(buildMessage('image', content)).toMatchObject({ type: 'image' });
+  });
+
   test('baseSize が欠けていれば imagemap 扱いしない', () => {
     // baseUrl だけの payload を imagemap にすると LINE 側で 400 になるため、
     // 従来の image 分岐に落とす (後方互換)。
@@ -136,8 +146,18 @@ describe('imagemap の保存時チェック', () => {
     ['未対応の action', { actions: [{ type: 'postback', area: action.area }] }],
     ['長すぎる altText', { altText: 'a'.repeat(1501) }],
     ['video', { video: {} }],
+    ['画像の外に出る area', { actions: [{ ...action, area: { x: 1040, y: 0, width: 1040, height: 1040 } }] }],
+    ['下にはみ出る area', { actions: [{ ...action, area: { x: 0, y: 1, width: 1040, height: 1040 } }] }],
+    ['長すぎる label', { actions: [{ ...action, label: 'a'.repeat(101) }] }],
   ])('%s は拒否する', (_label, override) => {
     expect(validate({ ...imagemap, ...override })).not.toBeNull();
+  });
+
+  test('送信に使う broadcast 側の altText を確かめる', () => {
+    const check = (altText: string) =>
+      validateMessageContent('image', JSON.stringify(imagemap), { allowImagemap: true, altText });
+    expect(check('a'.repeat(1500))).toBeNull();
+    expect(check('a'.repeat(1501))).not.toBeNull();
   });
 
   test('まとめ送りには含められない', () => {

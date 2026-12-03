@@ -9,8 +9,13 @@ export type ImagemapContent = {
   actions?: unknown;
 };
 
+/** Regular image URLs win: such a payload is always sent and validated as an image. */
+export function hasImageMessageUrls(value: object): boolean {
+  return 'originalContentUrl' in value || 'previewImageUrl' in value;
+}
+
 export function isImagemapContent(value: unknown): value is ImagemapContent {
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object' || hasImageMessageUrls(value)) return false;
   const { baseUrl, baseSize } = value as { baseUrl?: unknown; baseSize?: unknown };
   if (typeof baseUrl !== 'string' || !baseUrl || !baseSize || typeof baseSize !== 'object') return false;
   const { width, height } = baseSize as { width?: unknown; height?: unknown };
@@ -30,12 +35,15 @@ const isText = (value: unknown, max: number): value is string =>
 const isInteger = (value: unknown, min: number): boolean =>
   Number.isInteger(value) && (value as number) >= min;
 
-function isImagemapAction(value: unknown): boolean {
+function isImagemapAction(value: unknown, size: { width: number; height: number }): boolean {
   if (!value || typeof value !== 'object') return false;
   const action = value as Record<string, unknown>;
   const area = action.area as Record<string, unknown> | null | undefined;
   if (!area || !isInteger(area.x, 0) || !isInteger(area.y, 0)
-      || !isInteger(area.width, 1) || !isInteger(area.height, 1)) return false;
+      || !isInteger(area.width, 1) || !isInteger(area.height, 1)
+      || (area.x as number) + (area.width as number) > size.width
+      || (area.y as number) + (area.height as number) > size.height) return false;
+  if (action.label !== undefined && (typeof action.label !== 'string' || action.label.length > 100)) return false;
   if (action.type === 'uri') return isText(action.linkUri, 1000) && /^(https?|line|tel):/.test(action.linkUri);
   if (action.type === 'message') return isText(action.text, 400);
   if (action.type === 'clipboard') return isText(action.clipboardText, 1000);
@@ -43,7 +51,7 @@ function isImagemapAction(value: unknown): boolean {
 }
 
 /** Save-time checks, so a draft LINE would reject fails before it is scheduled. */
-export function validateImagemapContent(value: Record<string, unknown>): string | null {
+export function validateImagemapContent(value: Record<string, unknown>, broadcastAltText?: unknown): string | null {
   const { baseUrl, baseSize, altText, actions } = value;
   if (!isText(baseUrl, 2000) || !/^https:\/\/[^\s/?#]+(?:\/[^\s?#]*)?$/.test(baseUrl)) {
     return 'imagemapのbaseUrlにはクエリを含まないHTTPSのURLが必要です';
@@ -52,9 +60,11 @@ export function validateImagemapContent(value: Record<string, unknown>): string 
   if (size?.width !== 1040 || !isInteger(size.height, 1)) {
     return 'imagemapのbaseSizeはwidthを1040、heightを正の整数で指定してください';
   }
-  if (altText !== undefined && !isText(altText, 1500)) return 'imagemapのaltTextは1500文字以内で指定してください';
+  // The broadcast's altText takes precedence over the payload's when sending.
+  const sentAltText = broadcastAltText || altText;
+  if (sentAltText !== undefined && !isText(sentAltText, 1500)) return 'imagemapのaltTextは1500文字以内で指定してください';
   if ('video' in value) return 'imagemapの動画には対応していません';
-  if (!Array.isArray(actions) || actions.length < 1 || actions.length > 50 || !actions.every(isImagemapAction)) {
+  if (!Array.isArray(actions) || actions.length < 1 || actions.length > 50 || !actions.every(action => isImagemapAction(action, { width: 1040, height: size.height as number }))) {
     return 'imagemapのactionsは正しい形式で1〜50件指定してください';
   }
   return null;

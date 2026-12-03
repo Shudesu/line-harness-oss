@@ -1,4 +1,4 @@
-import { validateImagemapContent } from './imagemap';
+import { hasImageMessageUrls, validateImagemapContent } from './imagemap';
 
 /** Versioned storage codec for an ordered send. Single messages retain their legacy
  * representation; groups live in message_content without destructive table rebuilds.
@@ -50,7 +50,7 @@ export function packMessageItems(items: MessageItem[]): MessageItem {
 export function validateMessageContent(
   messageType: string,
   content: string,
-  options: { allowImagemap?: boolean } = {},
+  options: { allowImagemap?: boolean; altText?: unknown } = {},
 ): string | null {
   try {
     if (!['text', 'image', 'flex'].includes(messageType)) return '未対応のメッセージタイプです';
@@ -64,8 +64,8 @@ export function validateMessageContent(
       } else if (item.messageType === 'image') {
         const image = JSON.parse(item.messageContent);
         if (options.allowImagemap && !parseMessageGroup(content) && image && typeof image === 'object'
-            && ('baseUrl' in image || 'baseSize' in image) && !('originalContentUrl' in image)) {
-          return validateImagemapContent(image);
+            && ('baseUrl' in image || 'baseSize' in image) && !hasImageMessageUrls(image)) {
+          return validateImagemapContent(image, options.altText);
         }
         for (const key of ['originalContentUrl', 'previewImageUrl']) {
           if (typeof image?.[key] !== 'string' || !/^https:\/\/[^\s/?#]+(?:[/?#][^\s]*)?$/.test(image[key])) return prefix + '画像にはHTTPSの画像URLが必要です';
