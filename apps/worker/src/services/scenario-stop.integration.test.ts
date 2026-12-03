@@ -185,6 +185,20 @@ describe('scenario stop boundaries', () => {
     );
   }
 
+  for (const lane of ['cron', 'immediate'] as const) {
+    it(`${lane}: releases the unsent claim when the pre-send read fails`, async () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      let failed = false;
+      const db = hooked(async sql => {
+        if (!failed && sql.includes('SELECT s.id FROM scenarios s')) { failed = true; throw new Error('D1 unavailable'); }
+      });
+      await run(lane, db);
+      expect(failed).toBe(true);
+      expect(sends).toEqual([]);
+      expect(state()).toMatchObject({ status: 'active', current_step_order: 0 });
+    });
+  }
+
   it('checks a stopped scenario for an advanced every-click re-delivery without changing the enrollment', async () => {
     fixture.sqlite.exec(`INSERT INTO scenario_steps(id,scenario_id,step_order,delay_minutes,message_type,message_content)
       VALUES('second','scenario',2,60,'text','Later');

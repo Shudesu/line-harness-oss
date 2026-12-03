@@ -407,7 +407,15 @@ async function processSingleDelivery(
     const { LineClient: LC } = await import('@line-crm/line-sdk');
     deliveryClient = new LC(account.channel_access_token);
   }
-  if (!(await isScenarioDeliveryCurrent(db, fs.scenario_id, claim))) {
+  let current: boolean;
+  try {
+    current = await isScenarioDeliveryCurrent(db, fs.scenario_id, claim);
+  } catch (err) {
+    // Nothing was sent: free the claim so the next tick can retry.
+    await releaseFriendScenarioClaim(db, claim);
+    throw err;
+  }
+  if (!current) {
     // Campaign pause must retain this step for resume. Deleted/paused,
     // already-advanced or re-claimed enrollments are left alone.
     await releaseFriendScenarioClaim(db, claim);
