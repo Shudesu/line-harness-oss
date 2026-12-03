@@ -24,8 +24,7 @@ export function isImagemapContent(value: unknown): value is ImagemapContent {
 
 /** Thumbnail URL for a stored `image` payload of either shape (admin UI). */
 export function imagePreviewUrl(value: unknown): string | undefined {
-  // Variables are expanded only at send time, so such a URL has no preview.
-  if (isImagemapContent(value)) return value.baseUrl.includes('{{') ? undefined : `${value.baseUrl}/460`;
+  if (isImagemapContent(value)) return `${value.baseUrl}/460`;
   const image = value as { previewImageUrl?: string; originalContentUrl?: string } | null;
   return image?.previewImageUrl || image?.originalContentUrl;
 }
@@ -36,11 +35,14 @@ const isText = (value: unknown, max: number): value is string =>
 const isInteger = (value: unknown, min: number): boolean =>
   Number.isInteger(value) && (value as number) >= min;
 
+/** RFC 3986 characters and complete percent escapes only. */
+const ENCODED_URL = /^(?:[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+$/;
+
 /** LINE expects UTF-8 percent-encoded URLs and the stored string is sent as is,
- * so anything `new URL()` would silently encode (spaces, non-ASCII) is refused.
+ * so anything `new URL()` would silently accept or encode is refused.
  */
 function parseUrl(value: string): URL | null {
-  if (!/^[\x21-\x7e]+$/.test(value)) return null;
+  if (!ENCODED_URL.test(value)) return null;
   try { return new URL(value); } catch { return null; }
 }
 
@@ -78,6 +80,10 @@ export function validateImagemapContent(value: Record<string, unknown>, broadcas
     JSON.stringify(value).replace(/\{\{\s*liff_id\s*\}\}/g, LIFF_ID_STAND_IN),
   ) as Record<string, unknown>;
   const { baseUrl, baseSize, altText, actions } = expanded;
+  // The admin UI and some delivery logs show the stored baseUrl, so it must be literal.
+  if (typeof value.baseUrl === 'string' && value.baseUrl.includes('{{')) {
+    return 'imagemapのbaseUrlには差し込み変数を使えません';
+  }
   if (!isText(baseUrl, 2000) || !/^https:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(baseUrl) || !parseUrl(baseUrl)) {
     return 'imagemapのbaseUrlにはクエリを含まないHTTPSのURLが必要です（日本語などはパーセントエンコードしてください）';
   }

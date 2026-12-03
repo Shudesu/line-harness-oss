@@ -185,17 +185,20 @@ describe('imagemap の保存時チェック', () => {
     expect(validate(image)).toBeNull();
     expect(imagePreviewUrl(image)).toBe(image.previewImageUrl);
     expect(imagePreviewUrl(imagemap)).toBe('https://example.com/img/campaign/460');
-    expect(imagePreviewUrl({ ...imagemap, baseUrl: 'https://example.com/{{liff_id}}/campaign' })).toBeUndefined();
   });
 });
 
 describe('imagemap の URL エンコード', () => {
   test('パーセントエンコードされていない baseUrl / linkUri は保存できない', () => {
-    for (const path of ['キャンペーン', 'a\u3000b', 'a b']) {
+    for (const path of ['キャンペーン', 'a\u3000b', 'a b', 'promo%zz', 'promo%2', 'a"b', 'a<b>', 'a|b']) {
       const url = `https://example.com/${path}`;
       expect(validate({ ...imagemap, baseUrl: url })).not.toBeNull();
       expect(validate({ ...imagemap, actions: [{ ...action, linkUri: url }] })).not.toBeNull();
     }
+  });
+
+  test('baseUrl には差し込み変数を使えない', () => {
+    expect(validate({ ...imagemap, baseUrl: 'https://example.com/{{liff_id}}/campaign' })).not.toBeNull();
   });
 
   test('パーセントエンコード済みなら保存できる', () => {
