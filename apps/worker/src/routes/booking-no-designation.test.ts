@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'vitest';
+import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { URL as NodeURL } from 'node:url';
 import { Hono } from 'hono';
@@ -169,6 +169,36 @@ describe('指名なし予約の割当', () => {
       expect(await starts('any')).toEqual([['any', ['11:00']]]);
       expect((await book('any')).status).toBe(422);
       sqlite.prepare('DELETE FROM bookings').run();
+    }
+  });
+
+  test('同じ Idempotency-Key の同時送信は、指名なしでも予約 1 件になる', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 's1', 0);
+    addStaff(sqlite, 's2', 0);
+    addHours(sqlite, 's1');
+    addHours(sqlite, 's2');
+    sqlite.prepare("UPDATE line_accounts SET liff_id = '123-any' WHERE id = ?").run(ACCOUNT);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ sub: 'U-any' })));
+    try {
+      const send = (key: string) =>
+        request('/api/liff/booking/requests?liffId=123-any', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token', 'Idempotency-Key': key },
+          body: JSON.stringify({ menu_id: 'menu-1', staff_id: 'any', starts_at: AT_10 }),
+        });
+
+      const responses = await Promise.all([send('key-1'), send('key-1')]);
+      expect(responses.map((r) => r.status)).toEqual([201, 201]);
+      const [first, second] = (await Promise.all(responses.map((r) => r.json()))) as Array<{ booking_id: string }>;
+      expect(second.booking_id).toBe(first.booking_id);
+      expect(booked()).toHaveLength(1);
+
+      // 別の送信は、残りのスタッフに入る
+      expect((await send('key-2')).status).toBe(201);
+      expect(booked()).toHaveLength(2);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

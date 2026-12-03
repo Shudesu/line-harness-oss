@@ -217,6 +217,17 @@ async function verifyCallerLineUserId(c: Context<Env>): Promise<string | null> {
   return null;
 }
 
+// まとめ方式の指名なし予約は、同じ送信が同時に 2 回届くと別々のスタッフに入り得る。
+// 送信ごとに予約 ID を固定し、2 通目を INSERT の中で弾く。
+async function bookingIdForRequest(accountId: string, friendId: string, idemKey: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(JSON.stringify([accountId, friendId, idemKey])),
+  );
+  const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 async function resolveAccountIdAdmin(c: Context<Env>): Promise<string | null> {
   return c.req.query('account_id') ?? null;
 }
@@ -459,7 +470,10 @@ booking.post('/api/liff/booking/requests', async (c) => {
   );
   if (candidateStaffIds.length === 0) return c.json({ error: 'slot_not_available' }, 422);
 
-  const bookingId = crypto.randomUUID();
+  const pooled = latestAvailability.assignable !== undefined;
+  const bookingId = pooled
+    ? await bookingIdForRequest(accountId, friendId, idemKey)
+    : crypto.randomUUID();
   const nowIso = new Date().toISOString();
   // 競合チェックと INSERT を 1 ステートメントで原子化する。
   // INSERT ... SELECT WHERE NOT EXISTS パターンで、同一スタッフの overlap 行がある場合は
@@ -478,7 +492,8 @@ booking.post('/api/liff/booking/requests', async (c) => {
                AND status IN ('requested','confirmed')
                AND starts_at < ?
                AND block_ends_at > ?
-          )`,
+          )
+            AND NOT EXISTS (SELECT 1 FROM bookings WHERE id = ?)`,
       )
       .bind(
         bookingId,
@@ -498,11 +513,19 @@ booking.post('/api/liff/booking/requests', async (c) => {
         staffId,
         blockEndsAt.toISOString(),
         startsAt.toISOString(),
+        bookingId,
       )
       .run();
     return (insertResult.meta?.changes ?? 0) > 0;
   });
   if (!assignedStaffId) {
+    // 同じ送信の 1 通目が先に確保していた場合は同じ結果を返す。通知などは 1 通目が行う。
+    if (
+      pooled &&
+      (await c.env.DB.prepare(`SELECT 1 AS ok FROM bookings WHERE id = ?`).bind(bookingId).first())
+    ) {
+      return c.json({ booking_id: bookingId, status: 'requested' }, 201);
+    }
     const err = { error: 'slot_conflict' };
     await saveIdempotencyResponse(c.env.DB, {
       key: idemKey,
