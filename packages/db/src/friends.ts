@@ -105,13 +105,14 @@ export async function getFriendByLineUserIdForAccount(
   db: D1Database,
   lineUserId: string,
   lineAccountId: string | null,
+  options?: { exactAccount?: boolean },
 ): Promise<Friend | null> {
-  if (lineAccountId) {
+  if (lineAccountId || options?.exactAccount) {
     const scoped = await db
-      .prepare(`SELECT * FROM friends WHERE line_user_id = ? AND line_account_id = ?`)
+      .prepare(`SELECT * FROM friends WHERE line_user_id = ? AND line_account_id IS ?`)
       .bind(lineUserId, lineAccountId)
       .first<Friend>();
-    if (scoped) return scoped;
+    if (scoped || options?.exactAccount) return scoped;
   }
   return getFriendByLineUserId(db, lineUserId);
 }
