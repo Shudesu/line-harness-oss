@@ -148,9 +148,18 @@ describe('imagemap の保存時チェック', () => {
     ['video', { video: {} }],
     ['画像の外に出る area', { actions: [{ ...action, area: { x: 1040, y: 0, width: 1040, height: 1040 } }] }],
     ['下にはみ出る area', { actions: [{ ...action, area: { x: 0, y: 1, width: 1040, height: 1040 } }] }],
+    ['ポートが壊れた baseUrl', { baseUrl: 'https://example.com:abc/campaign' }],
+    ['ホストのない linkUri', { actions: [{ ...action, linkUri: 'https://' }] }],
+    ['空の tel', { actions: [{ ...action, linkUri: 'tel:' }] }],
     ['長すぎる label', { actions: [{ ...action, label: 'a'.repeat(101) }] }],
   ])('%s は拒否する', (_label, override) => {
     expect(validate({ ...imagemap, ...override })).not.toBeNull();
+  });
+
+  test('tel / line / テンプレート変数の linkUri は受け付ける', () => {
+    for (const linkUri of ['tel:0312345678', 'line://nv/chat', 'https://liff.line.me/{{ liff_id }}?n={{name}}']) {
+      expect(validate({ ...imagemap, actions: [{ ...action, linkUri }] })).toBeNull();
+    }
   });
 
   test('送信に使う broadcast 側の altText を確かめる', () => {
@@ -188,5 +197,18 @@ describe('imagemap の変数置換', () => {
       altText: 'A "B"\nCさんへ',
       actions: [{ linkUri: 'https://liff.line.me/123-abc' }],
     });
+  });
+
+  test('置換で上限を超える imagemap は送信前に失敗する', () => {
+    const content = JSON.stringify({
+      ...imagemap,
+      actions: [{ type: 'message', text: 'a'.repeat(392) + '{{name}}', area: action.area }],
+    });
+    expect(validate(JSON.parse(content))).toBeNull();
+    expect(() => renderBroadcastMessageContent('image', content, { displayName: 'a'.repeat(9) })).toThrow();
+  });
+
+  test('表示名の $& はそのまま差し込む', () => {
+    expect(renderBroadcastMessageContent('text', '{{name}}さん', { displayName: 'A$&B' })).toBe('A$&Bさん');
   });
 });

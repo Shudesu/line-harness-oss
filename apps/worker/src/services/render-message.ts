@@ -1,4 +1,4 @@
-import { isImagemapContent, parseMessageGroup, packMessageItems } from '@line-crm/shared';
+import { isImagemapContent, parseMessageGroup, packMessageItems, validateImagemapContent } from '@line-crm/shared';
 // Broadcast template variables are expanded by L Harness before calling
 // the Messaging API. LINE's official textV2.substitution supports mentions
 // and LINE emoji only; it does not provide arbitrary recipient-name strings.
@@ -32,8 +32,8 @@ export function renderMessageContent(
     : { liffId: liffIdOrContext };
 
   let result = content;
-  if (context.liffId) result = result.replace(/\{\{\s*liff_id\s*\}\}/g, context.liffId);
-  if (context.displayName) result = result.replace(/\{\{\s*name\s*\}\}/g, context.displayName);
+  if (context.liffId) result = result.replace(/\{\{\s*liff_id\s*\}\}/g, () => context.liffId!);
+  if (context.displayName) result = result.replace(/\{\{\s*name\s*\}\}/g, () => context.displayName!);
   return result;
 }
 
@@ -76,7 +76,14 @@ export function renderBroadcastMessageContent(
     return renderMessageContent(content, context);
   }
   const parsed = JSON.parse(content) as unknown;
-  return JSON.stringify(renderJsonValue(parsed, context));
+  const rendered = renderJsonValue(parsed, context);
+  const result = JSON.stringify(rendered);
+  // Expansion can push a field over LINE's limits; fail here, before the push.
+  if (messageType === 'image' && result !== JSON.stringify(parsed)) {
+    const error = validateImagemapContent(rendered as Record<string, unknown>);
+    if (error) throw new Error(error);
+  }
+  return result;
 }
 
 export function assertNoUnresolvedBroadcastVariables(content: string): void {

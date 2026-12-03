@@ -35,6 +35,19 @@ const isText = (value: unknown, max: number): value is string =>
 const isInteger = (value: unknown, min: number): boolean =>
   Number.isInteger(value) && (value as number) >= min;
 
+/** Parse a URL, standing in a placeholder for template variables expanded at send time. */
+function parseUrl(value: string): URL | null {
+  const sample = value.replace(/\{\{\s*(name|liff_id)\s*\}\}/g, 'x');
+  if (/\s/.test(sample)) return null;
+  try { return new URL(sample); } catch { return null; }
+}
+
+function isLinkUri(value: unknown): boolean {
+  if (!isText(value, 1000)) return false;
+  if (/^https?:\/\/[^/?#]/.test(value) || /^(line|tel):./.test(value)) return parseUrl(value) !== null;
+  return false;
+}
+
 function isImagemapAction(value: unknown, size: { width: number; height: number }): boolean {
   if (!value || typeof value !== 'object') return false;
   const action = value as Record<string, unknown>;
@@ -44,7 +57,7 @@ function isImagemapAction(value: unknown, size: { width: number; height: number 
       || (area.x as number) + (area.width as number) > size.width
       || (area.y as number) + (area.height as number) > size.height) return false;
   if (action.label !== undefined && (typeof action.label !== 'string' || action.label.length > 100)) return false;
-  if (action.type === 'uri') return isText(action.linkUri, 1000) && /^(https?|line|tel):/.test(action.linkUri);
+  if (action.type === 'uri') return isLinkUri(action.linkUri);
   if (action.type === 'message') return isText(action.text, 400);
   if (action.type === 'clipboard') return isText(action.clipboardText, 1000);
   return false;
@@ -53,7 +66,7 @@ function isImagemapAction(value: unknown, size: { width: number; height: number 
 /** Save-time checks, so a draft LINE would reject fails before it is scheduled. */
 export function validateImagemapContent(value: Record<string, unknown>, broadcastAltText?: unknown): string | null {
   const { baseUrl, baseSize, altText, actions } = value;
-  if (!isText(baseUrl, 2000) || !/^https:\/\/[^\s/?#]+(?:\/[^\s?#]*)?$/.test(baseUrl)) {
+  if (!isText(baseUrl, 2000) || !/^https:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(baseUrl) || !parseUrl(baseUrl)) {
     return 'imagemapのbaseUrlにはクエリを含まないHTTPSのURLが必要です';
   }
   const size = baseSize as { width?: unknown; height?: unknown } | null | undefined;
