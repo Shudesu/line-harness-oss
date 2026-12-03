@@ -1,5 +1,4 @@
 import { apiErrorMessage } from './api-error-message'
-import type { VerifyReason } from './line-credentials'
 import type {
   Friend,
   Tag,
@@ -154,20 +153,20 @@ export function setCsrfToken(token: string | undefined | null): void {
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 /**
- * Non-2xx API responses. message keeps the legacy `API error: <status>` shape
- * (existing catch blocks render e.message), while `status` lets callers
- * branch on the code without parsing the string.
+ * Non-2xx API responses. Existing catch blocks render e.message, so the message
+ * is the user-facing explanation with what to do next (see api-error-message.ts);
+ * `status` and `code` (the server's `error` field) let callers branch without
+ * parsing the string.
  */
 export class ApiError extends Error {
   readonly status: number
-  /** サーバーが返した `error`（分岐用。画面にはそのまま出さず `message` を使う） */
   readonly code?: string
 
   constructor(status: number, code?: string) {
     super(apiErrorMessage(status, code))
     this.name = 'ApiError'
     this.status = status
-    this.code = code
+    if (typeof code === 'string') this.code = code
   }
 }
 
@@ -660,20 +659,15 @@ export const api = {
       fetchApi<ApiResponse<{ insightDate: string; accounts: AccountDeliveryHealth[] }>>(
         '/api/line-accounts/delivery-health',
       ),
-    // 接続前の実接続テスト（何も保存しない）。reason は失敗の種類を表すコード。
-    verifyCredentials: (data: { channelId: string; channelSecret: string; channelAccessToken: string }) =>
-      fetchApi<ApiResponse<{ displayName: string | null; basicId: string | null }> & { reason?: VerifyReason }>(
-        '/api/line-accounts/verify-credentials',
-        { method: 'POST', body: JSON.stringify(data) },
-      ),
-    // Webhook URL を Worker の期待 URL に設定する。別 URL が設定済みなら confirm=true が必要（409）。
-    setWebhookEndpoint: (id: string, confirm: boolean) =>
-      fetchApi<ApiResponse<{ status?: string; warning?: string }>>(
+    get: (id: string) =>
+      fetchApi<ApiResponse<LineAccount>>(`/api/line-accounts/${id}`),
+    // LINE Developers の Webhook URL をこの Worker の URL に自動設定する（owner のみ）。
+    // 別の URL が設定済みのときは 409 になるので、confirm=true で再実行して上書きする。
+    setWebhookEndpoint: (id: string, confirm = false) =>
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; endpoint?: string; expectedUrl?: string }>>(
         `/api/line-accounts/${id}/webhook-endpoint`,
         { method: 'PUT', body: JSON.stringify({ confirm }) },
       ),
-    get: (id: string) =>
-      fetchApi<ApiResponse<LineAccount>>(`/api/line-accounts/${id}`),
     create: (data: {
       channelId: string;
       name: string;
@@ -726,6 +720,14 @@ export const api = {
         body: JSON.stringify(data),
       })
     },
+    // 接続前の実接続テスト。何も保存しない。失敗時は reason（日本語化は line-credentials.ts）
+    verifyCredentials: (data: { channelId: string; channelSecret: string; channelAccessToken: string }) =>
+      fetchApi<{
+        success: boolean
+        reason?: 'token_invalid' | 'secret_mismatch' | 'channel_id_mismatch' | 'credentials_mismatch' | 'network' | 'bad_format'
+        data?: { displayName: string | null; basicId: string | null; pictureUrl: string | null }
+        error?: string
+      }>('/api/line-accounts/verify-credentials', { method: 'POST', body: JSON.stringify(data) }),
     delete: (id: string) =>
       fetchApi<ApiResponse<null>>(`/api/line-accounts/${id}`, { method: 'DELETE' }),
     updateOrder: (ordered: Array<{ id: string; displayOrder: number }>) =>
