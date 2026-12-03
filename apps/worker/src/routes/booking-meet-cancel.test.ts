@@ -7,6 +7,12 @@ import type Database from 'better-sqlite3';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import { registerMeetConsultation } from '../services/meet-consultation-reminders.js';
 import booking from './booking.js';
+import { syncConfirmedBookingToGoogle } from '../services/booking-calendar-sync.js';
+
+vi.mock('../services/booking-calendar-sync.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../services/booking-calendar-sync.js')>();
+  return { ...actual, syncConfirmedBookingToGoogle: vi.fn(actual.syncConfirmedBookingToGoogle) };
+});
 
 // Regression (#440): オートウェビナーの即時予約は、予約の Google Calendar 予定に
 // Meet 個別相談とリマインドを紐づけている。管理画面で予約を取り消したら、
@@ -42,19 +48,21 @@ function seed(sqlite: Database.Database, externalEventId: string | null) {
     );
 }
 
-async function cancelBooking(db: D1Database) {
+async function decideBooking(db: D1Database, action: 'approve' | 'cancel') {
   const app = new Hono();
   app.route('/', booking);
   const backgroundTasks: Promise<unknown>[] = [];
   const response = await app.request(
     `/api/booking/admin/requests/booking-1?account_id=${ACCOUNT}`,
-    { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }) },
+    { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action }) },
     { DB: db },
     { waitUntil: (task: Promise<unknown>) => backgroundTasks.push(task), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext,
   );
   await Promise.all(backgroundTasks);
   return response;
 }
+
+const cancelBooking = (db: D1Database) => decideBooking(db, 'cancel');
 
 describe('PATCH /api/booking/admin/requests/:id cancel', () => {
   let db: D1Database;
@@ -108,5 +116,22 @@ describe('PATCH /api/booking/admin/requests/:id cancel', () => {
       type: 'text',
       text: 'お店にてご予約をキャンセルいたしました。\nメニュー: consultation\n担当: Staff\n日時: 2026-08-10 19:00',
     }]);
+  });
+
+  test('does not send the confirmation when the booking is cancelled while approval is syncing', async () => {
+    seed(sqlite, null);
+    sqlite.prepare("UPDATE bookings SET status = 'requested' WHERE id = ?").run('booking-1');
+    vi.mocked(syncConfirmedBookingToGoogle).mockImplementationOnce(async () => {
+      expect((await cancelBooking(db)).status).toBe(200);
+      return { synced: false };
+    });
+
+    const res = await decideBooking(db, 'approve');
+
+    expect(res.status).toBe(200);
+    expect(LineClient.prototype.pushMessage).toHaveBeenCalledTimes(1);
+    expect(LineClient.prototype.pushMessage).toHaveBeenCalledWith('U-meet', [
+      expect.objectContaining({ text: expect.stringContaining('キャンセルいたしました') }),
+    ]);
   });
 });

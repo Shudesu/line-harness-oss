@@ -266,9 +266,10 @@ async function notifyForBooking(
          INNER JOIN staff s ON s.id = b.staff_id
          INNER JOIN line_accounts la ON la.id = b.line_account_id
          INNER JOIN friends f ON f.id = b.friend_id
-        WHERE b.id = ?`,
+        WHERE b.id = ? AND (? <> 'approved' OR b.status <> 'cancelled')`,
     )
-    .bind(bookingId)
+    // 承認通知は Google 同期の後に送るため、その間に取り消された予約へは送らない。
+    .bind(bookingId, kind)
     .first<{
       starts_at: string;
       menu_name: string;
