@@ -85,7 +85,7 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
 
       s.ageClaim(31);
       await recoverStalledBroadcasts(s.db);
-      expect(s.state()).toMatchObject({ status: 'scheduled', batch_lock_at: null });
+      expect(s.state()).toMatchObject({ status: 'scheduled' });
       expect(s.state().last_error).toEqual(expect.any(String));
 
       await processScheduledBroadcasts(s.db, new LineClient('test-default'));
@@ -110,16 +110,33 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
     });
   }
 
-  it('stops requeueing once the scheduled time is more than 2 hours old', async () => {
+  const makeOverdue = (s: ReturnType<typeof setup>) => s.sqlite
+    .prepare("UPDATE broadcasts SET scheduled_at = ? WHERE id = 'campaign'")
+    .run(new Date(Date.now() - 121 * 60_000).toISOString());
+
+  it('does not send a requeued broadcast once its 2 hour window has passed', async () => {
     const s = setup('tag');
     await s.runTerminatedInvocation();
-    s.sqlite.prepare("UPDATE broadcasts SET scheduled_at = ? WHERE id = 'campaign'")
-      .run(new Date(Date.now() - 121 * 60_000).toISOString());
+    s.ageClaim(31);
+    await recoverStalledBroadcasts(s.db);
+    expect(s.state().status).toBe('scheduled');
+
+    makeOverdue(s);
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+    expect(s.state()).toMatchObject({ status: 'draft', batch_lock_at: null });
+    expect(s.state().last_error).toContain('下書きに戻しました');
+    expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  it('returns to draft instead of requeueing once the scheduled time is more than 2 hours old', async () => {
+    const s = setup('tag');
+    await s.runTerminatedInvocation();
+    makeOverdue(s);
     s.ageClaim(31);
     await recoverStalledBroadcasts(s.db);
 
-    expect(s.state()).toMatchObject({ status: 'sending', batch_lock_at: null });
-    expect(s.state().last_error).toContain('自動では再送しません');
+    expect(s.state()).toMatchObject({ status: 'draft', batch_lock_at: null });
+    expect(s.state().last_error).toContain('下書きに戻しました');
   });
 
   it('does not revert a stale claim once a batch was logged as sent', async () => {

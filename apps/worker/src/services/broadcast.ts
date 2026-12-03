@@ -14,6 +14,7 @@ import {
   updateBroadcastLineRequestId,
   createBroadcastInsight,
   setBroadcastLastError,
+  expireRequeuedBroadcast,
 } from '@line-crm/db';
 import type { Broadcast } from '@line-crm/db';
 import type { LineClient } from '@line-crm/line-sdk';
@@ -181,9 +182,11 @@ async function recordInternalUpstreamQuota429(
  * recoverStalledBroadcasts が予約待ちに戻すのは claim 時刻が残る行だけなので、
  * これ以降に中断した配信は「LINE に届いたか不明」として自動再送しない
  * (受理直後の中断は line_request_id / messages_log が書かれないまま残り得る)。
+ * 即時送信は claim 時点で NULL なので書き込まない。
  */
-async function markInlineSendStarted(db: D1Database, broadcastId: string): Promise<void> {
-  await db.prepare('UPDATE broadcasts SET batch_lock_at = NULL WHERE id = ?').bind(broadcastId).run();
+async function markInlineSendStarted(db: D1Database, broadcast: Broadcast): Promise<void> {
+  if (!broadcast.batch_lock_at) return;
+  await db.prepare('UPDATE broadcasts SET batch_lock_at = NULL WHERE id = ?').bind(broadcast.id).run();
 }
 
 export async function processBroadcastSend(
@@ -361,7 +364,7 @@ export async function processBroadcastSend(
         finalContent,
       );
       totalCount = followerRow?.count ?? 0;
-      await markInlineSendStarted(db, broadcast.id);
+      await markInlineSendStarted(db, broadcast);
       attempted = true;
       const { requestId } = await lineClient.broadcast(message, retryKey);
       accepted = true;
@@ -385,8 +388,6 @@ export async function processBroadcastSend(
       const now = jstNow();
       const totalBatches = Math.ceil(followingFriends.length / MULTICAST_BATCH_SIZE);
       const unit = `bcast_${broadcast.id.slice(0, 8)}`;
-      // バッチ用 try の外で呼ぶ: ここで失敗した場合は未送信のまま draft へ戻る。
-      if (followingFriends.length > 0) await markInlineSendStarted(db, broadcast.id);
       for (let i = 0; i < followingFriends.length; i += MULTICAST_BATCH_SIZE) {
         const batchIndex = Math.floor(i / MULTICAST_BATCH_SIZE);
         const batch = followingFriends.slice(i, i + MULTICAST_BATCH_SIZE);
@@ -412,6 +413,8 @@ export async function processBroadcastSend(
             ...batch.map((f) => f.id),
             JSON.stringify(batchMessage),
           );
+          // 最初のバッチの準備がすべて済んでから、送信直前に印を付ける。
+          if (!attempted) await markInlineSendStarted(db, broadcast);
           attempted = true;
           await lineClient.multicast(lineUserIds, batchMessage, [unit], retryKey);
           batchAccepted = true;
@@ -430,6 +433,8 @@ export async function processBroadcastSend(
           );
           await db.batch(logStmts);
         } catch (err) {
+          // 最初のリクエスト前の失敗は未送信: 'sent' にせず外側の catch で draft へ戻す。
+          if (!attempted) throw err;
           // LINE 由来の月間クォータ超過はバッチ個別の一過性エラーではない —
           // 残りのバッチも全て 429 になるので続行せず中止し、通知して残りを
           // 諦める (status は 'sent' のまま partial として確定。draft へ戻すと
@@ -508,6 +513,9 @@ export async function processScheduledBroadcasts(
   );
 
   for (const broadcast of scheduled) {
+    // A send requeued after a terminated invocation must not go out long after
+    // its scheduled time (e.g. once a quota pause lifts) (#371).
+    if (broadcast.batch_lock_at && (await expireRequeuedBroadcast(db, broadcast))) continue;
     // Bulk sends pause while over quota. Re-checked per broadcast (not once
     // per tick) because an earlier due send in this same loop can cross the
     // limit. The check runs before the claim, so remaining rows stay

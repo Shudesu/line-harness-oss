@@ -365,6 +365,30 @@ export async function getQueuedBroadcasts(db: D1Database): Promise<Broadcast[]> 
   return result.results;
 }
 
+// 中断した予約配信 (tag / all) を自動再送する期限: scheduled_at から 2 時間。
+const INLINE_REQUEUE_WINDOW_HOURS = 2;
+const INLINE_REQUEUE_EXPIRED_ERROR =
+  '送信処理が途中で中断され、予約時刻から2時間以上経過したため下書きに戻しました。内容を確認して送信してください。';
+
+/**
+ * 再送待ちに戻した予約配信 (status='scheduled' で batch_lock_at が残る行) が、
+ * クォータ停止などで期限後まで送れなかった場合は下書きに戻して true を返す。
+ * 通常の予約配信は batch_lock_at が NULL なので期限の対象外 (追加の D1 呼び出しも無い)。
+ */
+export async function expireRequeuedBroadcast(db: D1Database, broadcast: Broadcast): Promise<boolean> {
+  if (!broadcast.batch_lock_at || !broadcast.scheduled_at) return false;
+  const ageMs = Date.now() - new Date(broadcast.scheduled_at).getTime();
+  if (ageMs < INLINE_REQUEUE_WINDOW_HOURS * 3_600_000) return false;
+  await db
+    .prepare(
+      `UPDATE broadcasts SET status = 'draft', batch_lock_at = NULL, last_error = ?
+       WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS NOT NULL`,
+    )
+    .bind(INLINE_REQUEUE_EXPIRED_ERROR, broadcast.id)
+    .run();
+  return true;
+}
+
 /**
  * ロック解除: batch_offset=-1 のまま停滞したブロードキャストを復旧する。
  *
@@ -455,23 +479,24 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
   //    claim must be older than the no-progress threshold (30 min), well beyond
   //    the longest possible cron invocation, so a live send is never revoked.
   //    Retries are bounded: a row is requeued only within 2 hours of
-  //    scheduled_at, i.e. at most 3 times for a send that keeps being killed.
-  //    After that it stays 'sending' with a note for the operator, and clearing
-  //    batch_lock_at keeps it from matching again.
+  //    scheduled_at, i.e. at most 3 times for a send that keeps being killed;
+  //    afterwards it goes back to 'draft' with a note for the operator. A
+  //    requeued row keeps batch_lock_at so that the same deadline is enforced
+  //    when it is claimed again (expireRequeuedBroadcast).
   //    Cost: one UPDATE per recovery cron tick over 'sending' rows
   //    (idx_broadcasts_status); the messages_log lookup uses
-  //    idx_messages_log_broadcast_id and runs only for matching rows.
-  const INLINE_REQUEUE_WINDOW_DAYS = 2 / 24;
-  const stillFresh = `julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_DAYS}`;
+  //    idx_messages_log_broadcast_id and runs only for matching rows. A
+  //    scheduled inline send adds one primary-key UPDATE before the request.
+  const stillFresh = `julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_HOURS} / 24.0`;
   await db
     .prepare(
       `UPDATE broadcasts SET
-              status = CASE WHEN ${stillFresh} THEN 'scheduled' ELSE status END,
+              status = CASE WHEN ${stillFresh} THEN 'scheduled' ELSE 'draft' END,
               last_error = CASE WHEN ${stillFresh}
                 THEN '送信処理が途中で中断されたため、予約配信を再送待ちに戻しました'
-                ELSE '送信処理が中断されました。予約時刻から2時間以上経過したため自動では再送しません。配信状況を確認してください。'
+                ELSE ?
               END,
-              batch_lock_at = NULL
+              batch_lock_at = CASE WHEN ${stillFresh} THEN batch_lock_at ELSE NULL END
        WHERE status = 'sending' AND batch_offset = 0
        AND target_type IN ('tag', 'all')
        AND segment_conditions IS NULL AND account_ids IS NULL
@@ -482,6 +507,7 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
        AND julianday('now', '+9 hours') - julianday(batch_lock_at) > ${STALL_LOCK_REVOKE_DAYS_NO_PROGRESS}
        AND NOT EXISTS (SELECT 1 FROM messages_log ml WHERE ml.broadcast_id = broadcasts.id)`,
     )
+    .bind(INLINE_REQUEUE_EXPIRED_ERROR)
     .run();
 }
 
