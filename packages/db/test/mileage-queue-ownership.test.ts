@@ -117,6 +117,25 @@ for (const held of [false, true]) {
       expect(ledger()).toEqual([]);
     });
 
+    it('rejects a stale selected row after the counter is reset to the same value', async () => {
+      const gate = barrier();
+      const delayed = asD1(sqlite, { afterList: async sql => {
+        if (sql.includes('FROM mileage_event_queue q')) await gate.wait();
+      } });
+      const old = processPendingMileageEvents(delayed, { now: NOW });
+      await gate.entered;
+      let requeued: unknown;
+      try {
+        expect(await processPendingMileageEvents(db, { now: NOW })).toMatchObject({ claimed: 1, processed: 1 });
+        sqlite.prepare(`UPDATE mileage_event_queue SET status='pending', attempts=0,
+          processing_started_at=NULL, processed_at=NULL, last_error=NULL, available_at=?, updated_at=?`)
+          .run(LATER, LATER);
+        requeued = state();
+      } finally { gate.release(); }
+      expect(await old).toEqual({ claimed: 0, processed: 0, failed: 0, granted: 0 });
+      expect(state()).toEqual(requeued);
+    });
+
     it('keeps a newer success when an expired attempt returns a late failure', async () => {
       const gate = barrier();
       const oldDb = asD1(sqlite, { afterRead: async sql => {

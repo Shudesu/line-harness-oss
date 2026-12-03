@@ -1437,7 +1437,7 @@ export async function processPendingMileageEvents(
 
   const due = await db
     .prepare(
-      `SELECT q.engagement_event_id, q.attempts
+      `SELECT q.engagement_event_id, q.attempts, q.updated_at
          FROM mileage_event_queue q
         WHERE q.status IN ('pending','failed')
           AND q.attempts < 5
@@ -1449,22 +1449,22 @@ export async function processPendingMileageEvents(
         LIMIT ?`,
     )
     .bind(now, limit)
-    .all<{ engagement_event_id: string; attempts: number }>();
+    .all<{ engagement_event_id: string; attempts: number; updated_at: string }>();
 
   const result: MileageQueueResult = { claimed: 0, processed: 0, failed: 0, granted: 0 };
   for (const item of due.results) {
-    // Attempts is the claim version. A previously selected row must not claim
-    // again after another invocation has advanced its retry/backoff state.
-    // Result writes also match processing_started_at: a requeue may reset
-    // attempts to zero, so the number alone can repeat across claims.
+    // Attempts is the claim version, but a requeue may reset it to zero, so the
+    // number alone can repeat. The claim also requires the row to be unchanged
+    // since selection (updated_at), and result writes match processing_started_at.
     const claim = await db
       .prepare(
         `UPDATE mileage_event_queue
             SET status = 'processing', attempts = attempts + 1,
                 processing_started_at = ?, updated_at = ?, last_error = NULL
-          WHERE engagement_event_id = ? AND status IN ('pending','failed') AND attempts = ?`,
+          WHERE engagement_event_id = ? AND status IN ('pending','failed') AND attempts = ?
+            AND updated_at = ?`,
       )
-      .bind(now, now, item.engagement_event_id, item.attempts)
+      .bind(now, now, item.engagement_event_id, item.attempts, item.updated_at)
       .run();
     if ((claim.meta?.changes ?? 0) === 0) continue;
     result.claimed += 1;
