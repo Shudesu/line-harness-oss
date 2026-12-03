@@ -87,7 +87,10 @@ function setup(lane: Lane, edit?: string) {
   const editRequest = (body: Record<string, unknown>) => app.request('/api/broadcasts/campaign', {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }, { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default' });
-  return { row, run, send, multicast, fail, editRequest, sqlite, edited: () => edited };
+  const sendWith = (env: Record<string, string>) => app.request('/api/broadcasts/campaign/send', {
+    method: 'POST',
+  }, { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default', ...env });
+  return { db, row, run, send, multicast, fail, editRequest, sendWith, sqlite, edited: () => edited };
 }
 
 describe('broadcast start uses the validated editable snapshot', () => {
@@ -111,6 +114,62 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(s.row()).toMatchObject({ status: 'sending', segment_conditions: conditions, batch_offset: 0 });
     expect(s.send).not.toHaveBeenCalled();
     expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  const segmentRow = (s: ReturnType<typeof setup>, content = 'Original', conditions: string | null =
+    JSON.stringify({ operator: 'AND', rules: [{ type: 'tag_exists', value: 'tag' }] })) => {
+    s.sqlite.prepare("UPDATE broadcasts SET target_type='segment',message_content=?,segment_conditions=? WHERE id='campaign'")
+      .run(content, conditions);
+    return conditions;
+  };
+
+  it('never exposes a scheduled segment with unnamed recipients to the queue', async () => {
+    const s = setup('scheduled');
+    segmentRow(s, 'Hello {{name}}');
+    s.sqlite.exec("UPDATE friends SET display_name=NULL");
+    const writes: string[] = [];
+    const prepare = vi.mocked(s.db.prepare).getMockImplementation()!;
+    vi.mocked(s.db.prepare).mockImplementation(sql => { writes.push(sql); return prepare(sql); });
+    await s.run();
+    expect(s.row().status).toBe('scheduled');
+    expect(writes.some(sql => /SET status = 'sending'/.test(sql))).toBe(false);
+  });
+
+  it.each([
+    ['scheduled', 202],
+    ['immediate', 403],
+  ] as const)('applies the projected monthly quota to a %s segment', async (lane, status) => {
+    const s = setup(lane);
+    segmentRow(s);
+    s.sqlite.exec("INSERT INTO friends(id,line_user_id,display_name,line_account_id) VALUES('x','line-x','X','a')");
+    s.sqlite.exec("INSERT INTO friend_tags(friend_id,tag_id) VALUES('x','tag')");
+    // Two recipients against a limit of one.
+    if (lane === 'scheduled') {
+      await processScheduledBroadcasts(s.db, new LineClient('synthetic-default'), undefined, { QUOTA_MONTHLY_MESSAGES_MAX: '1' });
+      expect(s.row().status).toBe('scheduled');
+    } else {
+      const response = await s.sendWith({ QUOTA_MONTHLY_MESSAGES_MAX: '1' });
+      expect(response.status).toBe(status);
+      expect(s.row().status).toBe('draft');
+    }
+    expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  it.each(['Original', 'Hello {{name}}'])('/send keeps an explicit segment audience: %s', async content => {
+    const s = setup('immediate');
+    const conditions = segmentRow(s, content);
+    const response = await s.run();
+    expect(response?.status).toBe(202);
+    expect(s.row()).toMatchObject({ status: 'sending', batch_offset: 0, total_count: 1, segment_conditions: conditions });
+    expect(s.send).not.toHaveBeenCalled();
+  });
+
+  it('/send refuses a segment without conditions and leaves the draft', async () => {
+    const s = setup('immediate');
+    segmentRow(s, 'Original', null);
+    const response = await s.run();
+    expect(response?.status).toBe(400);
+    expect(s.row().status).toBe('draft');
   });
 
   it('edits a draft and clears only its old delivery state and insights', async () => {
