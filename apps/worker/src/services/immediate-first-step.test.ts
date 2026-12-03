@@ -844,6 +844,11 @@ describe('cross-account guard', () => {
         channel_access_token: 'channel-token',
       });
     }
+    if (friendAccount) {
+      dbMocks.getLineAccountById.mockImplementation(async (_db: unknown, id: string) =>
+        id === friendAccount ? { id, is_active: 1, channel_access_token: 'friend-token' } : null,
+      );
+    }
     dbMocks.enrollFriendInScenario.mockResolvedValue({ id: 'fs-1', current_step_order: 0 });
     dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(true);
     // An earlier suite leaves a persistent failing condition behind.
@@ -865,6 +870,7 @@ describe('cross-account guard', () => {
     ['friend row on another account', 'acct-b', null],
     ['request from another channel', 'acct-a', 'acct-b'],
     ['unassigned friend on another channel', null, 'acct-b'],
+    ['unassigned friend and no resolvable sender', null, null],
   ])('neither pushes nor enrolls: %s', async (_name, friendAccount, channelAccount) => {
     const { sent } = await run(friendAccount, channelAccount);
     expect(sent).toBe(false);

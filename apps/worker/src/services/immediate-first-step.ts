@@ -88,6 +88,28 @@ export interface ImmediatePushOptions {
 }
 
 /**
+ * 送信に使うアカウント。
+ * friend 自身 → 呼び出し側が指定したチャネル → テナントに1本しか無ければその行。
+ * ここで ID を取りこぼすと「正しいチャネルから送られたのに LIFF リンクだけ
+ * 持ち主不明」になり、その友だちがグローバルの LIFF 同意画面へ飛ぶ
+ * （Codex review round 1 の指摘）。トークンと装飾で同じ行を使うのが要点。
+ */
+async function resolveSendAccount(
+  db: D1Database,
+  ctx: ImmediatePushContext,
+  friendAccountId: string | null | undefined,
+  ctxAccount: Awaited<ReturnType<typeof getLineAccountByChannelId>>,
+) {
+  const friendOwnAccount = friendAccountId
+    ? await getLineAccountById(db, friendAccountId)
+    : null;
+  return (
+    (ctx.accountChannelId ? ctxAccount : friendOwnAccount ?? ctxAccount) ??
+    (await resolveDefaultLineAccount(db))
+  );
+}
+
+/**
  * Push a scenario's delay-0 first step to a friend RIGHT NOW — no cron wait —
  * then advance the enrollment so the delivery worker never re-sends step 1.
  *
@@ -149,15 +171,23 @@ export async function pushImmediateFirstStep(
     // the friend row), otherwise the friend's own account. A UUID-linked friend
     // elsewhere does not help here: this call pushes to `friendId`. The check
     // precedes claim/enroll, and covers 'every-click' re-pushes too.
-    let senderAccountId: string | null = null;
-    if (scenarioRow.line_account_id) {
-      senderAccountId = ctx.accountChannelId
-        ? (await getLineAccountByChannelId(db, ctx.accountChannelId))?.id ?? null
-        : (await getFriendById(db, friendId))?.line_account_id ?? null;
-      if (senderAccountId && senderAccountId !== scenarioRow.line_account_id) {
+    const scenarioAccountId = scenarioRow.line_account_id;
+    if (scenarioAccountId) {
+      const [friendRow, ctxRow] = await Promise.all([
+        getFriendById(db, friendId),
+        ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
+      ]);
+      const sender = await resolveSendAccount(db, ctx, friendRow?.line_account_id ?? null, ctxRow);
+      // No account row means the send would use the env token: allow it only
+      // when that token is the scenario account's own.
+      const ownsSender = sender
+        ? sender.id === scenarioAccountId
+        : (await getLineAccountById(db, scenarioAccountId))?.channel_access_token ===
+          ctx.defaultAccessToken;
+      if (!ownsSender) {
         console.error(
           `[immediate-first-step] cross-account push blocked: scenario=${scenarioId} ` +
-            `(account=${scenarioRow.line_account_id}) sender=${senderAccountId} friend=${friendId}`,
+            `(account=${scenarioAccountId}) sender=${sender?.id ?? 'default token'} friend=${friendId}`,
         );
         return false;
       }
@@ -335,8 +365,9 @@ export async function pushImmediateFirstStep(
       if (await isRecentDuplicate()) return false;
 
       // INSERT OR IGNORE — null on re-clicks (already enrolled), still push.
-      const enrollment = senderAccountId
-        ? await enrollFriendInScenario(db, friendId, scenarioId, { senderAccountId })
+      // The guard above proved the sender is the scenario's own account.
+      const enrollment = scenarioAccountId
+        ? await enrollFriendInScenario(db, friendId, scenarioId, { senderAccountId: scenarioAccountId })
         : await enrollFriendInScenario(db, friendId, scenarioId);
       const row = enrollment ?? (await lookupEnrollment());
       if (row && row.current_step_order < firstStep.step_order) {
@@ -381,17 +412,8 @@ export async function pushImmediateFirstStep(
       resolveStepContent(db, firstStep),
       ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
     ]);
-    // 送信に使うアカウントを、変数展開・装飾より前に1回だけ決める。
-    // friend 自身 → 呼び出し側が指定したチャネル → テナントに1本しか無ければその行。
-    // ここで ID を取りこぼすと「正しいチャネルから送られたのに LIFF リンクだけ
-    // 持ち主不明」になり、その友だちがグローバルの LIFF 同意画面へ飛ぶ
-    // （Codex review round 1 の指摘）。トークンと装飾で同じ行を使うのが要点。
-    const friendOwnAccount = friend.line_account_id
-      ? await getLineAccountById(db, friend.line_account_id)
-      : null;
-    const sendAccount =
-      (ctx.accountChannelId ? ctxAccount : friendOwnAccount ?? ctxAccount) ??
-      (await resolveDefaultLineAccount(db));
+    // 送信に使うアカウントを、変数展開・装飾より前に1回だけ決める（resolveSendAccount）。
+    const sendAccount = await resolveSendAccount(db, ctx, friend.line_account_id, ctxAccount);
 
     const expanded = expandVariables(
       resolved.messageContent,

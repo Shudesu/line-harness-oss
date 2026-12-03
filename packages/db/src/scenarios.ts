@@ -361,6 +361,18 @@ export async function getScenarioSteps(
 // Friend Scenario Enrollments
 // ============================================================
 
+/** Owning account of a scenario (primary-key read; does not load its steps). */
+export async function getScenarioAccountId(
+  db: D1Database,
+  scenarioId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT line_account_id FROM scenarios WHERE id = ?`)
+    .bind(scenarioId)
+    .first<{ line_account_id: string | null }>();
+  return row?.line_account_id ?? null;
+}
+
 /**
  * Cross-account guard: may this friend be enrolled in a scenario owned by
  * `scenarioAccountId`?

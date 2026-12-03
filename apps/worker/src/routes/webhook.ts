@@ -16,7 +16,7 @@ import {
   jstNow,
   getEntryRouteByRefCode,
   getMessageTemplateById,
-  getScenarioById,
+  getScenarioAccountId,
   recordSignatureFailure,
   recordSignatureSuccess,
   UNATTRIBUTED_ACCOUNT_ID,
@@ -404,11 +404,11 @@ async function handleEvent(
     // written for the other brand, and its run_account_friend_add_scenarios
     // override would suppress THIS account's own welcome.
     if (referralRoute?.scenario_id && lineAccountId) {
-      const routeScenario = await getScenarioById(db, referralRoute.scenario_id);
-      if (routeScenario?.line_account_id && routeScenario.line_account_id !== lineAccountId) {
+      const routeAccountId = await getScenarioAccountId(db, referralRoute.scenario_id);
+      if (routeAccountId && routeAccountId !== lineAccountId) {
         console.error(
           `[follow] referral route ignored: ref=${friendRefCode} belongs to account ` +
-            `${routeScenario.line_account_id}, not ${lineAccountId} (stale ref_code on friend ${friend.id})`,
+            `${routeAccountId}, not ${lineAccountId} (stale ref_code on friend ${friend.id})`,
         );
         referralRoute = null;
       }
