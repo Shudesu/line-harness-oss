@@ -5,9 +5,10 @@ import Link from 'next/link'
 import { Badge } from '@cloudflare/kumo/components/badge'
 import { LayerCard } from '@cloudflare/kumo/components/layer-card'
 import {
-  nextSetupStep, setupSteps, shouldShowSetupChecklist, SETUP_CHECKLIST_DISMISS_KEY,
+  nextSetupStep, setupSteps, shouldShowSetupChecklist, setupChecklistKey, SETUP_CHECKLIST_DISMISS_KEY,
   type SetupEvidence, type SetupStep, type SetupStepId,
 } from '@/lib/setup-checklist'
+import { getApiBase } from '@/lib/api-base'
 
 // next/link を使う（Cloud の配信では管理画面が /console 配下にあり、素の <a href> では辿れない）。
 const LINK_BASE = 'mt-3 inline-flex items-center rounded-lg px-3.5 py-2 text-sm font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2'
@@ -84,7 +85,7 @@ export default function SetupChecklist({ evidence, countsKnown = true }: {
 }) {
   const [dismissed, setDismissed] = useState(false)
   useEffect(() => {
-    try { setDismissed(localStorage.getItem(SETUP_CHECKLIST_DISMISS_KEY) === '1') } catch { /* storage unavailable */ }
+    try { setDismissed(localStorage.getItem(setupChecklistKey(SETUP_CHECKLIST_DISMISS_KEY, getApiBase())) === '1') } catch { /* storage unavailable */ }
   }, [])
   const steps = setupSteps(evidence)
   const next = nextSetupStep(steps)
@@ -92,7 +93,7 @@ export default function SetupChecklist({ evidence, countsKnown = true }: {
   const done = steps.filter((step) => step.state === 'done').length
   const dismiss = () => {
     setDismissed(true)
-    try { localStorage.setItem(SETUP_CHECKLIST_DISMISS_KEY, '1') } catch { /* storage unavailable */ }
+    try { localStorage.setItem(setupChecklistKey(SETUP_CHECKLIST_DISMISS_KEY, getApiBase()), '1') } catch { /* storage unavailable */ }
   }
   return (
     <LayerCard className="mb-6 p-5" aria-label="はじめての設定">

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, nextSetupStep, setupSteps, shouldShowSetupChecklist,
+  completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, nextSetupStep, setupSteps, setupChecklistKey, shouldShowSetupChecklist,
   type SetupEvidence,
 } from './setup-checklist'
 
@@ -74,5 +74,11 @@ describe('setup checklist', () => {
     expect(shouldShowSetupChecklist(setupSteps(zero), true)).toBe(true)
     // 接続状況が読めないだけのときは、閉じた案内を無理に出し直さない
     expect(shouldShowSetupChecklist(setupSteps({ ...zero, accounts: null }), true)).toBe(false)
+  })
+
+  it('完了と閉じた印は接続先の Worker ごとに分かれる', () => {
+    const a = setupChecklistKey('lh_setup_checklist_done', 'https://a.example.workers.dev')
+    const b = setupChecklistKey('lh_setup_checklist_done', 'https://b.example.workers.dev')
+    expect(a).not.toBe(b)
   })
 })

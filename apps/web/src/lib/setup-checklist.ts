@@ -74,6 +74,11 @@ export const SETUP_CHECKLIST_DISMISS_KEY = 'lh_setup_checklist_dismissed'
 /** 4段とも済んだ印。以後ダッシュボードは案内用の追加読み取りをしない。 */
 export const SETUP_CHECKLIST_DONE_KEY = 'lh_setup_checklist_done'
 
+/** 印は接続先の Worker ごとに分ける。同じ管理画面を別の Worker に向け直しても、前の環境の印を引き継がない。 */
+export function setupChecklistKey(key: string, apiBase: string | undefined): string {
+  return `${key}:${apiBase ?? ''}`
+}
+
 /**
  * 案内を出すか。全部済んだら出さない。本人が閉じた場合も出さないが、
  * 接続が外れている（connect が todo）ときは閉じていても出す — 何も動かない状態を隠さない。

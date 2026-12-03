@@ -9,7 +9,7 @@ import type { AccountDeliveryHealth } from '@/lib/api'
 import { getApiBase } from '@/lib/api-base'
 import CcPromptButton from '@/components/cc-prompt-button'
 import SetupChecklist from '@/components/dashboard/setup-checklist'
-import { completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, nextSetupStep, setupSteps, SETUP_CHECKLIST_DONE_KEY, type SetupEvidence } from '@/lib/setup-checklist'
+import { completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, nextSetupStep, setupSteps, setupChecklistKey, SETUP_CHECKLIST_DONE_KEY, type SetupEvidence } from '@/lib/setup-checklist'
 import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
 import { formatCount, HarnessStatCard, HarnessStatCell } from '@/components/ui/harness-ui'
@@ -289,7 +289,7 @@ export default function DashboardPage() {
       setLoading(true)
       setError('')
       let setupDone = false
-      try { setupDone = localStorage.getItem(SETUP_CHECKLIST_DONE_KEY) === '1' } catch { /* storage unavailable */ }
+      try { setupDone = localStorage.getItem(setupChecklistKey(SETUP_CHECKLIST_DONE_KEY, getApiBase())) === '1' } catch { /* storage unavailable */ }
       setSetupWasDone(setupDone)
       try {
         const [friendCountRes, scenariosRes, broadcastsRes, templatesRes, automationsRes, scoringRes] = await Promise.allSettled([
@@ -378,7 +378,7 @@ export default function DashboardPage() {
   useEffect(() => {
     // 4段とも済んだことを覚えておき、次回からは案内用の読み取りを省く。
     if (!setupComplete) return
-    try { localStorage.setItem(SETUP_CHECKLIST_DONE_KEY, '1') } catch { /* storage unavailable */ }
+    try { localStorage.setItem(setupChecklistKey(SETUP_CHECKLIST_DONE_KEY, getApiBase()), '1') } catch { /* storage unavailable */ }
   }, [setupComplete])
 
   return (
