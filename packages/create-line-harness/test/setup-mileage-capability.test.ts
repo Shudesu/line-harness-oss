@@ -39,7 +39,10 @@ describe("setup target mileage capability", () => {
   let repo: string;
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(wrangler).mockImplementation(async () => { throw new Error("Unexpected remote command"); });
+    vi.mocked(wrangler).mockImplementation(async (args) => {
+      expect(args).toEqual(["r2", "bucket", "list"]);
+      return "";
+    });
     repo = mkdtempSync(join(tmpdir(), "clh-setup-mileage-"));
     mkdirSync(join(repo, "packages/db/src"), { recursive: true });
     saveState(repo, {
