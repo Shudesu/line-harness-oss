@@ -181,3 +181,21 @@ test('reserved refs are never parked, so a legacy route with that name cannot ru
   expect((await s.link('dashboard')).status).toBe(404);
   expect(s.sqlite.prepare(`SELECT count(*) n FROM ref_tracking`).get()).toEqual({ n: 0 });
 });
+
+test('an existing sibling account friend does not intercept a pending referral', async () => {
+  const s = setup();
+  s.sqlite.exec(`
+    INSERT INTO line_accounts (id, channel_id, name, channel_access_token, channel_secret, login_channel_id)
+      VALUES ('ACC-target', 'c-target', 'target', 't', 's', '2000000000');
+    INSERT INTO line_accounts (id, channel_id, name, channel_access_token, channel_secret)
+      VALUES ('ACC-sibling', 'c-sib', 'sibling', 't', 's');
+    INSERT INTO friends (id, line_user_id, line_account_id) VALUES ('F-sib', 'U-new-user', 'ACC-sibling');
+  `);
+
+  expect((await s.link('campaign-a')).status).toBe(404);
+  expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'F-sib'`).get()).toEqual({ ref_code: null });
+  expect(s.sqlite.prepare(`SELECT friend_id, source_url FROM ref_tracking`).get()).toEqual({
+    friend_id: null,
+    source_url: 'liff-pending:ACC-target:U-new-user',
+  });
+});
