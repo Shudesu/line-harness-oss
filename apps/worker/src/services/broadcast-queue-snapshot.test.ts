@@ -85,11 +85,27 @@ describe('queued broadcast claims reject stale snapshots', () => {
     await s.run(); expect(s.multicast).not.toHaveBeenCalled();
     expect(s.sqlite.prepare('SELECT * FROM broadcasts').get()).toEqual(expected);
   });
+  // A row can go back to draft (quota shortfall, operator reset), be edited and be
+  // queued again with identical content while an older snapshot is still waiting.
+  it.each([
+    "UPDATE broadcasts SET target_type='tag'",
+    "INSERT INTO tags(id,name) VALUES('t','T'); UPDATE broadcasts SET target_tag_id='t'",
+    `UPDATE broadcasts SET segment_conditions='{"operator":"AND","rules":[]}'`,
+    `UPDATE broadcasts SET account_ids='["a","b"]'`,
+    `UPDATE broadcasts SET dedup_priority='["b","a"]'`,
+    "UPDATE broadcasts SET line_account_id='a'",
+    "UPDATE broadcasts SET alt_text='New preview'",
+    "UPDATE broadcasts SET track_links=1",
+  ])('skips a row whose delivery settings changed after selection: %s', async sql => {
+    const s = setup(); let expected: unknown;
+    s.beforeFirstClaim(async () => { s.sqlite.exec(sql); expected = s.sqlite.prepare('SELECT * FROM broadcasts').get(); });
+    await s.run(); expect(s.multicast).not.toHaveBeenCalled();
+    expect(s.sqlite.prepare('SELECT * FROM broadcasts').get()).toEqual(expected);
+  });
   it('uses persisted replacement content on the next fresh tick', async () => {
     const s = setup(); s.beforeFirstClaim(async () => { s.sqlite.exec("UPDATE broadcasts SET message_content='Tracked replacement'"); });
     await s.run(); expect(s.multicast).not.toHaveBeenCalled();
     await s.run(); expect(s.multicast).toHaveBeenCalledTimes(1);
     expect(s.multicast.mock.calls[0][1]).toEqual([{type:'text',text:'Tracked replacement'}]);
   });
-
 });
