@@ -1,3 +1,4 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { validateMessageContent, parseMessageGroup } from '@line-crm/shared';
 import { buildMessages, messagesToLogPayload } from '../services/message-group.js';
 import { buildMessage } from '../services/broadcast.js';
@@ -20,7 +21,7 @@ import {
 } from '@line-crm/db';
 import type { Env } from '../index.js';
 
-const chats = new Hono<Env>();
+const chats = createAuthorizedRouter<Env>();
 
 function clampLoadingSeconds(value: number | undefined): number {
   const n = Number.isFinite(value) ? Math.floor(value as number) : 5;
@@ -445,7 +446,7 @@ chats.get('/api/chats/:id', async (c) => {
         `SELECT id, friend_id, direction, message_type, content, created_at
          FROM messages_log
          WHERE friend_id = ? AND (delivery_type IS NULL OR delivery_type != 'test')
-         ORDER BY created_at DESC LIMIT 1000`,
+         ORDER BY created_at DESC, rowid DESC LIMIT 1000`,
       )
       .bind(resolvedFriendId)
       .all();

@@ -1,5 +1,6 @@
 'use client'
 
+
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { api } from '@/lib/api'
@@ -19,7 +20,7 @@ import { LayerCard } from '@cloudflare/kumo/components/layer-card'
 const ccPrompts = [
   {
     title: 'ダッシュボードのKPI分析',
-    prompt: `LINE CRM ダッシュボードのデータを分析してください。
+    prompt: `L Harness ダッシュボードのデータを分析してください。
 1. 友だち数の推移を確認
 2. アクティブシナリオの効果を評価
 3. 配信の開封率・クリック率を分析
@@ -340,7 +341,7 @@ export default function DashboardPage() {
 
       {/* Demo banner */}
       <a
-        href="https://your-worker.your-subdomain.workers.dev/auth/line?ref=dashboard"
+        href={`${getApiBase() ?? ''}/auth/line?ref=dashboard`}
         target="_blank"
         rel="noopener noreferrer"
         className="block mb-6 p-4 rounded-xl border border-green-200 bg-gradient-to-r from-green-50 to-emerald-50 hover:from-green-100 hover:to-emerald-100 transition-colors"
