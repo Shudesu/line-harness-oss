@@ -844,11 +844,11 @@ describe('cross-account guard', () => {
         channel_access_token: 'channel-token',
       });
     }
-    if (friendAccount) {
-      dbMocks.getLineAccountById.mockImplementation(async (_db: unknown, id: string) =>
-        id === friendAccount ? { id, is_active: 1, channel_access_token: 'friend-token' } : null,
-      );
-    }
+    dbMocks.getLineAccountById.mockImplementation(async (_db: unknown, id: string) => ({
+      id,
+      is_active: 1,
+      channel_access_token: `${id}-token`,
+    }));
     dbMocks.enrollFriendInScenario.mockResolvedValue({ id: 'fs-1', current_step_order: 0 });
     dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(true);
     // An earlier suite leaves a persistent failing condition behind.
@@ -886,5 +886,47 @@ describe('cross-account guard', () => {
     expect(dbMocks.enrollFriendInScenario).toHaveBeenCalledWith(db, 'friend-1', 'scn-1', {
       senderAccountId: 'acct-a',
     });
+  });
+
+  it.each([
+    ['webhook on the scenario account', 'acct-a', 'unused', true],
+    ['webhook on another account', 'acct-b', 'unused', false],
+    ['default webhook with the scenario token', null, 'acct-a-token', true],
+    ['default webhook with another token', null, 'env-token', false],
+  ])('judges a reply by the webhook sender: %s', async (_name, lineAccountId, token, allowed) => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    stepDeliveryMocks.evaluateCondition.mockResolvedValue(true);
+    dbMocks.getScenarioById.mockResolvedValue({
+      id: 'scn-1',
+      is_active: 1,
+      delivery_mode: 'relative',
+      line_account_id: 'acct-a',
+      steps: [STEP1, STEP2],
+    });
+    dbMocks.getLineAccountById.mockResolvedValue({
+      id: 'acct-a',
+      is_active: 1,
+      channel_access_token: 'acct-a-token',
+    });
+    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(true);
+    const replyMessage = vi.fn(async () => ({}));
+
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(
+      db,
+      'friend-1',
+      'scn-1',
+      { ...ctx, defaultAccessToken: token },
+      {
+        enrollment: { id: 'fs-1', current_step_order: -1 },
+        reply: { client: { replyMessage } as never, replyToken: 'reply-token', lineAccountId },
+        skipCooldown: true,
+      },
+    );
+    errorSpy.mockRestore();
+
+    expect(sent).toBe(allowed);
+    expect(replyMessage).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(dbMocks.claimFriendScenarioForDelivery).toHaveBeenCalledTimes(allowed ? 1 : 0);
   });
 });

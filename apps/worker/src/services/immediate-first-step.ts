@@ -69,7 +69,12 @@ export interface ImmediatePushOptions {
    * is released so the cron delivers by push on schedule. messages_log
    * rows are stamped delivery_type='reply' automatically.
    */
-  reply?: { client: Pick<LineClient, 'replyMessage'>; replyToken: string };
+  reply?: {
+    client: Pick<LineClient, 'replyMessage'>;
+    replyToken: string;
+    /** Account behind `client`; null when the webhook matched no account row. */
+    lineAccountId?: string | null;
+  };
   /**
    * Skip the 60s messages_log duplicate probe. The follow-webhook friend_add
    * path sets this to preserve its historical semantics: a re-follow within
@@ -86,6 +91,8 @@ export interface ImmediatePushOptions {
    */
   dispatch?: TagAutomationDispatch;
 }
+
+type SenderAccount = Awaited<ReturnType<typeof getLineAccountById>>;
 
 /**
  * 送信に使うアカウント。
@@ -172,25 +179,37 @@ export async function pushImmediateFirstStep(
     // elsewhere does not help here: this call pushes to `friendId`. The check
     // precedes claim/enroll, and covers 'every-click' re-pushes too.
     const scenarioAccountId = scenarioRow.line_account_id;
+    // For a bound scenario this exact row is also what the send below uses, so
+    // a concurrent follow rebinding the friend row cannot swap the sender.
+    let boundSender: SenderAccount = null;
     if (scenarioAccountId) {
-      const [friendRow, ctxRow] = await Promise.all([
-        getFriendById(db, friendId),
-        ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
-      ]);
-      const sender = await resolveSendAccount(db, ctx, friendRow?.line_account_id ?? null, ctxRow);
-      // No account row means the send would use the env token: allow it only
-      // when that token is the scenario account's own.
-      const ownsSender = sender
-        ? sender.id === scenarioAccountId
-        : (await getLineAccountById(db, scenarioAccountId))?.channel_access_token ===
-          ctx.defaultAccessToken;
+      const owner = await getLineAccountById(db, scenarioAccountId);
+      // A reply goes out through the webhook's client, so the webhook's account
+      // is the sender whatever the friend row says. Otherwise resolve it the
+      // way the push below does.
+      let senderId: string | null = options?.reply?.lineAccountId ?? null;
+      let resolved: SenderAccount = null;
+      if (!options?.reply || options.reply.lineAccountId === undefined) {
+        const [friendRow, ctxRow] = await Promise.all([
+          getFriendById(db, friendId),
+          ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
+        ]);
+        resolved = await resolveSendAccount(db, ctx, friendRow?.line_account_id, ctxRow);
+        senderId = resolved?.id ?? null;
+      }
+      // No account means the default token is used: allow it only when that
+      // token is the scenario account's own.
+      const ownsSender = senderId
+        ? senderId === scenarioAccountId
+        : owner?.channel_access_token === ctx.defaultAccessToken;
       if (!ownsSender) {
         console.error(
           `[immediate-first-step] cross-account push blocked: scenario=${scenarioId} ` +
-            `(account=${scenarioAccountId}) sender=${sender?.id ?? 'default token'} friend=${friendId}`,
+            `(account=${scenarioAccountId}) sender=${senderId ?? 'default token'} friend=${friendId}`,
         );
         return false;
       }
+      boundSender = resolved ?? owner;
     }
     const steps = scenarioRow.steps;
     if (!steps[0]) return false;
@@ -413,7 +432,9 @@ export async function pushImmediateFirstStep(
       ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
     ]);
     // 送信に使うアカウントを、変数展開・装飾より前に1回だけ決める（resolveSendAccount）。
-    const sendAccount = await resolveSendAccount(db, ctx, friend.line_account_id, ctxAccount);
+    const sendAccount = scenarioAccountId
+      ? boundSender
+      : await resolveSendAccount(db, ctx, friend.line_account_id, ctxAccount);
 
     const expanded = expandVariables(
       resolved.messageContent,
@@ -434,7 +455,9 @@ export async function pushImmediateFirstStep(
       resolved.messageType,
       expanded,
       ctx.workerUrl,
-      { lineAccountId: friend.line_account_id ?? sendAccount?.id ?? null, friendId },
+      // A bound scenario's links belong to its own account even while the
+      // friend row still points elsewhere.
+      { lineAccountId: scenarioAccountId ?? friend.line_account_id ?? sendAccount?.id ?? null, friendId },
     );
     const sentMessages = buildMessages(decorated.messageType, decorated.content, buildMessage);
 

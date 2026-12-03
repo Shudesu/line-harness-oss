@@ -77,6 +77,9 @@ export async function attachTagAndFireSideEffects(
   }
 
   const scenarios = await getScenarios(db);
+  // LIFF/OAuth callers can run before the follow webhook rebinds the friend
+  // row, so pass the channel they verified. One lookup per attachment at most.
+  let verifiedAccount: ReturnType<typeof getLineAccountByChannelId> | undefined;
   for (const scenario of scenarios) {
     if (
       scenario.trigger_type === 'tag_added' &&
@@ -88,10 +91,8 @@ export async function attachTagAndFireSideEffects(
         .bind(friendId, scenario.id)
         .first();
       if (!existing) {
-        // LIFF/OAuth callers can run before the follow webhook rebinds the
-        // friend row, so pass the channel they verified.
         const senderAccountId = scenario.line_account_id && push?.accountChannelId
-          ? (await getLineAccountByChannelId(db, push.accountChannelId))?.id ?? null
+          ? (await (verifiedAccount ??= getLineAccountByChannelId(db, push.accountChannelId)))?.id ?? null
           : null;
         const enrollment = senderAccountId
           ? await enrollFriendInScenario(db, friendId, scenario.id, { senderAccountId })

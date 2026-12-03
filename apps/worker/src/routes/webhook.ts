@@ -445,7 +445,7 @@ async function handleEvent(
             { defaultAccessToken: lineAccessToken, workerUrl },
             {
               enrollment: friendScenario,
-              reply: { client: lineClient, replyToken: event.replyToken },
+              reply: { client: lineClient, replyToken: event.replyToken, lineAccountId },
               skipCooldown: true,
             },
           );
