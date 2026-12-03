@@ -25,6 +25,7 @@ const dbMocks = vi.hoisted(() => ({
   completeFriendScenario: vi.fn(),
   claimFriendScenarioForDelivery: vi.fn(),
   isScenarioDeliveryCurrent: vi.fn(),
+  releaseFriendScenarioClaim: vi.fn(),
   enrollFriendInScenario: vi.fn(),
   getLineAccountByChannelId: vi.fn(),
   getLineAccountById: vi.fn(),
@@ -116,9 +117,6 @@ function insertedLog(calls: DbCall[]): DbCall | undefined {
   return calls.find((c) => c.sql.includes('INSERT INTO messages_log'));
 }
 
-function claimReleased(calls: DbCall[]): boolean {
-  return calls.some((c) => c.sql.includes(`status = 'active'`) && c.sql.includes(`status = 'delivering'`));
-}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -150,7 +148,7 @@ beforeEach(() => {
     messageContent: 'welcome!',
     templateIdAtSend: null,
   });
-  dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(true);
+  dbMocks.claimFriendScenarioForDelivery.mockResolvedValue('claim-token');
   dbMocks.isScenarioDeliveryCurrent.mockResolvedValue(true);
   dbMocks.enrollFriendInScenario.mockResolvedValue({ id: 'fs-1', current_step_order: 0 });
   lineClientMock.pushMessage.mockResolvedValue({});
@@ -179,7 +177,7 @@ describe("mode 'once' (default) — claim protocol with the cron", () => {
   });
 
   it('backs off without pushing when the cron already claimed the enrollment', async () => {
-    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(false);
+    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(null);
     const { db } = makeDb();
     const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
@@ -207,7 +205,9 @@ describe("mode 'once' (default) — claim protocol with the cron", () => {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
     expect(sent).toBe(false);
-    expect(claimReleased(calls)).toBe(true);
+    expect(dbMocks.releaseFriendScenarioClaim).toHaveBeenCalledWith(db, {
+      id: 'fs-1', current_step_order: 0, token: 'claim-token',
+    });
     expect(dbMocks.advanceFriendScenario).not.toHaveBeenCalled();
     expect(insertedLog(calls)).toBeUndefined();
     errorSpy.mockRestore();
@@ -352,7 +352,7 @@ describe("mode 'every-click' — click-campaign re-delivery", () => {
   });
 
   it('skips the push when the claim fails — a concurrent deliverer (cron / follow webhook) owns step 1', async () => {
-    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(false);
+    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(null);
     const { db } = makeDb();
     const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, everyClick);
     expect(sent).toBe(false);
@@ -423,7 +423,9 @@ describe('reply option — webhook follow sends via the free reply token', () =>
       reply: { client: replyClient, replyToken: 'rt-used' },
     });
     expect(sent).toBe(false);
-    expect(claimReleased(calls)).toBe(true);
+    expect(dbMocks.releaseFriendScenarioClaim).toHaveBeenCalledWith(db, {
+      id: 'fs-1', current_step_order: 0, token: 'claim-token',
+    });
     expect(dbMocks.advanceFriendScenario).not.toHaveBeenCalled();
     errorSpy.mockRestore();
   });
@@ -653,13 +655,13 @@ describe('on_reach_tag', () => {
   it('a tag_change failure is logged and never undoes the delivery', async () => {
     eventBusMocks.fireEvent.mockRejectedValueOnce(new Error('automation exploded'));
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { db, calls } = makeDb();
+    const { db } = makeDb();
     const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
     expect(sent).toBe(true);
     expect(dbMocks.advanceFriendScenario).toHaveBeenCalledTimes(1);
-    expect(claimReleased(calls)).toBe(false);
+    expect(dbMocks.releaseFriendScenarioClaim).not.toHaveBeenCalled();
     expect(errorSpy).toHaveBeenCalled();
     errorSpy.mockRestore();
   });

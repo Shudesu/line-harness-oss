@@ -8,6 +8,8 @@ import {
   completeFriendScenario,
   claimFriendScenarioForDelivery,
   isScenarioDeliveryCurrent,
+  releaseFriendScenarioClaim,
+  type DeliveryClaim,
   enrollFriendInScenario,
   getLineAccountByChannelId,
   getLineAccountById,
@@ -133,8 +135,7 @@ export async function pushImmediateFirstStep(
 ): Promise<boolean> {
   const mode = options?.mode ?? 'once';
   // Function-scope so the outer catch can settle a half-finished delivery.
-  let claimedEnrollmentId: string | null = null;
-  let claimedStepOrder = 0;
+  let claim: DeliveryClaim | null = null;
   let sent = false;
   let settleAfterSend: (() => Promise<void>) | null = null;
   try {
@@ -289,14 +290,13 @@ export async function pushImmediateFirstStep(
       // Optimistic lock shared with the cron worker: whoever claims first
       // delivers step 1; the loser backs off. Closes the double-send window
       // between the enrollment INSERT and the post-push advance.
-      const claimed = await claimFriendScenarioForDelivery(
+      const token = await claimFriendScenarioForDelivery(
         db,
         enrollmentRow.id,
         enrollmentRow.current_step_order,
       );
-      if (!claimed) return false;
-      claimedEnrollmentId = enrollmentRow.id;
-      claimedStepOrder = enrollmentRow.current_step_order;
+      if (!token) return false;
+      claim = { id: enrollmentRow.id, current_step_order: enrollmentRow.current_step_order, token };
       advanceTargetId = enrollmentRow.id;
 
       // Advance without pushing on a cooldown hit so the row is neither
@@ -304,7 +304,7 @@ export async function pushImmediateFirstStep(
       // delivered step 1, so the reach tag still applies.
       if (!options?.skipCooldown && (await isRecentDuplicate())) {
         await advancePastFirstStep(enrollmentRow.id);
-        claimedEnrollmentId = null; // the advance released the claim
+        claim = null; // the advance released the claim
         await attachReachTag();
         return false;
       }
@@ -327,10 +327,9 @@ export async function pushImmediateFirstStep(
         // the follow-webhook path can't send it concurrently. A failed claim
         // means another sender is mid-delivery (or the row is paused): skip
         // rather than double-send.
-        const claimed = await claimFriendScenarioForDelivery(db, row.id, row.current_step_order);
-        if (!claimed) return false;
-        claimedEnrollmentId = row.id;
-        claimedStepOrder = row.current_step_order;
+        const token = await claimFriendScenarioForDelivery(db, row.id, row.current_step_order);
+        if (!token) return false;
+        claim = { id: row.id, current_step_order: row.current_step_order, token };
         advanceTargetId = row.id;
       } else {
         // Pure re-click re-delivery. Re-probe the cooldown: the first probe
@@ -341,9 +340,9 @@ export async function pushImmediateFirstStep(
     }
 
     const releaseClaim = async () => {
-      if (!claimedEnrollmentId) return;
-      await releaseClaimById(db, claimedEnrollmentId, claimedStepOrder);
-      claimedEnrollmentId = null;
+      if (!claim) return;
+      await releaseFriendScenarioClaim(db, claim);
+      claim = null;
     };
 
     // Re-read the friend after caller writes (linkFriendToUser / ref_code
@@ -399,8 +398,7 @@ export async function pushImmediateFirstStep(
     );
     const sentMessages = buildMessages(decorated.messageType, decorated.content, buildMessage);
 
-    if (!(await isScenarioDeliveryCurrent(db, scenarioId, claimedEnrollmentId
-      ? { id: claimedEnrollmentId, current_step_order: claimedStepOrder } : undefined))) {
+    if (!(await isScenarioDeliveryCurrent(db, scenarioId, claim ?? undefined))) {
       await releaseClaim();
       return false;
     }
@@ -432,7 +430,7 @@ export async function pushImmediateFirstStep(
     settleAfterSend = async () => {
       if (advanceTargetId) {
         await advancePastFirstStep(advanceTargetId);
-        claimedEnrollmentId = null; // the advance released the claim
+        claim = null; // the advance released the claim
         await attachReachTag();
       }
     };
@@ -468,24 +466,14 @@ export async function pushImmediateFirstStep(
         // The message went out but logging/advancing threw — advance anyway
         // (best effort) so the cron cannot re-deliver step 1.
         await settleAfterSend();
-      } else if (claimedEnrollmentId) {
+      } else if (claim) {
         // Nothing was sent — hand the claim back now instead of leaving the
         // row in 'delivering' until the stuck-delivery sweep frees it.
-        await releaseClaimById(db, claimedEnrollmentId, claimedStepOrder);
+        await releaseFriendScenarioClaim(db, claim);
       }
     } catch (settleErr) {
       console.error('[immediate-first-step] post-failure settle failed:', settleErr);
     }
     return sent;
   }
-}
-
-async function releaseClaimById(db: D1Database, enrollmentId: string, expectedStepOrder: number): Promise<void> {
-  await db
-    .prepare(
-      `UPDATE friend_scenarios SET status = 'active', updated_at = ?
-       WHERE id = ? AND status = 'delivering' AND current_step_order = ?`,
-    )
-    .bind(jstNow(), enrollmentId, expectedStepOrder)
-    .run();
 }

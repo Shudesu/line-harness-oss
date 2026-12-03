@@ -8,6 +8,7 @@ import {
   completeFriendScenario,
   claimFriendScenarioForDelivery,
   isScenarioDeliveryCurrent,
+  releaseFriendScenarioClaim,
   recoverStuckDeliveries,
   pauseFriendScenarioDelivery,
   getFriendById,
@@ -256,8 +257,9 @@ async function processSingleDelivery(
   workerUrl?: string,
 ): Promise<boolean> {
   // Optimistic lock: claim this delivery (prevents duplicate sends from parallel workers)
-  const claimed = await claimFriendScenarioForDelivery(db, fs.id, fs.current_step_order);
-  if (!claimed) return false;
+  const claimToken = await claimFriendScenarioForDelivery(db, fs.id, fs.current_step_order);
+  if (!claimToken) return false;
+  const claim = { id: fs.id, current_step_order: fs.current_step_order, token: claimToken };
 
   const enrolledFriend = await getFriendById(db, fs.friend_id);
   if (!enrolledFriend) {
@@ -405,13 +407,10 @@ async function processSingleDelivery(
     const { LineClient: LC } = await import('@line-crm/line-sdk');
     deliveryClient = new LC(account.channel_access_token);
   }
-  if (!(await isScenarioDeliveryCurrent(db, fs.scenario_id, fs))) {
-    // Campaign pause must retain this step for resume. Deleted/paused or
-    // already-advanced enrollments must not be reactivated by this worker.
-    await db.prepare(`UPDATE friend_scenarios SET status = 'active', updated_at = ?
-      WHERE id = ? AND status = 'delivering' AND current_step_order = ?`)
-      .bind(jstNow(), fs.id, fs.current_step_order)
-      .run();
+  if (!(await isScenarioDeliveryCurrent(db, fs.scenario_id, claim))) {
+    // Campaign pause must retain this step for resume. Deleted/paused,
+    // already-advanced or re-claimed enrollments are left alone.
+    await releaseFriendScenarioClaim(db, claim);
     return false;
   }
   await deliveryClient.pushMessage(friend.line_user_id, messages);

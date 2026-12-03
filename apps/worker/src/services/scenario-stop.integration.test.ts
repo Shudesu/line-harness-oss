@@ -2,7 +2,13 @@ import { readFileSync } from 'node:fs';
 import { URL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LineClient } from '@line-crm/line-sdk';
-import { claimFriendScenarioForDelivery, updateScenario } from '@line-crm/db';
+import {
+  claimFriendScenarioForDelivery,
+  isScenarioDeliveryCurrent,
+  recoverStuckDeliveries,
+  releaseFriendScenarioClaim,
+  updateScenario,
+} from '@line-crm/db';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import { processStepDeliveries } from './step-delivery.js';
 import { pushImmediateFirstStep } from './immediate-first-step.js';
@@ -64,13 +70,71 @@ describe('scenario stop boundaries', () => {
   it('does not claim a selected enrollment after its parent scenario stops', async () => {
     await stop();
     const before = state();
-    expect(await claimFriendScenarioForDelivery(fixture.db, 'enrollment', 0)).toBe(false);
+    expect(await claimFriendScenarioForDelivery(fixture.db, 'enrollment', 0)).toBeNull();
     expect(state()).toEqual(before);
     await resume();
-    expect(await claimFriendScenarioForDelivery(fixture.db, 'enrollment', 0)).toBe(true);
+    expect(await claimFriendScenarioForDelivery(fixture.db, 'enrollment', 0)).toEqual(expect.any(String));
+  });
+
+  /** Age the held claim past the sweep threshold, recover it, and claim again. */
+  const takeOver = async () => {
+    fixture.sqlite.exec("UPDATE friend_scenarios SET updated_at='2020-01-01T00:00:00.000+09:00' WHERE id='enrollment'");
+    expect(await recoverStuckDeliveries(fixture.db)).toBe(1);
+    // In production the sweep needs 5 minutes; here only the clock has to move.
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const token = await claimFriendScenarioForDelivery(fixture.db, 'enrollment', 0);
+    expect(token).not.toBeNull();
+    return { id: 'enrollment', current_step_order: 0, token: token! };
+  };
+
+  it('does not let a stale worker release a newer claim of the same step', async () => {
+    const stale = { id: 'enrollment', current_step_order: 0, token: '2020-01-01T00:00:00.000+09:00' };
+    expect(await claimFriendScenarioForDelivery(fixture.db, 'enrollment', 0)).not.toBeNull();
+    const current = await takeOver();
+    expect(await isScenarioDeliveryCurrent(fixture.db, 'scenario', stale)).toBe(false);
+    await releaseFriendScenarioClaim(fixture.db, stale);
+    expect(state()).toMatchObject({ status: 'delivering' });
+    expect(await isScenarioDeliveryCurrent(fixture.db, 'scenario', current)).toBe(true);
+    await releaseFriendScenarioClaim(fixture.db, current);
+    expect(state()).toMatchObject({ status: 'active' });
+  });
+
+  it('reads and releases by primary key as the tables grow', async () => {
+    const statements: string[] = [];
+    const db = {
+      prepare(sql: string) { statements.push(sql); return fixture.db.prepare(sql); },
+    } as D1Database;
+    const token = (await claimFriendScenarioForDelivery(db, 'enrollment', 0))!;
+    const claim = { id: 'enrollment', current_step_order: 0, token };
+    await isScenarioDeliveryCurrent(db, 'scenario', claim);
+    await releaseFriendScenarioClaim(db, claim);
+    expect(statements).toHaveLength(3);
+    for (const sql of statements) {
+      const params = Array.from(sql.matchAll(/\?/g), () => 'x');
+      const plan = fixture.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[];
+      const details = plan.map(row => row.detail).filter(detail => /^(SCAN|SEARCH) /.test(detail));
+      expect(details.length).toBeGreaterThan(0);
+      for (const detail of details) {
+        expect(detail).toMatch(/^SEARCH .*\(id=\?\)|^SCAN CONSTANT ROW/);
+      }
+    }
   });
 
   for (const lane of ['cron', 'immediate'] as const) {
+    it(`${lane}: neither sends nor releases after another worker took the claim over`, async () => {
+      let taken = false;
+      const db = hooked(async sql => {
+        if (!taken && sql.includes('SELECT * FROM line_accounts WHERE id')) {
+          taken = true;
+          await takeOver();
+        }
+      });
+      await run(lane, db);
+      expect(taken).toBe(true);
+      expect(sends).toEqual([]);
+      expect(state()).toMatchObject({ status: 'delivering', current_step_order: 0 });
+    });
+
     it(`${lane}: keeps normal delivery and completion unchanged`, async () => {
       await run(lane);
       expect(sends).toEqual(['LINE-USER']);

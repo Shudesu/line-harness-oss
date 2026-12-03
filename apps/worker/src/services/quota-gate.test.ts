@@ -23,6 +23,7 @@ const dbMocks = {
   completeFriendScenario: vi.fn(),
   claimFriendScenarioForDelivery: vi.fn(),
   isScenarioDeliveryCurrent: vi.fn(),
+  releaseFriendScenarioClaim: vi.fn(),
   recoverStuckDeliveries: vi.fn(),
   pauseFriendScenarioDelivery: vi.fn(),
   getFriendById: vi.fn(),
@@ -159,7 +160,7 @@ describe('processStepDeliveries per-tick send budget', () => {
   function setupSendMocks(dueCount: number) {
     const rows = Array.from({ length: dueCount }, (_, i) => dueRow(`fs-${i}`));
     dbMocks.getFriendScenariosDueForDelivery.mockResolvedValue(rows);
-    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(true);
+    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue('claim-token');
     dbMocks.getFriendById.mockImplementation(async (_db: unknown, friendId: string) => ({
       id: friendId,
       line_user_id: `U-${friendId}`,

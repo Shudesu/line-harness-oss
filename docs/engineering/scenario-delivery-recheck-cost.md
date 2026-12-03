@@ -1,0 +1,31 @@
+# Scenario delivery: state recheck before send (cost design note)
+
+Scope: the cron step delivery and the immediate first-step push. Template and
+rules: [cloudflare-cost-review.md](cloudflare-cost-review.md).
+
+- **Entry points / frequency:** the cron handles at most 40 attempts per run
+  (`MAX_ATTEMPTS_PER_CRON`). The immediate path runs once per follow, tracked
+  link or entry-route hit that reaches the send step.
+- **Added work per operation:**
+  - claim: same single `UPDATE`, plus one `scenarios` primary-key lookup;
+  - before send: one new `SELECT` (one `scenarios` row and, when a claim is
+    held, one `friend_scenarios` row, both by primary key);
+  - only when that check fails: one `UPDATE` of one `friend_scenarios` row by
+    primary key. It replaces no write on the successful path.
+- **Upper bound:** for the cron, at most 40 extra `SELECT`s per run
+  (57,600 per day at one run per minute). Rows examined per statement do not
+  depend on how many scenarios or enrollments exist.
+- **Retries:** none added. A stopped scenario is already excluded by the due
+  query, so a released row is not reselected while the scenario stays stopped.
+- **Growth (100x / 1000x):** unrelated history, friends and tenants do not widen
+  the primary-key lookups. Higher send frequency scales the `SELECT` count
+  linearly.
+- **Verification:** `scenario-stop.integration.test.ts` runs the real helpers
+  against the bootstrap schema and asserts from `EXPLAIN QUERY PLAN` that every
+  table access is a primary-key search. This is a local SQLite plan check; D1
+  `rows_read` and Workers CPU time have not been measured.
+
+The claim token is the `updated_at` value written by the claim, so no schema
+change is needed. It stops a worker whose claim was recovered from sending or
+releasing a newer claim. It does not cancel a request already sent to LINE, and
+delivery remains at-least-once.
