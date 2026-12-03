@@ -63,16 +63,20 @@ export async function getSalonAvailability(
   const real = offered.filter((s) => !s.is_designation_optional);
   const optional = requested.filter((s) => s.is_designation_optional);
   if (optional.length === 0 || real.length === 0) return getAvailability(db, params);
-  const pooledIds = await findPooledStaffIds(db, params, optional.map((s) => s.id));
-  if (pooledIds.size === 0) return getAvailability(db, params);
+  const pooledIds = await findPooledStaffIds(
+    db,
+    params,
+    offered.filter((s) => s.is_designation_optional).map((s) => s.id),
+  );
+  if (!optional.some((s) => pooledIds.has(s.id))) return getAvailability(db, params);
 
   // スケジュール・予約・Google カレンダーは 1 回だけ読み、所要時間ごとの計算で使い回す。
-  const optionalStaffIds = offered.filter((s) => s.is_designation_optional).map((s) => s.id);
+  // 独立した指名なし枠の予約はその枠のものなので、まとめ方式の空き枠は減らさない。
   const schedules = await loadStaffSchedules(
     db,
     params,
     params.staffId ? real : offered,
-    optionalStaffIds,
+    [...pooledIds],
   );
 
   const pools = new Map<number, { assignable: AvailabilityByStaff[]; slots: Slot[] }>();
@@ -81,7 +85,7 @@ export async function getSalonAvailability(
     if (!pool) {
       // 価格と同じく所要時間も、顧客が選んだ指名なし枠の提示値に揃える。
       const assignable = real.map((r) => buildStaffAvailability(r, schedules, s, params));
-      pool = { assignable, slots: mergeSlots(assignable, schedules, optionalStaffIds, s.buffer_after_minutes) };
+      pool = { assignable, slots: mergeSlots(assignable, schedules, pooledIds, s.buffer_after_minutes) };
       pools.set(s.duration_minutes, pool);
     }
     return pool;
@@ -155,14 +159,14 @@ async function findPooledStaffIds(
 function mergeSlots(
   assignable: AvailabilityByStaff[],
   schedules: StaffSchedules,
-  optionalStaffIds: string[],
+  pooledIds: Set<string>,
   bufferMinutes: number,
 ): Slot[] {
   const merged = new Map<string, Slot>();
   for (const entry of assignable) {
     for (const slot of entry.slots) merged.set(`${slot.date} ${slot.start}`, slot);
   }
-  const unassigned = schedules.bookings.filter((b) => optionalStaffIds.includes(b.staff_id));
+  const unassigned = schedules.bookings.filter((b) => pooledIds.has(b.staff_id));
   return [...merged.keys()]
     .sort()
     .map((key) => merged.get(key)!)
@@ -248,6 +252,9 @@ export async function findAssignableStaff(
   );
 }
 
+/** 1 リクエストで INSERT を試す人数の上限。超えるほどの競合は 409 で選び直してもらう。 */
+export const MAX_CLAIM_ATTEMPTS = 5;
+
 /**
  * 候補を順に試し、最初に予約を確保できたスタッフを返す。表示時に空いていても
  * 確定までに他の予約が入り得るため、競合したら次の候補へ進む。
@@ -256,7 +263,7 @@ export async function claimFirstFreeStaff(
   staffIds: string[],
   tryClaim: (staffId: string) => Promise<boolean>,
 ): Promise<string | null> {
-  for (const staffId of staffIds) {
+  for (const staffId of staffIds.slice(0, MAX_CLAIM_ATTEMPTS)) {
     if (await tryClaim(staffId)) return staffId;
   }
   return null;

@@ -183,6 +183,18 @@ describe('指名なし予約の割当', () => {
     expect(booked()).toEqual([]);
   });
 
+  test('独立した指名なし枠の予約は、まとめ方式の空き枠を減らさない', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 'room', 1);
+    addStaff(sqlite, 's1', 0);
+    addHours(sqlite, 'room');
+    addHours(sqlite, 's1');
+    addLegacyBooking('room');
+
+    expect(await starts('any')).toEqual([['any', ['10:00', '10:30', '11:00']]]);
+    expect((await book('any')).status).toBe(201);
+  });
+
   test('実スタッフが 100 人を超えても空き枠を返せる (バインドは 1 つ)', async () => {
     addStaff(sqlite, 'any', 1);
     for (let i = 0; i < 120; i++) addStaff(sqlite, `s${i}`, 0);

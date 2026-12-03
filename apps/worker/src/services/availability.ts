@@ -240,11 +240,14 @@ export async function loadStaffSchedules(
          FROM bookings
         WHERE staff_id IN (SELECT value FROM json_each(?))
           AND status IN ('requested','confirmed')
+          AND starts_at >= ?
           AND starts_at < ?
           AND block_ends_at > ?`,
     )
+    // 下限は index で過去の予約を読み飛ばすため (枠の計算は開始日の予約だけを使う)。
     .bind(
-      JSON.stringify([...staffRows.map((s) => s.id), ...bookingsOnlyStaffIds]),
+      JSON.stringify([...new Set([...staffRows.map((s) => s.id), ...bookingsOnlyStaffIds])]),
+      rangeStart.toISOString(),
       rangeEnd.toISOString(),
       rangeStart.toISOString(),
     )

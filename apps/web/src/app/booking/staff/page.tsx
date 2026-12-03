@@ -144,9 +144,9 @@ export default function BookingStaffPage() {
                         <Link
                           href={`/booking/staff/shifts?staff_id=${s.id}`}
                           className="text-xs text-gray-500 underline"
-                          title="受付時間と Google カレンダーを設定していない指名なし枠は、スタッフの空きから自動で割り当てます"
+                          title="受付時間なし。Google カレンダーも未接続なら、スタッフの空きから自動で割り当てます"
                         >
-                          自動割当
+                          受付時間なし
                         </Link>
                       ) : s.has_working_hours === 0 ? (
                         <Link

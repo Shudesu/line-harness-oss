@@ -1,5 +1,10 @@
 import { describe, expect, test } from 'vitest';
-import { orderAssignmentCandidates, countBookingsByStaffForDate } from './staff-assignment.js';
+import {
+  claimFirstFreeStaff,
+  countBookingsByStaffForDate,
+  MAX_CLAIM_ATTEMPTS,
+  orderAssignmentCandidates,
+} from './staff-assignment.js';
 
 describe('orderAssignmentCandidates', () => {
   test('当日の予約件数が少ないスタッフを優先する', () => {
@@ -75,5 +80,18 @@ describe('countBookingsByStaffForDate', () => {
     let sql = '';
     await countBookingsByStaffForDate(stubDB([], (s) => { sql = s; }), ['s1'], '2026-05-09');
     expect(sql).toContain("status IN ('requested','confirmed')");
+  });
+});
+
+describe('claimFirstFreeStaff', () => {
+  test('競合したら次の候補へ進む', async () => {
+    expect(await claimFirstFreeStaff(['a', 'b', 'c'], async (id) => id === 'b')).toBe('b');
+  });
+
+  test('候補が多くても試す回数には上限がある', async () => {
+    let attempts = 0;
+    const ids = Array.from({ length: 50 }, (_, i) => `s${i}`);
+    expect(await claimFirstFreeStaff(ids, async () => { attempts += 1; return false; })).toBeNull();
+    expect(attempts).toBe(MAX_CLAIM_ATTEMPTS);
   });
 });
