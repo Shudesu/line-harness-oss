@@ -1,3 +1,5 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { timingSafeEqualString } from '@line-crm/shared';
 import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
 import { calendarCredentialsFromEnv, calendarBrokerAvailable, calendarBrokerRequest, isBrokerRefreshToken } from '../services/google-calendar-broker.js';
 // Booking feature HTTP routes.
@@ -29,6 +31,7 @@ import {
 } from '../services/booking-idempotency.js';
 import { sendBookingNotification } from '../services/booking-notifier.js';
 import { insertConfirmationReminders } from '../services/booking-confirm.js';
+import { cancelMeetConsultation } from '../services/meet-consultation-reminders.js';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
 import {
   DEFAULT_ACCOUNT_SETTINGS,
@@ -47,7 +50,7 @@ import {
   verifyGoogleOAuthState,
 } from '../services/google-oauth.js';
 
-const booking = new Hono<Env>();
+const booking = createAuthorizedRouter<Env>();
 const GOOGLE_OAUTH_CALLBACK_PATH = '/api/booking/google-calendar/oauth/callback';
 const GOOGLE_OAUTH_STATE_TTL_MS = 10 * 60_000;
 
@@ -1251,7 +1254,7 @@ booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
     if (!state) throw new Error('google_oauth_state_missing');
     const payload = await verifyGoogleOAuthState(state, c.env.API_KEY);
     if (payload.broker) {
-      if (!payload.browserNonce || getCookie(c, GOOGLE_BROKER_COOKIE) !== payload.browserNonce) {
+      if (!payload.browserNonce || !await timingSafeEqualString(getCookie(c, GOOGLE_BROKER_COOKIE), payload.browserNonce)) {
         throw new Error('google_oauth_browser_mismatch');
       }
       deleteCookie(c, GOOGLE_BROKER_COOKIE, { path: '/', secure: true });
@@ -1279,7 +1282,7 @@ booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
       redirectUri: googleOAuthRedirectUri(c.req.url),
     });
 
-    if (payload.broker && (!('state' in token) || token.state !== state || !isBrokerRefreshToken(token.refreshToken))) {
+    if (payload.broker && (!('state' in token) || typeof token.state !== 'string' || !await timingSafeEqualString(token.state, state) || !isBrokerRefreshToken(token.refreshToken))) {
       throw new Error('google_oauth_handoff_mismatch');
     }
 
@@ -1628,9 +1631,11 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const id = c.req.param('id');
   const b = await c.req.json<{ action: BookingAction }>();
   const row = await c.env.DB
-    .prepare(`SELECT id, status, starts_at FROM bookings WHERE id = ? AND line_account_id = ?`)
+    .prepare(
+      `SELECT id, status, starts_at, external_event_id FROM bookings WHERE id = ? AND line_account_id = ?`,
+    )
     .bind(id, accountId)
-    .first<{ id: string; status: BookingStatus; starts_at: string }>();
+    .first<{ id: string; status: BookingStatus; starts_at: string; external_event_id: string | null }>();
   if (!row) return c.json({ error: 'not_found' }, 404);
   if (!canTransition(row.status, b.action)) {
     return c.json({ error: 'invalid_transition' }, 409);
@@ -1679,6 +1684,17 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
       )
       .bind(id)
       .run();
+    // オートウェビナーの即時予約は、予約の Google Calendar 予定 (external_event_id)
+    // に Meet 個別相談とそのリマインドを紐づけている。予約だけ取り消すと相談が
+    // confirmed のまま残り、取り消した相談の Meet 参加リンクが送られ続けるため、
+    // 相談とリマインドも一緒に取り消す。
+    if (row.external_event_id) {
+      try {
+        await cancelMeetConsultation(c.env.DB, row.external_event_id);
+      } catch (error) {
+        console.error('Meet consultation cancel failed:', error);
+      }
+    }
     c.executionCtx.waitUntil(
       removeBookingFromGoogle(c.env.DB, googleCredentials(c.env), id).catch((error) =>
         console.error('Google Calendar delete failed:', error),
