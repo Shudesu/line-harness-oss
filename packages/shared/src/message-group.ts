@@ -65,6 +65,11 @@ export function validateMessageContent(
         const image = JSON.parse(item.messageContent);
         if (options.allowImagemap && !parseMessageGroup(content) && image && typeof image === 'object'
             && ('baseUrl' in image || 'baseSize' in image) && !hasImageMessageUrls(image)) {
+          // Variables are expanded in the stored string, so an escaped one (\u007b) would be missed.
+          const placeholders = (text: string) => String(text.match(/\{\{[^{}]*\}\}/g));
+          if (placeholders(item.messageContent) !== placeholders(JSON.stringify(image))) {
+            return prefix + 'imagemapの差し込み変数はエスケープせずに書いてください';
+          }
           return validateImagemapContent(image, options.altText);
         }
         for (const key of ['originalContentUrl', 'previewImageUrl']) {

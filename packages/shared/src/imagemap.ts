@@ -35,12 +35,13 @@ const isText = (value: unknown, max: number): value is string =>
 const isInteger = (value: unknown, min: number): boolean =>
   Number.isInteger(value) && (value as number) >= min;
 
-/** Parse a URL, standing in a placeholder for the template variable expanded at send time. */
 function parseUrl(value: string): URL | null {
-  const sample = value.replace(/\{\{\s*liff_id\s*\}\}/g, 'x');
-  if (/\s/.test(sample)) return null;
-  try { return new URL(sample); } catch { return null; }
+  if (/\s/.test(value)) return null;
+  try { return new URL(value); } catch { return null; }
 }
+
+/** Longer than any real LIFF ID, so limits checked at save time still hold after sending. */
+const LIFF_ID_STAND_IN = 'x'.repeat(32);
 
 function isLinkUri(value: unknown): boolean {
   if (!isText(value, 1000)) return false;
@@ -65,7 +66,14 @@ function isImagemapAction(value: unknown, size: { width: number; height: number 
 
 /** Save-time checks, so a draft LINE would reject fails before it is scheduled. */
 export function validateImagemapContent(value: Record<string, unknown>, broadcastAltText?: unknown): string | null {
-  const { baseUrl, baseSize, altText, actions } = value;
+  // The broadcast's altText is sent as is, without variable expansion.
+  if (typeof broadcastAltText === 'string' && /\{\{\s*(name|liff_id)\s*\}\}/.test(broadcastAltText)) {
+    return 'imagemapの配信のaltTextには差し込み変数を使えません';
+  }
+  const expanded = JSON.parse(
+    JSON.stringify(value).replace(/\{\{\s*liff_id\s*\}\}/g, LIFF_ID_STAND_IN),
+  ) as Record<string, unknown>;
+  const { baseUrl, baseSize, altText, actions } = expanded;
   if (!isText(baseUrl, 2000) || !/^https:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(baseUrl) || !parseUrl(baseUrl)) {
     return 'imagemapのbaseUrlにはクエリを含まないHTTPSのURLが必要です';
   }

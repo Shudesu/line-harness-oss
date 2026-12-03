@@ -203,6 +203,25 @@ describe('imagemap の変数置換', () => {
     });
   });
 
+  test('broadcast 側の altText に変数は使えない', () => {
+    for (const altText of ['{{name}}さんへ', '{{ liff_id }}']) {
+      expect(validateMessageContent('image', JSON.stringify(imagemap), { allowImagemap: true, altText })).not.toBeNull();
+    }
+  });
+
+  test('エスケープした変数は拒否する', () => {
+    const content = JSON.stringify({ ...imagemap, actions: [{ ...action, linkUri: 'https://liff.line.me/{{liff_id}}' }] })
+      .replace('{{liff_id}}', '\\u007b\\u007bliff_id}}');
+    expect(validateMessageContent('image', content, { allowImagemap: true })).not.toBeNull();
+  });
+
+  test('{{liff_id}} は置換後の長さで上限を見る', () => {
+    const prefix = 'https://example.com/';
+    const linkUri = prefix + 'a'.repeat(1000 - prefix.length - '{{liff_id}}'.length) + '{{liff_id}}';
+    expect(linkUri).toHaveLength(1000);
+    expect(validate({ ...imagemap, actions: [{ ...action, linkUri }] })).not.toBeNull();
+  });
+
   test('表示名の $& はそのまま差し込む', () => {
     expect(renderBroadcastMessageContent('text', '{{name}}さん', { displayName: 'A$&B' })).toBe('A$&Bさん');
   });
