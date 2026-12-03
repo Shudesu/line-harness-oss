@@ -25,7 +25,6 @@ const dbMocks = vi.hoisted(() => ({
   completeFriendScenario: vi.fn(),
   claimFriendScenarioForDelivery: vi.fn(),
   enrollFriendInScenario: vi.fn(),
-  scenarioAllowedForFriendAccount: vi.fn(),
   getLineAccountByChannelId: vi.fn(),
   getLineAccountById: vi.fn(),
   // 既定は env をそのまま返す（＝従来挙動）。テナントに有効なアカウントが1本
@@ -139,7 +138,6 @@ beforeEach(() => {
     line_account_id: null,
     steps: [STEP1, STEP2],
   });
-  dbMocks.scenarioAllowedForFriendAccount.mockResolvedValue(true);
   dbMocks.getFriendById.mockResolvedValue({
     id: 'friend-1',
     line_user_id: 'U-1',
@@ -803,36 +801,6 @@ describe('step conditions — cron parity on the instant path', () => {
   });
 });
 
-describe('cross-account guard', () => {
-  // The delivery client is resolved from the FRIEND's account, so pushing a
-  // scenario owned by another account sends that brand's message out of this
-  // bot. 'every-click' pushes even when the enrollment already exists, so the
-  // check cannot live in enrollFriendInScenario alone.
-  it('does not push a scenario belonging to another account', async () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    dbMocks.getScenarioById.mockResolvedValue({
-      id: 'scn-1',
-      is_active: 1,
-      delivery_mode: 'relative',
-      line_account_id: 'acct-a',
-      steps: [STEP1, STEP2],
-    });
-    dbMocks.scenarioAllowedForFriendAccount.mockResolvedValue(false);
-
-    const { db } = makeDb();
-    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
-      mode: 'every-click',
-      targetLineUserId: 'U-1',
-    });
-
-    expect(sent).toBe(false);
-    expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
-    expect(dbMocks.enrollFriendInScenario).not.toHaveBeenCalled();
-    expect(dbMocks.claimFriendScenarioForDelivery).not.toHaveBeenCalled();
-    errorSpy.mockRestore();
-  });
-});
-
 describe('immediate sender resolution fails closed', () => {
   it('does not use env when the selected channel is missing from a populated registry', async () => {
     const {db}=makeDb({registered:true});
@@ -845,5 +813,72 @@ describe('immediate sender resolution fails closed', () => {
     dbMocks.resolveDefaultLineAccount.mockResolvedValue({id:'other',is_active:1,channel_access_token:'other-token'});
     const {db}=makeDb();const sent=await pushImmediateFirstStep(db,'friend-1','scn-1',ctx,{enrollment:{id:'fs-1',current_step_order:0}});
     expect(sent).toBe(false);expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('cross-account guard', () => {
+  // The push goes out of the sender's bot, so pushing a scenario owned by
+  // another account sends that brand's message from this one. 'every-click'
+  // pushes even when the enrollment already exists, so the check cannot live in
+  // enrollFriendInScenario alone.
+  const run = async (friendAccount: string | null, channelAccount: string | null) => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    dbMocks.getScenarioById.mockResolvedValue({
+      id: 'scn-1',
+      is_active: 1,
+      delivery_mode: 'relative',
+      line_account_id: 'acct-a',
+      steps: [STEP1, STEP2],
+    });
+    dbMocks.getFriendById.mockResolvedValue({
+      id: 'friend-1',
+      line_user_id: 'U-1',
+      line_account_id: friendAccount,
+      user_id: null,
+      metadata: '{}',
+    });
+    if (channelAccount) {
+      dbMocks.getLineAccountByChannelId.mockResolvedValue({
+        id: channelAccount,
+        is_active: 1,
+        channel_access_token: 'channel-token',
+      });
+    }
+    dbMocks.enrollFriendInScenario.mockResolvedValue({ id: 'fs-1', current_step_order: 0 });
+    dbMocks.claimFriendScenarioForDelivery.mockResolvedValue(true);
+    // An earlier suite leaves a persistent failing condition behind.
+    stepDeliveryMocks.evaluateCondition.mockResolvedValue(true);
+
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(
+      db,
+      'friend-1',
+      'scn-1',
+      channelAccount ? { ...ctx, accountChannelId: 'channel-1' } : ctx,
+      { mode: 'every-click', targetLineUserId: 'U-1' },
+    );
+    errorSpy.mockRestore();
+    return { sent, db };
+  };
+
+  it.each([
+    ['friend row on another account', 'acct-b', null],
+    ['request from another channel', 'acct-a', 'acct-b'],
+    ['unassigned friend on another channel', null, 'acct-b'],
+  ])('neither pushes nor enrolls: %s', async (_name, friendAccount, channelAccount) => {
+    const { sent } = await run(friendAccount, channelAccount);
+    expect(sent).toBe(false);
+    expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
+    expect(dbMocks.enrollFriendInScenario).not.toHaveBeenCalled();
+    expect(dbMocks.claimFriendScenarioForDelivery).not.toHaveBeenCalled();
+  });
+
+  it('pushes through the verified channel while the friend row is still on another account', async () => {
+    const { sent, db } = await run('acct-b', 'acct-a');
+    expect(sent).toBe(true);
+    expect(lineClientMock.pushMessage).toHaveBeenCalledTimes(1);
+    expect(dbMocks.enrollFriendInScenario).toHaveBeenCalledWith(db, 'friend-1', 'scn-1', {
+      senderAccountId: 'acct-a',
+    });
   });
 });

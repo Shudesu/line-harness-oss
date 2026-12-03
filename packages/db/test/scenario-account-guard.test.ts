@@ -191,6 +191,42 @@ describe('cross-account scenario enrollment guard', () => {
     expect(enrollmentCount(sqlite)).toBe(1);
   });
 
+  test('enrolls on a stale friend row when the caller verified the scenario account', async () => {
+    const { friendId, scenarioId } = seed(sqlite, {
+      friendAccount: ACCOUNT_B,
+      scenarioAccount: ACCOUNT_A,
+    });
+
+    const result = await enrollFriendInScenario(asD1(sqlite), friendId, scenarioId, {
+      senderAccountId: ACCOUNT_A,
+    });
+
+    expect(result).not.toBeNull();
+    expect(enrollmentCount(sqlite)).toBe(1);
+  });
+
+  test.each([
+    { isFollowing: 1, enrolled: 1 },
+    { isFollowing: 0, enrolled: 0 },
+  ])('UUID-linked friend on the scenario account (following=$isFollowing)', async ({ isFollowing, enrolled }) => {
+    const { friendId, scenarioId } = seed(sqlite, {
+      friendAccount: ACCOUNT_B,
+      scenarioAccount: ACCOUNT_A,
+    });
+    sqlite.prepare(`INSERT INTO users (id) VALUES ('user-1')`).run();
+    sqlite.prepare(`UPDATE friends SET user_id = 'user-1' WHERE id = ?`).run(friendId);
+    sqlite
+      .prepare(
+        `INSERT INTO friends (id, line_user_id, line_account_id, user_id, is_following)
+         VALUES ('friend-linked', 'U-other-provider', ?, 'user-1', ?)`,
+      )
+      .run(ACCOUNT_A, isFollowing);
+
+    await enrollFriendInScenario(asD1(sqlite), friendId, scenarioId);
+
+    expect(enrollmentCount(sqlite)).toBe(enrolled);
+  });
+
   describe('scenarioAllowedForFriendAccount', () => {
     test('rejects only a hard mismatch', async () => {
       const { friendId } = seed(sqlite, {

@@ -203,7 +203,9 @@ describe('GET /auth/callback — friend_add auto-enroll delegates to pushImmedia
     await callback({ ref: '', account: 'CH-9' });
 
     expect(dbMocks.enrollFriendInScenario).toHaveBeenCalledTimes(1);
-    expect(dbMocks.enrollFriendInScenario).toHaveBeenCalledWith(DB, 'F-new', 'scn-mine');
+    expect(dbMocks.enrollFriendInScenario).toHaveBeenCalledWith(DB, 'F-new', 'scn-mine', {
+      senderAccountId: 'acct-9',
+    });
     expect(pushImmediateFirstStep).toHaveBeenCalledTimes(1);
     expect(pushImmediateFirstStep).toHaveBeenCalledWith(
       DB,

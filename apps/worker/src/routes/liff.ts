@@ -1002,7 +1002,11 @@ liffRoutes.get('/auth/callback', async (c) => {
             .bind(friend.id, scenario.id)
             .first();
           if (priorEnrollment) continue;
-          const enrollment = await enrollFriendInScenario(db, friend.id, scenario.id);
+          // The row may still carry the previous account until the follow webhook
+          // rebinds it; the channel of this OAuth request is authoritative.
+          const enrollment = scenario.line_account_id && matchedAccountId
+            ? await enrollFriendInScenario(db, friend.id, scenario.id, { senderAccountId: matchedAccountId })
+            : await enrollFriendInScenario(db, friend.id, scenario.id);
           if (enrollment) {
             // Instant welcome via the unified service ('once' mode): claims
             // the fresh row, then advances it so the cron never re-sends

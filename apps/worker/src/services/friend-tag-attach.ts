@@ -88,7 +88,14 @@ export async function attachTagAndFireSideEffects(
         .bind(friendId, scenario.id)
         .first();
       if (!existing) {
-        const enrollment = await enrollFriendInScenario(db, friendId, scenario.id);
+        // LIFF/OAuth callers can run before the follow webhook rebinds the
+        // friend row, so pass the channel they verified.
+        const senderAccountId = scenario.line_account_id && push?.accountChannelId
+          ? (await getLineAccountByChannelId(db, push.accountChannelId))?.id ?? null
+          : null;
+        const enrollment = senderAccountId
+          ? await enrollFriendInScenario(db, friendId, scenario.id, { senderAccountId })
+          : await enrollFriendInScenario(db, friendId, scenario.id);
         if (push && enrollment) {
           // Enrollment may intentionally target a UUID-linked friend in another
           // account. Reuse the cron resolver instead of rejecting that workflow
