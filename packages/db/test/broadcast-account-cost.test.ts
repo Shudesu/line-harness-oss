@@ -1,3 +1,4 @@
+import { LineClient } from '@line-crm/line-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -11,8 +12,8 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 type Query = { sql: string; params: unknown[] };
 
-// Real routes on a synthetic database, recording every line_accounts statement.
-function setup() {
+// Real routes and scheduled jobs on a synthetic database with SQL recording.
+function setup(trackSql = (sql: string) => /\bline_accounts\b/.test(sql)) {
   const { db, sqlite } = sqliteD1();
   sqlite.exec(schema);
   sqlite.exec(`INSERT INTO line_accounts(id,channel_id,name,channel_access_token,channel_secret)
@@ -22,7 +23,7 @@ function setup() {
     if (key !== 'prepare') return Reflect.get(target, key);
     return (sql: string) => {
       const statement = target.prepare(sql);
-      if (!/\bline_accounts\b/.test(sql)) return statement;
+      if (!trackSql(sql)) return statement;
       const query: Query = { sql, params: [] };
       const track = (inner: D1PreparedStatement): D1PreparedStatement => new Proxy(inner, { get(s, name) {
         if (name === 'bind') return (...values: unknown[]) => { query.params = values; return track(s.bind(...values)); };
@@ -93,4 +94,42 @@ describe('broadcast sender account reads', () => {
     console.info('broadcast-account-cost-report', JSON.stringify(report));
     s.sqlite.close();
   });
+
+  it.each([1, 100, 1000])('bounds scheduled rejection writes for %i pending insights', async count => {
+    const s = setup(sql => /\bline_accounts\b|^\s*UPDATE\s+broadcast_insights\b/i.test(sql));
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const insertInsight = s.sqlite.prepare(
+        "INSERT INTO broadcast_insights(id,broadcast_id,status) VALUES(?,?,'pending')",
+      );
+      s.sqlite.transaction(() => {
+        for (let index = 0; index < count; index++) {
+          const id = `cron-${index}`;
+          sentBroadcast(s.sqlite, id, null);
+          insertInsight.run(id, id);
+        }
+      })();
+      vi.resetModules();
+      const { processInsightFetch: runScheduledFetch } = await import('../../../apps/worker/src/services/insight-fetcher.js');
+      await runScheduledFetch(s.recording, new Map(), new LineClient('synthetic-default'));
+
+      expect(fetchMock).not.toHaveBeenCalled();
+      const lookups = s.queries.filter(query => /\bline_accounts\b/.test(query.sql));
+      const updates = s.queries.filter(query => /^\s*UPDATE\s+broadcast_insights\b/i.test(query.sql));
+      expect(lookups).toHaveLength(1);
+      expect(updates).toHaveLength(count);
+      for (const { sql, params } of updates) {
+        expect(sql).toMatch(/^UPDATE broadcast_insights SET retry_count = \?, status = \? WHERE id = \?$/i);
+        expect(params.slice(0, 2)).toEqual([1, 'pending']);
+      }
+      expect(new Set(updates.map(query => query.params[2])).size).toBe(count);
+      expect(s.sqlite.prepare("SELECT COUNT(*) AS count FROM broadcast_insights WHERE retry_count = 1").get())
+        .toEqual({ count });
+    } finally {
+      s.sqlite.close();
+    }
+  });
+
 });
