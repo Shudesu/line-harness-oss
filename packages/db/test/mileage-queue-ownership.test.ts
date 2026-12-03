@@ -141,6 +141,40 @@ for (const held of [false, true]) {
       expect(ledger()).toHaveLength(1);
     });
 
+    it('rejects a late result after the attempt counter was reset and reused', async () => {
+      // Tag reward backfill requeues finished rows with attempts = 0, so a later
+      // claim can carry the same attempt number as a long-expired one.
+      const oldGate = barrier();
+      const oldDb = asD1(sqlite, { afterRead: async sql => {
+        if (sql.includes('SELECT * FROM engagement_events WHERE id')) {
+          await oldGate.wait();
+          throw new Error('old read timed out');
+        }
+      } });
+      const old = processPendingMileageEvents(oldDb, { now: NOW });
+      await oldGate.entered;
+      const currentGate = barrier();
+      let current: ReturnType<typeof processPendingMileageEvents> | undefined;
+      try {
+        expect(await processPendingMileageEvents(db, { now: LATER })).toMatchObject({ claimed: 1, processed: 1 });
+        sqlite.prepare(`UPDATE mileage_event_queue SET status='pending', attempts=0,
+          processing_started_at=NULL, processed_at=NULL, last_error=NULL`).run();
+        const currentDb = asD1(sqlite, { afterRead: async sql => {
+          if (sql.includes('SELECT * FROM engagement_events WHERE id')) await currentGate.wait();
+        } });
+        current = processPendingMileageEvents(currentDb, { now: '2026-10-21T10:12:00.000+09:00' });
+        await currentGate.entered;
+        const currentState = state();
+        expect(currentState).toMatchObject({ status: 'processing', attempts: 1 });
+        oldGate.release();
+        expect(await old).toMatchObject({ claimed: 1, failed: 1 });
+        expect(state()).toEqual(currentState);
+      } finally { oldGate.release(); currentGate.release(); }
+      expect(await current).toMatchObject({ claimed: 1, processed: 1 });
+      expect(state()).toMatchObject({ status: 'processed', attempts: 1 });
+      expect(ledger()).toHaveLength(1);
+    });
+
     it('keeps the current owner at exactly ten minutes and excludes an overlapping tick', async () => {
       const gate = barrier();
       const firstDb = asD1(sqlite, { afterRead: async sql => {

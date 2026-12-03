@@ -1455,6 +1455,8 @@ export async function processPendingMileageEvents(
   for (const item of due.results) {
     // Attempts is the claim version. A previously selected row must not claim
     // again after another invocation has advanced its retry/backoff state.
+    // Result writes also match processing_started_at: a requeue may reset
+    // attempts to zero, so the number alone can repeat across claims.
     const claim = await db
       .prepare(
         `UPDATE mileage_event_queue
@@ -1500,9 +1502,10 @@ export async function processPendingMileageEvents(
           `UPDATE mileage_event_queue
               SET status = 'processed', processed_at = ?, processing_started_at = NULL,
                   updated_at = ?, last_error = NULL
-            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?`,
+            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?
+              AND processing_started_at = ?`,
         )
-        .bind(now, now, event.id, item.attempts + 1)
+        .bind(now, now, event.id, item.attempts + 1, now)
         .run();
     } catch (error) {
       result.failed += 1;
@@ -1514,9 +1517,10 @@ export async function processPendingMileageEvents(
                   available_at = CASE WHEN available_at = '${LEGACY_MILEAGE_HOLD}' THEN available_at
                     ELSE datetime(?, '+' || MIN(attempts * 5, 60) || ' minutes') END,
                   updated_at = ?, last_error = ?
-            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?`,
+            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?
+              AND processing_started_at = ?`,
         )
-        .bind(now, now, message, item.engagement_event_id, item.attempts + 1)
+        .bind(now, now, message, item.engagement_event_id, item.attempts + 1, now)
         .run();
     }
   }
