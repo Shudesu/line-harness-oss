@@ -339,7 +339,10 @@ function existingReferralMileageCounterpart(
     suffixValues = [referredUserId, tail, referredFriendId, tail, tail, referredUserId];
   }
   // The referred UUID is also an introducer candidate: older code stamped it on
-  // an unlinked introducer. The friend filter keeps it in the introducer's wallet.
+  // an unlinked introducer. Such a row records the same UUID as referredUserId,
+  // which a real grant never does (self-referrals are excluded), so a row the
+  // introducer earned under that UUID before moving away does not match.
+  // Probes grow with the two people's linked friend rows, not with the ledger.
   return {
     sql: `FROM mileage_ledger legacy
       WHERE legacy.program_id = ? AND legacy.idempotency_key IN (
@@ -355,11 +358,14 @@ function existingReferralMileageCounterpart(
           SELECT ? UNION SELECT id FROM friends WHERE user_id = ?
         )
         AND legacy.entry_type = 'grant'
+        AND (legacy.beneficiary_user_id IS NULL OR legacy.beneficiary_user_id IS ?
+          OR legacy.beneficiary_user_id =
+            json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.referredUserId'))
         AND json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.beneficiaryType') = 'referrer'
         AND json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.ruleId') = legacy.mileage_rule_id`,
     values: [programId, `${rulePrefix}${scope}:`, beneficiaryUserId, referredUserId,
       input.beneficiaryFriendId, beneficiaryUserId, ...suffixValues,
-      input.mileageRuleId, input.beneficiaryFriendId, beneficiaryUserId],
+      input.mileageRuleId, input.beneficiaryFriendId, beneficiaryUserId, beneficiaryUserId],
   };
 }
 

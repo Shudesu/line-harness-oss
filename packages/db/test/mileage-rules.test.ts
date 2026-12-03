@@ -956,6 +956,28 @@ describe('configurable mileage rules', () => {
     expect((await getMileageSummaryForFriend(db, 'friend-referrer')).available).toBe(100);
   });
 
+  it('does not reuse a bonus the introducer really earned under a UUID they left', async () => {
+    seedReferrer(null);
+    const shared = {
+      beneficiaryFriendId: 'friend-referrer', mileageRuleId: 'builtin-referral-booking-created',
+      entryType: 'grant' as const, amount: 50, reason: 'Subject bonus', source: 'booking',
+      occurredAt: '2026-08-04T10:00:00.000+09:00',
+    };
+    sqlite.prepare(`INSERT INTO users (id, display_name) VALUES ('user-left', 'A'), ('user-now', 'B')`).run();
+    const earned = await postMileageEntry(db, {
+      ...shared, beneficiaryUserId: 'user-left', sourceEventId: 'under-a',
+      idempotencyKey: 'rule:builtin-referral-booking-created:identity:user:user-left:subject:s',
+      metadata: { ruleId: shared.mileageRuleId, beneficiaryType: 'referrer', referredUserId: 'user-1' },
+    });
+    const current = await postMileageEntry(db, {
+      ...shared, beneficiaryUserId: 'user-now', sourceEventId: 'under-b',
+      idempotencyKey: 'rule:builtin-referral-booking-created:identity:user:user-now:subject:s',
+      metadata: { ruleId: shared.mileageRuleId, beneficiaryType: 'referrer', referredUserId: 'user-left' },
+    });
+    expect(current.id).not.toBe(earned.id);
+    expect(current.beneficiary_user_id).toBe('user-now');
+  });
+
   it('does not award quality miles for a self-referral', async () => {
     sqlite.prepare(
       `INSERT INTO affiliates (id, name, code, friend_id)
