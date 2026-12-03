@@ -497,17 +497,7 @@ export async function runUpdate(
   }
   const cfg = resolved.value;
 
-  // /admin/version is documented as public (intentionally un-authenticated
-  // so the dashboard can render the upgrade banner pre-login). The header
-  // is only sent in case a future Worker version starts requiring it.
-  const ADMIN_API_KEY = process.env.ADMIN_API_KEY;
-  if (!ADMIN_API_KEY) {
-    p.log.warn(
-      "ADMIN_API_KEY 環境変数が未設定です。/admin/version は現在パブリックなので続行しますが、" +
-        "Worker が将来この認証を要求する場合は `export ADMIN_API_KEY=...` が必要になります。",
-    );
-  }
-
+  // Version discovery is public; never send an unrelated admin secret.
   p.log.success(`プロジェクト: ${state.projectName ?? cfg.workerName}`);
 
   // 0) workers.dev-hosted installs: if the account-level workers.dev
@@ -543,9 +533,7 @@ export async function runUpdate(
   const workerVersionUrl = `${cfg.workerPublicUrl.replace(/\/$/, "")}/admin/version`;
   let current: CurrentVersion;
   try {
-    const headers: Record<string, string> = {};
-    if (ADMIN_API_KEY) headers["x-admin-api-key"] = ADMIN_API_KEY;
-    const r = await fetch(workerVersionUrl, { headers });
+    const r = await fetch(workerVersionUrl);
     if (!r.ok) {
       throw new Error(`HTTP ${r.status}`);
     }
@@ -694,6 +682,7 @@ export async function runUpdate(
     creds,
     d1DatabaseId: cfg.d1DatabaseId,
     names: upgrade.migrations,
+    legacyMileageProjectionVersion: upgrade.legacy_mileage_projection_version,
     bundle,
     s,
   });
@@ -854,12 +843,14 @@ async function applyMigrations(opts: {
   s: Spinner;
   /** adoption 専用: 破壊的な旧世代 migration を probe + 記録のみで通す (エンジン側 doc 参照)。 */
   adoptGrandfathered?: boolean;
+  legacyMileageProjectionVersion?: 1;
 }): Promise<void> {
   const { creds, d1DatabaseId, names, bundle, s } = opts;
   try {
     await applyD1Migrations({
       creds,
       adoptGrandfathered: opts.adoptGrandfathered,
+      legacyMileageProjectionVersion: opts.legacyMileageProjectionVersion,
       databaseId: d1DatabaseId,
       names,
       migrations: bundle.migrations,
@@ -1240,6 +1231,7 @@ async function runAdoption(opts: {
     bundle,
     s,
     adoptGrandfathered: true,
+    legacyMileageProjectionVersion: target.legacy_mileage_projection_version,
   });
 
   await deployWorkerFromBundle(creds, cfg, bundle, s);

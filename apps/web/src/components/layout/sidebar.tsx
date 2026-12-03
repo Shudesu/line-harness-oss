@@ -10,6 +10,8 @@ import { DropdownMenu } from '@cloudflare/kumo/components/dropdown'
 import { useAccount } from '@/contexts/account-context'
 import type { AccountWithStats } from '@/contexts/account-context'
 import { countryFlag } from '@/lib/country-flag'
+import { useActivityPolling } from '@/hooks/use-activity-polling'
+import { PollingStatus } from '@/components/shared/polling-status'
 import { UNANSWERED_REFRESH_EVENT } from '@/lib/events'
 import { getApiBase } from '@/lib/api-base'
 import { withBasePath } from '@/lib/base-path'
@@ -26,6 +28,8 @@ const menuSections = [
     label: null, // セクションラベルなし（メイン）
     items: [
       { href: '/', label: 'ダッシュボード', icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6' },
+      { href: '/plugins', label: 'プラグインマーケット', icon: 'M4 4h6v6H4V4zm0 10h6v6H4v-6zm10-10h6v6h-6V4zm3 10v6m-3-3h6' },
+      { href: '/news', label: 'アップデートニュース', icon: 'M4 5h16v14H4V5zm4 4h8m-8 4h8m-8 3h4' },
       { href: '/friends', label: '友だち管理', icon: 'M17 20h5v-2a3 3 0 00-5.356-1.857M17 20H7m10 0v-2c0-.656-.126-1.283-.356-1.857M7 20H2v-2a3 3 0 015.356-1.857M7 20v-2c0-.656.126-1.283.356-1.857m0 0a5.002 5.002 0 019.288 0M15 7a3 3 0 11-6 0 3 3 0 016 0z' },
       { href: '/tags', label: 'タグ管理', icon: 'M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z' },
       { href: '/chats', label: '個別チャット', icon: 'M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z' },
@@ -112,7 +116,18 @@ function AccountSwitcher() {
   const { accounts, selectedAccount, setSelectedAccountId, loading } = useAccount()
   const [open, setOpen] = useState(false)
 
-  if (loading || accounts.length === 0) return null
+  // 読み込み中は消さずに固定高さのスケルトンを置く（ガクッと動くのを防ぐ）
+  if (loading) {
+    return (
+      <div className="border-b border-kumo-line px-3 py-3" aria-hidden="true">
+        <p className="mb-1.5 px-2 text-[10px] font-semibold uppercase tracking-wider text-kumo-subtle">
+          操作中のLINEアカウント
+        </p>
+        <div className="h-12 rounded bg-kumo-line/50 animate-pulse" />
+      </div>
+    )
+  }
+  if (accounts.length === 0) return null
 
   const displayName = selectedAccount?.displayName || selectedAccount?.name || ''
 
@@ -189,32 +204,20 @@ export default function Sidebar() {
   // (裏の countUnanswered は messages_log 全走査を含む重い集計なので間隔は詰めない。)
   // チャット画面での status 変更・手動返信直後は UNANSWERED_REFRESH_EVENT で
   // 即時再取得する (ポーリング待ちだと操作してもバッジが減らないと感じるため)。
+  // ただし countUnanswered は重い集計なので、送信連打等でイベントが
+  // 連発しても 5 秒に 1 回にまとめる (デバウンス)。
   const [unansweredCount, setUnansweredCount] = useState<number>(0)
-  useEffect(() => {
-    let cancelled = false
-    // 連続操作で fetch が並走した際、遅い古いレスポンスが新しい値を上書きしない
-    // ように発行順 seq でガードする。
-    let seq = 0
-    const fetchCount = async () => {
-      const mySeq = ++seq
-      try {
-        const { api } = await import('@/lib/api')
-        const res = await api.inbox.unanswered.count()
-        if (!cancelled && mySeq === seq && res.success) setUnansweredCount(res.data.total)
-      } catch {
-        // サイレント失敗
-      }
-    }
-    fetchCount()
-    const id = setInterval(fetchCount, 5 * 60_000)
-    const onRefresh = () => { void fetchCount() }
-    window.addEventListener(UNANSWERED_REFRESH_EVENT, onRefresh)
-    return () => {
-      cancelled = true
-      clearInterval(id)
-      window.removeEventListener(UNANSWERED_REFRESH_EVENT, onRefresh)
-    }
-  }, [])
+  const polling = useActivityPolling({
+    intervalMs: 5 * 60_000,
+    refreshEvent: UNANSWERED_REFRESH_EVENT,
+    eventDebounceMs: 5000,
+    load: async (signal) => {
+      const { api } = await import('@/lib/api')
+      return api.inbox.unanswered.count({ signal })
+    },
+    onData: (res) => { if (res.success) setUnansweredCount(res.data.total) },
+    onError: () => {}, // Keep the last count on transient failure.
+  })
 
   useEffect(() => { setIsOpen(false) }, [pathname])
   useEffect(() => {
@@ -287,6 +290,8 @@ export default function Sidebar() {
           </div>
         ))}
       </nav>
+
+      <div className="px-3 pb-3"><PollingStatus reason={polling.reason} onResume={polling.resume} /></div>
 
       {/* フッター */}
       <div className="border-t border-gray-200">

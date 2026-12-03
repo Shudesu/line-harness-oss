@@ -130,7 +130,20 @@ CREATE TABLE IF NOT EXISTS broadcasts (
   aggregation_unit  TEXT,
   batch_offset    INTEGER NOT NULL DEFAULT 0,
   segment_conditions TEXT,
-  created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  -- NOTE: この DEFAULT だけ他テーブルの JST ISO-8601 形式ではなく UTC の datetime('now')。
+  -- 029_account_management_v2.sql がテーブルを再構築した際に datetime('now') で
+  -- 宣言しており、029 は schema.sql より後に適用されるため、replay 後の実効値は
+  -- UTC 側になる。
+  -- ここは「意図」ではなく「実際に出来上がる DDL」を書いている（schema.sql と
+  -- bootstrap.sql / migrated schema の乖離を防ぐため）。
+  -- 現時点で実害はない: broadcasts への INSERT は src/broadcasts.ts の 1 箇所のみで、
+  -- created_at を明示列挙して jstNow() をバインドしているため DEFAULT は発火しない。
+  -- created_at を省略する INSERT を新設する場合は、必ず jstNow() を明示バインドすること。
+  -- 揃えるには SQLite の仕様上テーブル再構築が必要で、未使用の DEFAULT のために
+  -- 既存テーブルを作り直すのは割に合わないと判断した。
+  -- 同様に UTC DEFAULT のままの列は test/timestamp-defaults.test.ts の
+  -- KNOWN_UTC_DEFAULTS に列挙してある（新規追加はテストが失敗する）。
+  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
   account_ids        TEXT CHECK (account_ids IS NULL OR json_valid(account_ids)),
   dedup_priority     TEXT CHECK (dedup_priority IS NULL OR json_valid(dedup_priority)),
   failed_account_ids TEXT CHECK (failed_account_ids IS NULL OR json_valid(failed_account_ids)),
@@ -1139,3 +1152,34 @@ CREATE TABLE IF NOT EXISTS rich_menu_areas (
 CREATE INDEX IF NOT EXISTS idx_rich_menu_pages_group    ON rich_menu_pages(group_id, order_index);
 CREATE INDEX IF NOT EXISTS idx_rich_menu_areas_page     ON rich_menu_areas(page_id);
 CREATE INDEX IF NOT EXISTS idx_rich_menu_groups_account ON rich_menu_groups(account_id, status);
+
+-- ============================================================
+-- 友だち1人宛ての予約送信 (migration 078)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS friend_scheduled_messages (
+  id               TEXT PRIMARY KEY,
+  friend_id        TEXT NOT NULL REFERENCES friends (id) ON DELETE CASCADE,
+  line_account_id  TEXT,
+  message_type     TEXT NOT NULL DEFAULT 'text',
+  content          TEXT NOT NULL,
+  alt_text         TEXT,
+  track_links      INTEGER NOT NULL DEFAULT 1,
+  send_at          INTEGER NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'pending'
+                   CHECK (status IN ('pending', 'sending', 'sent', 'cancelled', 'failed')),
+  created_by       TEXT,
+  claim_token      TEXT,
+  claimed_at       INTEGER,
+  sent_at          TEXT,
+  cancelled_at     TEXT,
+  cancelled_by     TEXT,
+  error            TEXT,
+  message_id       TEXT,
+  created_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')),
+  updated_at       TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_friend_scheduled_messages_due
+  ON friend_scheduled_messages (status, send_at);
+CREATE INDEX IF NOT EXISTS idx_friend_scheduled_messages_friend
+  ON friend_scheduled_messages (friend_id, send_at);
