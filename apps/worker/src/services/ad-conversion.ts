@@ -7,7 +7,7 @@
 
 import {
   getActiveAdPlatforms,
-  getRefTrackingByFriend,
+  getLatestRefTrackingByClickId,
   logAdConversion,
   type AdPlatformConfig,
   type RefTracking,
@@ -25,19 +25,19 @@ export async function sendAdConversions(
   friendId: string,
   eventName: string,
   eventValue?: number,
+  /** Limit sending to one platform (used by the test endpoint). */
+  platformName?: string,
 ): Promise<void> {
-  // Newest first. Each platform uses the latest touch that carries its own click
-  // ID, so a later click from another platform does not hide it.
-  const touches = await getRefTrackingByFriend(db, friendId);
-  if (!touches.some((t) => t.fbclid || t.twclid || t.gclid || t.ttclid)) return;
-
   const platforms = await getActiveAdPlatforms(db);
 
   for (const platform of platforms) {
-    const config: AdPlatformConfig = JSON.parse(platform.config);
+    if (platformName && platform.name !== platformName) continue;
     if (!Object.hasOwn(PLATFORMS, platform.name)) continue;
+    const config: AdPlatformConfig = JSON.parse(platform.config);
     const { clickIdType, send } = PLATFORMS[platform.name as keyof typeof PLATFORMS];
-    const ref = touches.find((t) => t[clickIdType]);
+    // Each platform uses the latest touch that carries its own click ID, so a
+    // later click from another platform does not hide it.
+    const ref = await getLatestRefTrackingByClickId(db, friendId, clickIdType);
     const clickId = ref?.[clickIdType];
     if (!ref || !clickId) continue;
 

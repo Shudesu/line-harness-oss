@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const dbMocks = {
   getActiveAdPlatforms: vi.fn(),
-  getRefTrackingByFriend: vi.fn(),
+  getLatestRefTrackingByClickId: vi.fn(),
   logAdConversion: vi.fn().mockResolvedValue(undefined),
 };
 vi.mock('@line-crm/db', () => dbMocks);
@@ -15,38 +15,37 @@ const platforms = [
   { id: 'P-google', name: 'google', config: '{"customer_id":"2"}' },
   { id: 'P-tiktok', name: 'tiktok', config: '{}' },
 ];
-const empty = { fbclid: null, gclid: null, twclid: null, ttclid: null };
+const latest: Record<string, Record<string, string>> = {
+  fbclid: { fbclid: 'FB-new' },
+  gclid: { gclid: 'G-old' },
+};
+const sent = () =>
+  dbMocks.logAdConversion.mock.calls.map((c) => [c[1].platformId, c[1].clickId, c[1].status]);
 
 describe('sendAdConversions — latest touch per platform', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dbMocks.getActiveAdPlatforms.mockResolvedValue(platforms);
+    dbMocks.getLatestRefTrackingByClickId.mockImplementation(
+      async (_db: unknown, _friendId: string, type: string) => latest[type] ?? null,
+    );
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
   });
   afterEach(() => vi.unstubAllGlobals());
 
-  it('does not let a newer click from another platform hide an older one', async () => {
-    // newest first, as getRefTrackingByFriend returns them
-    dbMocks.getRefTrackingByFriend.mockResolvedValue([
-      { ...empty },
-      { ...empty, fbclid: 'FB-new' },
-      { ...empty, gclid: 'G-old' },
-      { ...empty, fbclid: 'FB-old' },
-    ]);
-
+  it('sends each platform its own latest click ID and skips platforms without one', async () => {
     await sendAdConversions(DB, 'F-1', 'Lead');
-
-    expect(dbMocks.logAdConversion.mock.calls.map((c) => [c[1].platformId, c[1].clickId, c[1].status])).toEqual([
+    expect(sent()).toEqual([
       ['P-meta', 'FB-new', 'sent'],
       ['P-google', 'G-old', 'sent'],
     ]);
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it('does nothing when no touch has a click ID', async () => {
-    dbMocks.getRefTrackingByFriend.mockResolvedValue([{ ...empty }]);
-    await sendAdConversions(DB, 'F-1', 'Lead');
-    expect(dbMocks.getActiveAdPlatforms).not.toHaveBeenCalled();
-    expect(fetch).not.toHaveBeenCalled();
+  it('sends only to the requested platform', async () => {
+    await sendAdConversions(DB, 'F-1', 'Lead', undefined, 'meta');
+    expect(sent()).toEqual([['P-meta', 'FB-new', 'sent']]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(dbMocks.getLatestRefTrackingByClickId).toHaveBeenCalledTimes(1);
   });
 });

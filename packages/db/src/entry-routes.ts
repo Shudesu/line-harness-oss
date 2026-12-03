@@ -294,6 +294,28 @@ export async function getRefTrackingWithClickIds(
     .first<RefTracking>();
 }
 
+/**
+ * Latest touch carrying one platform's click ID. Walks only this friend's rows,
+ * newest first (idx_ref_tracking_friend_created), and returns at most one.
+ */
+export async function getLatestRefTrackingByClickId(
+  db: D1Database,
+  friendId: string,
+  clickIdType: 'fbclid' | 'gclid' | 'twclid' | 'ttclid',
+): Promise<RefTracking | null> {
+  // clickIdType is a column name from the union above, never request input.
+  return db
+    .prepare(
+      `SELECT * FROM ref_tracking
+       WHERE friend_id = ?
+       AND ${clickIdType} IS NOT NULL AND ${clickIdType} != ''
+       ORDER BY created_at DESC
+       LIMIT 1`,
+    )
+    .bind(friendId)
+    .first<RefTracking>();
+}
+
 export async function getRefTrackingByFriend(
   db: D1Database,
   friendId: string,
