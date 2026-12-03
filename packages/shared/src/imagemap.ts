@@ -24,7 +24,8 @@ export function isImagemapContent(value: unknown): value is ImagemapContent {
 
 /** Thumbnail URL for a stored `image` payload of either shape (admin UI). */
 export function imagePreviewUrl(value: unknown): string | undefined {
-  if (isImagemapContent(value)) return `${value.baseUrl}/460`;
+  // Variables are expanded only at send time, so such a URL has no preview.
+  if (isImagemapContent(value)) return value.baseUrl.includes('{{') ? undefined : `${value.baseUrl}/460`;
   const image = value as { previewImageUrl?: string; originalContentUrl?: string } | null;
   return image?.previewImageUrl || image?.originalContentUrl;
 }
@@ -35,8 +36,11 @@ const isText = (value: unknown, max: number): value is string =>
 const isInteger = (value: unknown, min: number): boolean =>
   Number.isInteger(value) && (value as number) >= min;
 
+/** LINE expects UTF-8 percent-encoded URLs and the stored string is sent as is,
+ * so anything `new URL()` would silently encode (spaces, non-ASCII) is refused.
+ */
 function parseUrl(value: string): URL | null {
-  if (/\s/.test(value)) return null;
+  if (!/^[\x21-\x7e]+$/.test(value)) return null;
   try { return new URL(value); } catch { return null; }
 }
 
@@ -75,7 +79,7 @@ export function validateImagemapContent(value: Record<string, unknown>, broadcas
   ) as Record<string, unknown>;
   const { baseUrl, baseSize, altText, actions } = expanded;
   if (!isText(baseUrl, 2000) || !/^https:\/\/[^/?#]+(?:\/[^?#]*)?$/.test(baseUrl) || !parseUrl(baseUrl)) {
-    return 'imagemapのbaseUrlにはクエリを含まないHTTPSのURLが必要です';
+    return 'imagemapのbaseUrlにはクエリを含まないHTTPSのURLが必要です（日本語などはパーセントエンコードしてください）';
   }
   const size = baseSize as { width?: unknown; height?: unknown } | null | undefined;
   if (size?.width !== 1040 || !isInteger(size.height, 1)) {
@@ -89,7 +93,7 @@ export function validateImagemapContent(value: Record<string, unknown>, broadcas
   if (sentAltText && !isText(sentAltText, 1500)) return 'imagemapのaltTextは1500文字以内で指定してください';
   if ('video' in value) return 'imagemapの動画には対応していません';
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > 50 || !actions.every(action => isImagemapAction(action, { width: 1040, height: size.height as number }))) {
-    return 'imagemapのactionsは正しい形式で1〜50件指定してください';
+    return 'imagemapのactionsは正しい形式で1〜50件指定してください（linkUriの日本語などはパーセントエンコードしてください）';
   }
   return null;
 }

@@ -324,7 +324,7 @@ curl -X POST "https://your-worker.your-subdomain.workers.dev/api/broadcasts" \
 
 | フィールド | 説明 |
 |-----------|------|
-| `baseUrl` | 拡張子を含まない画像 URL のプレフィックス |
+| `baseUrl` | 拡張子を含まない画像 URL のプレフィックス。`baseUrl` と `linkUri` の日本語や空白は UTF-8 でパーセントエンコードして指定（そのままだと保存時にエラー） |
 | `baseSize` | `{ width, height }`。`width` は 1040 固定 |
 | `actions` | タップ領域（必須、1〜50 件）。`type` は `uri`（`linkUri`）/ `message`（`text`）/ `clipboard`（`clipboardText`）。`area` の座標は `baseSize` の座標系 |
 
