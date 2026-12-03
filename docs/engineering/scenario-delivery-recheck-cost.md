@@ -25,10 +25,13 @@ rules: [cloudflare-cost-review.md](cloudflare-cost-review.md).
 - **Growth (100x / 1000x):** unrelated history, friends and tenants do not widen
   the primary-key lookups. Higher send frequency scales the `SELECT` count
   linearly.
-- **Verification:** `scenario-stop.integration.test.ts` runs the real helpers
-  against the bootstrap schema and asserts from `EXPLAIN QUERY PLAN` that every
-  table access is a primary-key search. This is a local SQLite plan check; D1
-  `rows_read` and Workers CPU time have not been measured.
+- **Verification:** `packages/db/test/scenario-claim-cost.test.ts` (part of
+  `pnpm check:cost`) captures the SQL of the real claim, recheck and release
+  helpers and counts SQLite VM instructions with 100, 10,000 and 100,000
+  synthetic enrollments (1x / 100x / 1000x), with a full-scan negative control.
+  `scenario-stop.integration.test.ts` also asserts from `EXPLAIN QUERY PLAN` that
+  every table access is a primary-key search. VM instructions are not D1 billed
+  rows; D1 `rows_read` and Workers CPU time have not been measured.
 
 The claim token is the `updated_at` value written by the claim, so no schema
 change is needed. It stops a worker whose claim was recovered from sending or
