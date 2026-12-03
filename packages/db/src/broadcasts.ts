@@ -395,7 +395,7 @@ export async function claimRequeuedBroadcast(db: D1Database, id: string): Promis
   const result = await db
     .prepare(
       `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
-       WHERE id = ? AND status = 'scheduled'
+       WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS NOT NULL
        AND julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_HOURS} / 24.0`,
     )
     .bind(id)
@@ -499,12 +499,16 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
   //    afterwards it goes back to 'draft' with a note for the operator. A
   //    requeued row keeps batch_lock_at so that the same deadline is enforced
   //    when it is claimed again (expireRequeuedBroadcast).
-  //    Cost: one UPDATE per recovery cron tick (5 min, 288/day). It examines only
+  //    Cost: one UPDATE per recovery invocation (1,440 minute ticks plus 4
+  //    six-hour ticks per day per deployment). It examines only
   //    'sending' rows (idx_broadcasts_status), not the broadcast history, and
   //    writes only stalled rows (at most 4 writes per broadcast: 3 requeues and
   //    the return to draft). The messages_log lookup uses
   //    idx_messages_log_broadcast_id and runs only for matching rows. A
   //    scheduled inline send adds one primary-key UPDATE before the request.
+  //    Each due requeued row adds one primary-key expiry check per scheduled
+  //    send invocation and at most one extra expiry check if its claim fails.
+  //    Each check examines at most one row and writes only on expiry.
   //    Checked by test/broadcast-recovery-cost.test.ts.
   const stillFresh = `julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_HOURS} / 24.0`;
   await db

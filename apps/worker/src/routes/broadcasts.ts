@@ -872,6 +872,7 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     // SQLITE_BUSY_SNAPSHOT を引き起こさず、claim 成功時の status も WHERE 句から
     // 一意に確定する (rollback 時の status 復元に使用)。
     let claimedStatus: 'draft' | 'scheduled' | null = null;
+    const scheduledClaimMarker = existing.batch_lock_at ?? null;
     const draftClaim = await c.env.DB.prepare(
       `UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = ? AND status = 'draft'`
     ).bind(id).run();
@@ -879,8 +880,8 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
       claimedStatus = 'draft';
     } else {
       const schedClaim = await c.env.DB.prepare(
-        `UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = ? AND status = 'scheduled'`
-      ).bind(id).run();
+        `UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS ?`
+      ).bind(id, scheduledClaimMarker).run();
       if (schedClaim.meta.changes) {
         claimedStatus = 'scheduled';
       }
@@ -897,8 +898,8 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     } catch (err) {
       if (err instanceof BroadcastDeliveryError) throw err;
       await c.env.DB.prepare(
-        `UPDATE broadcasts SET status = ? WHERE id = ? AND status = 'sending'`
-      ).bind(claimedStatus, id).run();
+        `UPDATE broadcasts SET status = ?, batch_lock_at = ? WHERE id = ? AND status = 'sending'`
+      ).bind(claimedStatus, claimedStatus === 'scheduled' ? scheduledClaimMarker : null, id).run();
       throw err;
     }
 

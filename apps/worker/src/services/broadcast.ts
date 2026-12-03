@@ -513,11 +513,15 @@ export async function processScheduledBroadcasts(
       new Date(b.scheduled_at).getTime() <= nowMs,
   );
 
+  // Expire overdue retries even when the quota gate stops the send loop.
+  const sendable: Broadcast[] = [];
   for (const broadcast of scheduled) {
-    // A send requeued after a terminated invocation must not go out long after
-    // its scheduled time (e.g. once a quota pause lifts) (#371).
+    if (broadcast.batch_lock_at && (await expireRequeuedBroadcast(db, broadcast.id))) continue;
+    sendable.push(broadcast);
+  }
+
+  for (const broadcast of sendable) {
     const requeued = Boolean(broadcast.batch_lock_at);
-    if (requeued && (await expireRequeuedBroadcast(db, broadcast.id))) continue;
     // Bulk sends pause while over quota. Re-checked per broadcast (not once
     // per tick) because an earlier due send in this same loop can cross the
     // limit. The check runs before the claim, so remaining rows stay
@@ -567,7 +571,7 @@ export async function processScheduledBroadcasts(
         const lockResult = await db
           .prepare(
             `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
-             WHERE id = ? AND status = 'scheduled'`,
+             WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS NULL`,
           )
           .bind(broadcast.id)
           .run();

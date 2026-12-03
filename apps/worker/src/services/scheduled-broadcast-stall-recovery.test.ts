@@ -153,6 +153,37 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
     expect(s.multicast).not.toHaveBeenCalled();
   });
 
+  it('keeps the retry deadline after immediate send preparation fails', async () => {
+    const s = await requeue();
+    const marker = s.state().batch_lock_at;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    s.sqlite.exec(`CREATE TRIGGER fail_prepare BEFORE UPDATE OF status ON broadcasts
+      WHEN OLD.status = 'sending' AND NEW.status = 'sending' BEGIN SELECT RAISE(ABORT, 'transient'); END`);
+    const app = new Hono();
+    app.route('/', broadcasts);
+    const response = await app.request('/api/broadcasts/campaign/send', { method: 'POST' }, {
+      DB: s.db, LINE_CHANNEL_ACCESS_TOKEN: 'test-default',
+    });
+    expect(response.status).toBe(500);
+    expect(s.state()).toMatchObject({ status: 'scheduled', batch_lock_at: marker });
+    expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  it('expires an overdue retry even if a newer reservation hits the quota gate first', async () => {
+    const s = await requeue();
+    makeOverdue(s);
+    s.sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,scheduled_at)
+      VALUES('newer','Newer','text','Hello','all','scheduled',?)`)
+      .run(new Date(Date.now() - 60_000).toISOString());
+
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'), undefined, { QUOTA_FRIENDS_MAX: '1' });
+
+    expect(s.state()).toMatchObject({ status: 'draft', batch_lock_at: null });
+    expect(s.sqlite.prepare("SELECT status FROM broadcasts WHERE id = 'newer'").get()).toMatchObject({ status: 'scheduled' });
+    expect(s.multicast).not.toHaveBeenCalled();
+    expect(s.sendAll).not.toHaveBeenCalled();
+  });
+
   it('checks the deadline again in the claim itself', async () => {
     const s = await requeue();
     makeOverdue(s);
