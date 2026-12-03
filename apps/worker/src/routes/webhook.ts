@@ -17,6 +17,7 @@ import {
   getEntryRouteByRefCode,
   getMessageTemplateById,
   getScenarioAccountId,
+  hasFollowingLinkedFriend,
   recordSignatureFailure,
   recordSignatureSuccess,
   UNATTRIBUTED_ACCOUNT_ID,
@@ -405,7 +406,13 @@ async function handleEvent(
     // override would suppress THIS account's own welcome.
     if (referralRoute?.scenario_id && lineAccountId) {
       const routeAccountId = await getScenarioAccountId(db, referralRoute.scenario_id);
-      if (routeAccountId && routeAccountId !== lineAccountId) {
+      // A linked identity following the owner is a deliberate setup (e.g. a
+      // pool route): delivery goes through that identity, so keep the route.
+      if (
+        routeAccountId &&
+        routeAccountId !== lineAccountId &&
+        !(await hasFollowingLinkedFriend(db, friend.id, routeAccountId))
+      ) {
         console.error(
           `[follow] referral route ignored: ref=${friendRefCode} belongs to account ` +
             `${routeAccountId}, not ${lineAccountId} (stale ref_code on friend ${friend.id})`,

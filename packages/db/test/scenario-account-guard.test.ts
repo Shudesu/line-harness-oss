@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 import {
   enrollFriendInScenario,
+  hasFollowingLinkedFriend,
+  LINKED_FRIEND_SQL,
   scenarioAllowedForFriendAccount,
 } from '../src/scenarios.js';
 
@@ -225,6 +227,28 @@ describe('cross-account scenario enrollment guard', () => {
     await enrollFriendInScenario(asD1(sqlite), friendId, scenarioId);
 
     expect(enrollmentCount(sqlite)).toBe(enrolled);
+  });
+
+  test('a row is not its own linked identity', async () => {
+    const { friendId } = seed(sqlite, { friendAccount: ACCOUNT_A, scenarioAccount: ACCOUNT_A });
+    sqlite.prepare(`INSERT INTO users (id) VALUES ('user-1')`).run();
+    sqlite.prepare(`UPDATE friends SET user_id = 'user-1' WHERE id = ?`).run(friendId);
+
+    expect(await hasFollowingLinkedFriend(asD1(sqlite), friendId, ACCOUNT_A)).toBe(false);
+  });
+
+  test.each([100, 1000])('linked lookup stays indexed with %i unrelated friends', (count) => {
+    const { friendId } = seed(sqlite, { friendAccount: ACCOUNT_B, scenarioAccount: ACCOUNT_A });
+    const insert = sqlite.prepare(`INSERT INTO friends (id, line_user_id, line_account_id) VALUES (?, ?, ?)`);
+    for (let i = 0; i < count; i++) insert.run(`other-${i}`, `U-other-${i}`, ACCOUNT_A);
+
+    const plan = sqlite
+      .prepare(`EXPLAIN QUERY PLAN ${LINKED_FRIEND_SQL}`)
+      .all(friendId, ACCOUNT_A) as Array<{ detail: string }>;
+    const details = plan.map((row) => row.detail).join('\n');
+
+    expect(details).not.toMatch(/SCAN/);
+    expect(details).toContain('idx_friends_user_id');
   });
 
   describe('scenarioAllowedForFriendAccount', () => {

@@ -15,6 +15,7 @@ import {
   addTagToFriend,
   getLineAccountByChannelId,
   getScenarioAccountId,
+  hasFollowingLinkedFriend,
   getLineAccountById,
   getLineAccounts,
   getTrafficPoolBySlug,
@@ -958,7 +959,12 @@ liffRoutes.get('/auth/callback', async (c) => {
     if (referralRouteForOverride?.scenario_id && accountParam) {
       const overrideAccount = await getLineAccountByChannelId(db, accountParam);
       const routeAccountId = await getScenarioAccountId(db, referralRouteForOverride.scenario_id);
-      if (overrideAccount && routeAccountId && routeAccountId !== overrideAccount.id) {
+      if (
+        overrideAccount &&
+        routeAccountId &&
+        routeAccountId !== overrideAccount.id &&
+        !(await hasFollowingLinkedFriend(db, friend.id, routeAccountId))
+      ) {
         console.error(
           `[liff] referral route override ignored: ref=${ref} belongs to account ` +
             `${routeAccountId}, not ${overrideAccount.id}`,

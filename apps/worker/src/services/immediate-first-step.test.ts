@@ -929,4 +929,37 @@ describe('cross-account guard', () => {
     expect(replyMessage).toHaveBeenCalledTimes(allowed ? 1 : 0);
     expect(dbMocks.claimFriendScenarioForDelivery).toHaveBeenCalledTimes(allowed ? 1 : 0);
   });
+
+  it('does not borrow another token when the scenario account has none', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    stepDeliveryMocks.evaluateCondition.mockResolvedValue(true);
+    dbMocks.getScenarioById.mockResolvedValue({
+      id: 'scn-1',
+      is_active: 1,
+      delivery_mode: 'relative',
+      line_account_id: 'acct-a',
+      steps: [STEP1, STEP2],
+    });
+    dbMocks.getFriendById.mockResolvedValue({
+      id: 'friend-1',
+      line_user_id: 'U-1',
+      line_account_id: 'acct-a',
+      user_id: null,
+      metadata: '{}',
+    });
+    dbMocks.getLineAccountById.mockResolvedValue({
+      id: 'acct-a',
+      is_active: 1,
+      channel_access_token: '',
+    });
+
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, { mode: 'every-click' });
+    errorSpy.mockRestore();
+
+    expect(sent).toBe(false);
+    expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
+    expect(dbMocks.enrollFriendInScenario).not.toHaveBeenCalled();
+    expect(dbMocks.claimFriendScenarioForDelivery).not.toHaveBeenCalled();
+  });
 });

@@ -210,6 +210,14 @@ export async function pushImmediateFirstStep(
         return false;
       }
       boundSender = resolved ?? owner;
+      // Without its own token the send below would fall back to another bot's.
+      if (!options?.reply && !boundSender?.channel_access_token?.trim()) {
+        console.error(
+          `[immediate-first-step] scenario account has no access token: scenario=${scenarioId} ` +
+            `account=${scenarioAccountId}`,
+        );
+        return false;
+      }
     }
     const steps = scenarioRow.steps;
     if (!steps[0]) return false;

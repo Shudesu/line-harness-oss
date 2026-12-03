@@ -406,17 +406,29 @@ export async function scenarioAllowedForFriendAccount(
     .bind(friendId)
     .first<{ line_account_id: string | null }>();
   if (!friend?.line_account_id || friend.line_account_id === scenarioAccountId) return true;
+  return hasFollowingLinkedFriend(db, friendId, scenarioAccountId);
+}
+
+/**
+ * Does ANOTHER friend row UUID-linked to this one follow `accountId`?
+ * Reads this friend by primary key, then only that person's rows (idx_friends_user_id).
+ */
+export async function hasFollowingLinkedFriend(
+  db: D1Database,
+  friendId: string,
+  accountId: string,
+): Promise<boolean> {
   const linked = await db
-    .prepare(
-      `SELECT 1 FROM friends src
-       JOIN friends linked ON linked.user_id = src.user_id
-       WHERE src.id = ? AND linked.line_account_id = ? AND linked.is_following = 1
-       LIMIT 1`,
-    )
-    .bind(friendId, scenarioAccountId)
+    .prepare(LINKED_FRIEND_SQL)
+    .bind(friendId, accountId)
     .first();
   return linked !== null;
 }
+
+export const LINKED_FRIEND_SQL = `SELECT 1 FROM friends src
+  JOIN friends linked ON linked.user_id = src.user_id AND linked.id <> src.id
+  WHERE src.id = ? AND linked.line_account_id = ? AND linked.is_following = 1
+  LIMIT 1`;
 
 export async function enrollFriendInScenario(
   db: D1Database,
