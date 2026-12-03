@@ -1,3 +1,13 @@
+import { xGates } from './routes/x-gates.js';
+import { inboundEvents } from './routes/inbound-events.js';
+import { setupCheck } from './routes/setup-check.js';
+import adminMagicLink from './routes/admin-magic-link.js';
+import adminPasskeys from './routes/admin-passkeys.js';
+import adminExtensions from './routes/admin-extensions.js';
+import adminAccess from './routes/admin-access.js';
+import machineKeys from './routes/machine-keys.js';
+import { createAuthorizedRouter } from './middleware/authorized-router.js';
+import { runWithOutboundConfig } from './lib/outbound-url.js';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import {
@@ -17,6 +27,7 @@ import { authMiddleware } from './middleware/auth.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
 import { webhook } from './routes/webhook.js';
 import { friends } from './routes/friends.js';
+import { friendScheduledMessages } from './routes/friend-scheduled-messages.js';
 import { tags } from './routes/tags.js';
 import { scenarios } from './routes/scenarios.js';
 import { broadcasts } from './routes/broadcasts.js';
@@ -95,9 +106,29 @@ export type Env = {
     LINE_CHANNEL_SECRET: string;
     LINE_CHANNEL_ACCESS_TOKEN: string;
     API_KEY: string;
+    ACCESS_REQUIRED?: string;
+    ACCESS_TEAM_DOMAIN?: string;
+    ACCESS_AUD?: string;
     MEET_CALLBACK_SECRET?: string;
     STRIPE_WEBHOOK_SECRET?: string;
     LEGACY_API_KEY?: string;
+    STAFF_ROLE_POLICY?: 'strict' | 'legacy';
+    OUTBOUND_URL_POLICY?: 'warn' | 'enforce' | 'off';
+    OUTBOUND_ALLOWED_PORTS?: string;
+    OUTBOUND_ALLOWED_HOSTS?: string;
+    ADMIN_LEGACY_SESSION_COOKIE?: 'accept' | 'reject';
+    SECURITY_MIGRATION_STAGE?: string;
+    ADMIN_SESSION_TTL_SECONDS?: string;
+    MAGIC_LINK_EMAIL_PROVIDER?: string;
+    MAGIC_LINK_FROM?: string;
+    RESEND_API_KEY?: string;
+    MAGIC_LINK_EMAIL?: SendEmail;
+    WEBAUTHN_RP_ID?: string;
+    WEBAUTHN_ENABLED?: string;
+    ADMIN_EXTENSIONS?: string;
+    ADMIN_EXTENSION_SECRETS?: string;
+    API_KEY_LOGIN_MODE?: string;
+    ACCESS_OWNER_EMAILS?: string;
     LIFF_URL: string;
     LINE_CHANNEL_ID: string;
     LINE_LOGIN_CHANNEL_ID: string;
@@ -112,15 +143,21 @@ export type Env = {
     // feature is entirely absent unless an operator opts in. ≥32 chars, shared
     // with the token issuer. See routes/admin-sso.ts and docs/ADMIN-AUTH.md.
     ADMIN_SSO_SECRET?: string;
+    X_GATE_TURNSTILE_SITE_KEY?: string;
+    X_GATE_TURNSTILE_SECRET_KEY?: string;
+    X_GATE_TURNSTILE_HOSTNAMES?: string;
+    X_HARNESS_GATE_SECRET?: string;
+    X_HARNESS_CONNECTION_ID?: string;
     X_HARNESS_URL?: string;  // Optional: X Harness API URL for account linking
+    IG_LINK_TOKEN_SECRET?: string; // Optional dedicated spec 08 HMAC secret
+    IG_LINK_TOKEN_POLICY?: 'off' | 'prefer' | 'require';
     IG_HARNESS_URL?: string;  // Optional: IG Harness API URL for cross-platform linking
     IG_HARNESS_LINK_SECRET?: string;  // Shared secret for IG Harness link-line webhook
     // Phase 5 self-update — consumed by /admin/update/*. Defaults live in
-    // wrangler.toml [vars]; secrets (CF_API_TOKEN, ADMIN_API_KEY) come from
+    // wrangler.toml [vars]; secret (CF_API_TOKEN) come from
     // `wrangler secret put`. All are optional at the type level so the rest
     // of the worker still type-checks in test environments that don't set
     // them; the /admin/update/* route guards on their presence at runtime.
-    ADMIN_API_KEY?: string;
     CF_API_TOKEN?: string;
     CF_ACCOUNT_ID?: string;
     WORKER_NAME?: string;
@@ -158,11 +195,13 @@ export type Env = {
     TENANT_SCHEDULER: DurableObjectNamespace<TenantScheduler>;
   };
   Variables: {
-    staff: { id: string; name: string; role: 'owner' | 'admin' | 'staff' };
+    principal?: import('./middleware/scopes.js').MachinePrincipal;
+    staff: import('./middleware/auth.js').AuthenticatedStaff;
   };
 };
 
-const app = new Hono<Env>();
+const app = createAuthorizedRouter<Env>();
+app.use('*', (c, next) => runWithOutboundConfig(c.env, next, new URL(c.req.url).origin));
 
 // Private Workers Cache pilot: only responses that deliberately declare a
 // public Cache-Control policy may enter the cache. This wrapper runs after all
@@ -205,6 +244,7 @@ app.use('*', authMiddleware);
 // Mount route groups — MVP & Round 2
 app.route('/', webhook);
 app.route('/', friends);
+app.route('/', friendScheduledMessages);
 app.route('/', tags);
 app.route('/', scenarios);
 app.route('/', broadcasts);
@@ -234,6 +274,14 @@ app.route('/', notifications);
 app.route('/', conversations);
 app.route('/', stripe);
 app.route('/', health);
+app.route('/', xGates);
+app.route('/', machineKeys);
+app.route('/', setupCheck);
+app.route('/', inboundEvents);
+app.route('/', adminAccess);
+app.route('/', adminPasskeys);
+app.route('/', adminMagicLink);
+app.route('/', adminExtensions);
 app.route('/', automations);
 app.route('/', richMenus);
 app.route('/', trackedLinks);
@@ -264,10 +312,10 @@ app.route('/', lineProxy);
 // /admin/ but intentionally unauthenticated: the dashboard fetches /admin/version
 // before login to render the upgrade banner, and the returned hashes are
 // derivable from the deployed bundle. /admin/update/* (Task 18) layers
-// ADMIN_API_KEY middleware on subpaths.
+// owner-session middleware on subpaths.
 app.route('/admin', adminVersion);
-// Phase 5 Task 18 — self-update endpoints guarded by x-admin-api-key.
-// authMiddleware skips non-/api/ paths so this router owns its own auth gate.
+// Phase 5 Task 18 — self-update endpoints guarded by owner sessions.
+// Shared middleware validates the cookie and CSRF; the router requires owner.
 app.route('/admin/update', adminUpdate);
 // External SSO — establishes the admin session from a signed, single-use token.
 // Inert (404) unless ADMIN_SSO_SECRET is configured. authMiddleware skips
@@ -296,8 +344,11 @@ app.get('/api/qr', async (c) => {
 // Desktop: QR code encodes LIFF URL.
 // Stuck users opt into /r/:ref/help for Safari escape instructions.
 app.get('/r/:ref', async (c) => {
+  const xGateCampaign=c.env.X_HARNESS_GATE_SECRET&&c.env.X_HARNESS_CONNECTION_ID
+    ? await c.env.DB.prepare('SELECT gate_id,line_account_id FROM x_gate_campaigns WHERE tracked_link_id=? AND is_active=1').bind(c.req.param('ref')).first<{gate_id:string;line_account_id:string}>()
+    : null;
   const ref = c.req.param('ref');
-  const formId = c.req.query('form') || '';
+  const formId = xGateCampaign ? '' : c.req.query('form') || '';
 
   // Resolve LIFF URL — priority:
   //   0. URL query ?account= (explicit single-account pin — admin-issued
@@ -315,7 +366,8 @@ app.get('/r/:ref', async (c) => {
   // account without liff_id falls through to the normal resolution chain.
   const accountParam = c.req.query('account') || '';
   let accountResolved = false;
-  if (accountParam) {
+  if(xGateCampaign){const account=await getLineAccountById(c.env.DB,xGateCampaign.line_account_id);if(!account?.liff_id)return c.html(loginUnconfiguredPage(),503);liffUrl=`https://liff.line.me/${account.liff_id}`;accountResolved=true;}
+  if (accountParam && !xGateCampaign) {
     const account = await getLineAccountByChannelId(c.env.DB, accountParam);
     if (account?.liff_id) {
       liffUrl = `https://liff.line.me/${account.liff_id}`;
@@ -396,11 +448,13 @@ app.get('/r/:ref', async (c) => {
   if (ref) liffParams.set('ref', ref);
   if (formId) liffParams.set('form', formId);
   // Parity with /auth/line's qrParams — keeps the account hint on the LIFF URL.
-  if (accountParam) liffParams.set('account', accountParam);
-  const gate = c.req.query('gate');
+  if (accountParam && !xGateCampaign) liffParams.set('account', accountParam);
+  const gate = xGateCampaign?.gate_id ?? c.req.query('gate');
   if (gate) liffParams.set('gate', gate);
   const xh = c.req.query('xh');
   if (xh) liffParams.set('xh', xh);
+  const igt = c.req.query('igt');
+  if (igt !== undefined) liffParams.set('igt', igt);
   const ig = c.req.query('ig');
   if (ig) liffParams.set('ig', ig);
   const iga = c.req.query('iga');
@@ -413,8 +467,8 @@ app.get('/r/:ref', async (c) => {
   // friend-add gate (initSalonBooking, initEventBooking); page=book/form
   // would bypass that gate and bypass ref-based attribution, so they are
   // intentionally excluded until those initializers are unified.
-  const PAGE_PASSTHROUGH_ALLOWED = new Set(['salon-book', 'event', 'event-me', 'webinar']);
-  const page = c.req.query('page');
+  const PAGE_PASSTHROUGH_ALLOWED = new Set(['salon-book', 'event', 'event-me', 'webinar','xgate']);
+  const page = xGateCampaign ? 'xgate' : c.req.query('page');
   if (page && PAGE_PASSTHROUGH_ALLOWED.has(page)) liffParams.set('page', page);
   const id = c.req.query('id');
   if (id) liffParams.set('id', id);
