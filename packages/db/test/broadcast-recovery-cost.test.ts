@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { readFileSync } from 'node:fs';
-import { recoverStalledBroadcasts } from '../src/broadcasts.js';
+import { expireRequeuedBroadcasts, recoverStalledBroadcasts } from '../src/broadcasts.js';
 
 // #371: the stalled inline send recovery runs on every recovery cron tick, so it
 // must not grow with the broadcast history or the message log.
@@ -57,5 +57,38 @@ describe('recoverStalledBroadcasts inline recovery cost', () => {
     expect(plan.some((d) => d.includes('idx_broadcasts_status'))).toBe(true);
     expect(plan.some((d) => d.includes('idx_messages_log_broadcast_id'))).toBe(true);
     expect(plan.some((d) => /SCAN (broadcasts|ml|messages_log)\b/.test(d))).toBe(false);
+  });
+});
+
+describe('expireRequeuedBroadcasts cost', () => {
+  it.each([1, 100, 1000])('uses one statement and updates at most 100 rows for %i overdue retries', async (count) => {
+    const sql = new Database(':memory:');
+    opened.push(sql);
+    sql.exec(schema);
+    const insert = sql.prepare(
+      `INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,scheduled_at,batch_lock_at)
+       VALUES(?,'t','text','x','all','scheduled',?,?)`,
+    );
+    sql.transaction(() => {
+      for (let i = 0; i < count; i++) insert.run(`retry-${i}`, '2000-01-01', '2000-01-01');
+      insert.run('ordinary', '2000-01-01', null);
+      insert.run('fresh', new Date().toISOString(), '2000-01-01');
+    })();
+
+    const prepare = vi.fn((query: string) => ({
+      bind: (...params: unknown[]) => ({
+        async run() {
+          const plan = sql.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...params) as { detail: string }[];
+          expect(plan.some(({ detail }) => detail.includes('idx_broadcasts_status'))).toBe(true);
+          return sql.prepare(query).run(...params);
+        },
+      }),
+    }));
+    await expireRequeuedBroadcasts({ prepare } as unknown as D1Database);
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(sql.prepare("SELECT COUNT(*) AS n FROM broadcasts WHERE status = 'draft'").get())
+      .toEqual({ n: Math.min(count, 100) });
+    expect(sql.prepare("SELECT status FROM broadcasts WHERE id IN ('ordinary','fresh')").all())
+      .toEqual([{ status: 'scheduled' }, { status: 'scheduled' }]);
   });
 });

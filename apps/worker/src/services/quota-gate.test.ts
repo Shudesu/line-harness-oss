@@ -29,7 +29,10 @@ const dbMocks = {
   resolveStepContent: vi.fn(),
   addTagToFriend: vi.fn(),
 };
-vi.mock('@line-crm/db', () => dbMocks);
+vi.mock('@line-crm/db', async (importOriginal) => {
+  const { claimScheduledBroadcast } = await importOriginal<typeof import('@line-crm/db')>();
+  return { ...dbMocks, claimScheduledBroadcast };
+});
 
 const { processQueuedBroadcasts, processBroadcastSend, processScheduledBroadcasts } = await import('./broadcast.js');
 const { processStepDeliveries } = await import('./step-delivery.js');

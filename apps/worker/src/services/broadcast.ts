@@ -14,8 +14,9 @@ import {
   updateBroadcastLineRequestId,
   createBroadcastInsight,
   setBroadcastLastError,
-  expireRequeuedBroadcast,
-  claimRequeuedBroadcast,
+  expireRequeuedBroadcasts,
+  claimScheduledBroadcast,
+  INLINE_REQUEUE_WINDOW_MS,
 } from '@line-crm/db';
 import type { Broadcast } from '@line-crm/db';
 import type { LineClient } from '@line-crm/line-sdk';
@@ -514,14 +515,12 @@ export async function processScheduledBroadcasts(
   );
 
   // Expire overdue retries even when the quota gate stops the send loop.
-  const sendable: Broadcast[] = [];
-  for (const broadcast of scheduled) {
-    if (broadcast.batch_lock_at && (await expireRequeuedBroadcast(db, broadcast.id))) continue;
-    sendable.push(broadcast);
-  }
+  const isOverdueRetry = (broadcast: Broadcast) => Boolean(broadcast.batch_lock_at)
+    && new Date(broadcast.scheduled_at ?? '').getTime() <= nowMs - INLINE_REQUEUE_WINDOW_MS;
+  if (scheduled.some(isOverdueRetry)) await expireRequeuedBroadcasts(db);
 
-  for (const broadcast of sendable) {
-    const requeued = Boolean(broadcast.batch_lock_at);
+  for (const broadcast of scheduled) {
+    if (isOverdueRetry(broadcast)) continue;
     // Bulk sends pause while over quota. Re-checked per broadcast (not once
     // per tick) because an earlier due send in this same loop can cross the
     // limit. The check runs before the claim, so remaining rows stay
@@ -555,40 +554,24 @@ export async function processScheduledBroadcasts(
         if (wouldExceedMonthlyQuota(usage, estimate)) continue;
       }
     }
+    let ownedClaim: string | null = null;
     try {
       await resolveBroadcastSender(db, broadcast, lineClient);
-      // Optimistic lock: claim this broadcast (scheduled → sending).
-      // batch_lock_at records the claim time. If the runtime terminates this
-      // invocation before processBroadcastSend finishes (CPU limit, deploy,
-      // ...), no catch runs and the row stays 'sending'; recoverStalledBroadcasts
-      // uses this timestamp to put an inline (tag / all) send that never
-      // reached the first LINE request back to 'scheduled' (#371).
-      if (requeued) {
-        // Re-checks the deadline atomically: the estimate / sender lookup above
-        // may have taken the broadcast past it.
-        if (!(await claimRequeuedBroadcast(db, broadcast.id))) continue;
-      } else {
-        const lockResult = await db
-          .prepare(
-            `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
-             WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS NULL`,
-          )
-          .bind(broadcast.id)
-          .run();
-        if (!lockResult.meta.changes || lockResult.meta.changes === 0) continue;
-      }
-
+      // Only the winning invocation may roll back this claim. The send path
+      // clears the marker before making the first LINE request.
+      // Recovery compares against naive JST, as it does for queued locks.
+      const claimAt = jstNow().replace(/\+09:00$/, '');
+      if (!(await claimScheduledBroadcast(db, broadcast, claimAt))) continue;
+      ownedClaim = claimAt;
       await processBroadcastSend(db, lineClient, broadcast.id, workerUrl);
     } catch (err) {
       console.error(`Failed to send scheduled broadcast ${broadcast.id}:`, err);
-      if (err instanceof BroadcastDeliveryError) continue;
-      // Reset to scheduled so it can be retried next cron. A requeued send
-      // keeps batch_lock_at so the retry deadline still applies to it.
+      if (!ownedClaim || err instanceof BroadcastDeliveryError) continue;
       try {
         await db.prepare(
-          `UPDATE broadcasts SET status = 'scheduled', batch_lock_at = CASE WHEN ? THEN batch_lock_at ELSE NULL END
-           WHERE id = ? AND status = 'sending'`,
-        ).bind(requeued ? 1 : 0, broadcast.id).run();
+          `UPDATE broadcasts SET status = 'scheduled', batch_lock_at = ?
+           WHERE id = ? AND status = 'sending' AND batch_lock_at = ?`,
+        ).bind(broadcast.batch_lock_at ?? null, broadcast.id, ownedClaim).run();
       } catch (resetErr) {
         console.error(`Failed to reset broadcast ${broadcast.id} status:`, resetErr);
       }

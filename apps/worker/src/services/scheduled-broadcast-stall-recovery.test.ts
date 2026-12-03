@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { URL } from 'node:url';
 import { Hono } from 'hono';
 import { LineClient } from '@line-crm/line-sdk';
-import { claimRequeuedBroadcast, recoverStalledBroadcasts } from '@line-crm/db';
+import { claimScheduledBroadcast, getBroadcastById, recoverStalledBroadcasts } from '@line-crm/db';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import { broadcasts } from '../routes/broadcasts.js';
 import { processScheduledBroadcasts } from './broadcast.js';
@@ -186,9 +186,27 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
 
   it('checks the deadline again in the claim itself', async () => {
     const s = await requeue();
+    const reservation = (await getBroadcastById(s.db, 'campaign'))!;
     makeOverdue(s);
-    expect(await claimRequeuedBroadcast(s.db, 'campaign')).toBe(false);
-    expect(s.state()).toMatchObject({ status: 'draft', batch_lock_at: null });
+    expect(await claimScheduledBroadcast(s.db, reservation, '2026-01-01T00:00:00.000')).toBe(false);
+    expect(s.state().status).toBe('scheduled');
+  });
+
+  it('never rolls back another invocation when its own claim fails', async () => {
+    const s = await requeue();
+    const prepare = s.db.prepare.bind(s.db);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(s.db, 'prepare').mockImplementation((sql) => {
+      if (sql.includes("SET status = 'sending', batch_lock_at = ?")) {
+        s.sqlite.exec("UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = 'campaign'");
+        throw new Error('claim failed while another invocation was sending');
+      }
+      return prepare(sql);
+    });
+
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+    expect(s.state()).toMatchObject({ status: 'sending', batch_lock_at: null });
+    expect(s.multicast).not.toHaveBeenCalled();
   });
 
   it('returns to draft instead of requeueing once the scheduled time is more than 2 hours old', async () => {
