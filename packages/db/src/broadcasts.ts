@@ -144,12 +144,13 @@ export type UpdateBroadcastInput = Partial<
     | 'scheduled_at'
     | 'track_links'
   >
->;
+> & { segment_conditions?: string | null };
 
 export async function updateBroadcast(
   db: D1Database,
   id: string,
   updates: UpdateBroadcastInput,
+  options: { editableOnly?: boolean } = {},
 ): Promise<Broadcast | null> {
   const fields: string[] = [];
   const values: unknown[] = [];
@@ -187,12 +188,34 @@ export async function updateBroadcast(
     values.push(updates.track_links ? 1 : 0);
   }
 
+  if (updates.segment_conditions !== undefined) {
+    fields.push('segment_conditions = ?');
+    values.push(updates.segment_conditions);
+  }
+  // editableOnly: an operator edit also clears the previous attempt's delivery
+  // state. It must be one statement that only matches a still editable row: the
+  // cron may claim a reservation at any time, and clearing batch_lock_at of that
+  // claim would hide it from the stall recovery (#371).
+  if (options.editableOnly) {
+    fields.push(
+      'dedup_progress = NULL',
+      'batch_lock_at = NULL',
+      'success_count = 0',
+      'failed_account_ids = NULL',
+      'sent_at = NULL',
+      'aggregation_unit = NULL',
+      'line_request_id = NULL',
+    );
+  }
+
   if (fields.length > 0) {
     values.push(id);
-    await db
-      .prepare(`UPDATE broadcasts SET ${fields.join(', ')} WHERE id = ?`)
+    const guard = options.editableOnly ? " AND status IN ('draft', 'scheduled')" : '';
+    const result = await db
+      .prepare(`UPDATE broadcasts SET ${fields.join(', ')} WHERE id = ?${guard}`)
       .bind(...values)
       .run();
+    if (options.editableOnly && !result.meta.changes) return null;
   }
 
   return getBroadcastById(db, id);
@@ -523,6 +546,12 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
   //    When overdue retries are observed, one additional UPDATE per scheduled
   //    send invocation looks up at most 100 overdue candidates by primary key.
   //    Claim remains one UPDATE per send.
+  //    Reads grow linearly with the rows currently in 'sending' (including ones
+  //    that can never match, such as unknown-outcome sends left for the
+  //    operator): about N examined index entries per invocation, 1,444 x N per
+  //    day per deployment. Writes do not grow with N. A narrower (partial)
+  //    index would need a migration. D1 billed rows_read / rows_written and
+  //    Workers CPU are not measured.
   //    Checked by test/broadcast-recovery-cost.test.ts.
   const stillFresh = `julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_DAYS}`;
   await db

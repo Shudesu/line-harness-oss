@@ -222,6 +222,32 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
     expect(s.multicast).not.toHaveBeenCalled();
   });
 
+  it('an edit that raced the cron claim writes nothing and keeps the claim recoverable', async () => {
+    const s = setup('tag');
+    const prepare = s.db.prepare.bind(s.db);
+    // The cron claims after the edit passed its status check, right before it writes.
+    vi.spyOn(s.db, 'prepare').mockImplementation((sql) => {
+      if (sql.startsWith('UPDATE broadcasts SET title = ?')) {
+        s.sqlite.exec("UPDATE broadcasts SET status = 'sending' WHERE id = 'campaign'");
+        s.ageClaim(31);
+      }
+      return prepare(sql);
+    });
+    const app = new Hono();
+    app.route('/', broadcasts);
+    const response = await app.request('/api/broadcasts/campaign', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Renamed' }),
+    }, { DB: s.db });
+
+    expect(response.status).toBe(409);
+    expect(s.state()).toMatchObject({ status: 'sending', batch_lock_at: expect.any(String) });
+    expect(s.sqlite.prepare("SELECT title FROM broadcasts WHERE id = 'campaign'").get()).toEqual({ title: 'Campaign' });
+    await recoverStalledBroadcasts(s.db);
+    expect(s.state().status).toBe('scheduled');
+  });
+
   it('returns to draft instead of requeueing once the scheduled time is more than 2 hours old', async () => {
     const s = setup('tag');
     await s.runTerminatedInvocation();
