@@ -145,3 +145,34 @@ test('scheduled fetch records a missing account failure and continues to the nex
       ]);
   } finally { s.sqlite.close(); }
 });
+
+test('scheduled account lookup failure preserves unbound retries and still fetches bound insights', async () => {
+  const s = setup('broadcast', 'legacy');
+  try {
+    s.sqlite.exec(`INSERT INTO line_accounts(id,channel_id,name,channel_access_token,channel_secret)
+      VALUES('account-a','channel-a','A','token-a','secret');
+      INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,sent_at,line_account_id,line_request_id,aggregation_unit)
+      VALUES('send-b','Second','text','hello','tag','sent','2026-01-01T12:00:00',NULL,NULL,'shared-unit'),
+            ('send-c','Third','text','hello','all','sent','2026-01-01T12:00:00','account-a','accepted-send-c',NULL);
+      UPDATE broadcast_insights SET retry_count=2;
+      INSERT INTO broadcast_insights(id,broadcast_id,status,retry_count)
+      VALUES('insight-b','send-b','pending',2),('insight-c','send-c','pending',0)`);
+    const prepare = s.db.prepare.bind(s.db);
+    const lookup = vi.fn(() => { throw new Error('Synthetic account lookup failure'); });
+    vi.spyOn(s.db, 'prepare').mockImplementation(sql =>
+      sql === 'SELECT id FROM line_accounts LIMIT 1' ? lookup() : prepare(sql),
+    );
+    vi.resetModules();
+    const { processInsightFetch } = await import('./insight-fetcher.js');
+    await processInsightFetch(s.db, new Map(), new LineClient('token-default'));
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(s.fetchMock).toHaveBeenCalledTimes(1);
+    expect(s.fetchMock.mock.calls[0][0]).toContain('requestId=accepted-send-c');
+    expect(s.sqlite.prepare('SELECT id,status,retry_count,unique_impression FROM broadcast_insights ORDER BY id').all())
+      .toEqual([
+        { id: 'insight-a', status: 'pending', retry_count: 2, unique_impression: null },
+        { id: 'insight-b', status: 'pending', retry_count: 2, unique_impression: null },
+        { id: 'insight-c', status: 'ready', retry_count: 0, unique_impression: 30 },
+      ]);
+  } finally { s.sqlite.close(); }
+});
