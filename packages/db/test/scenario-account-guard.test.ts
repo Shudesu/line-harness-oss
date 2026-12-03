@@ -87,8 +87,8 @@ function asD1(sqlite: Database.Database): D1Database {
   } as unknown as D1Database;
 }
 
-const ACCOUNT_A = 'acct-beauty-trend-lab';
-const ACCOUNT_B = 'acct-ai-blossom';
+const ACCOUNT_A = 'acct-a';
+const ACCOUNT_B = 'acct-b';
 
 function seed(
   sqlite: Database.Database,
@@ -98,8 +98,8 @@ function seed(
   const scenarioId = 'scenario-1';
 
   for (const [id, name] of [
-    [ACCOUNT_A, 'Beauty Trend Lab'],
-    [ACCOUNT_B, 'AI BLOSSOM'],
+    [ACCOUNT_A, 'Account A'],
+    [ACCOUNT_B, 'Account B'],
   ]) {
     sqlite
       .prepare(
@@ -112,21 +112,21 @@ function seed(
   sqlite
     .prepare(
       `INSERT INTO friends (id, line_user_id, display_name, line_account_id, ref_code)
-       VALUES (?, 'U-shared-across-channels', 'はるな', ?, 'slimming')`,
+       VALUES (?, 'U-shared-across-channels', 'Test Friend', ?, 'ref-a')`,
     )
     .run(friendId, opts.friendAccount);
 
   sqlite
     .prepare(
       `INSERT INTO scenarios (id, name, trigger_type, is_active, delivery_mode, line_account_id)
-       VALUES (?, '痩身ステップ配信', 'manual', 1, 'absolute_time', ?)`,
+       VALUES (?, 'Step scenario', 'manual', 1, 'absolute_time', ?)`,
     )
     .run(scenarioId, opts.scenarioAccount);
 
   sqlite
     .prepare(
       `INSERT INTO scenario_steps (id, scenario_id, step_order, delay_minutes, message_type, message_content, offset_days, delivery_time)
-       VALUES ('step-1', ?, 1, 0, 'text', '「がんばってるのに痩せない」その理由', 1, '20:00')`,
+       VALUES ('step-1', ?, 1, 0, 'text', 'Step 1', 1, '20:00')`,
     )
     .run(scenarioId);
 
