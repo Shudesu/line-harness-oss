@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 import { computeSlots, getAvailability, type Interval } from './availability.js';
+import { getSalonAvailability } from './staff-assignment.js';
 
 const MENU_60 = { duration_minutes: 60, buffer_after_minutes: 0 };
 const MENU_60_BUF15 = { duration_minutes: 60, buffer_after_minutes: 15 };
@@ -148,8 +149,9 @@ interface StubData {
 function stubDB(data: StubData): D1Database {
   return {
     prepare(sql: string) {
+      let args: unknown[] = [];
       return {
-        bind() { return this; },
+        bind(...bound: unknown[]) { args = bound; return this; },
         async first() {
           if (sql.includes('FROM menus')) return data.menu ?? null;
           if (sql.includes('FROM google_calendar_connections')) return data.calendarConnection ?? null;
@@ -157,7 +159,8 @@ function stubDB(data: StubData): D1Database {
         },
         async all() {
           if (sql.includes('FROM staff') && sql.includes('staff_menus')) {
-            return { results: data.staff ?? [] };
+            const staff = data.staff ?? [];
+            return { results: sql.includes('s.id = ?3') ? staff.filter((r) => r.id === args[2]) : staff };
           }
           if (sql.includes('FROM staff_shifts')) {
             return { results: data.shifts ?? [] };
@@ -388,7 +391,7 @@ describe('getAvailability', () => {
   });
 });
 
-describe('getAvailability — 指名なし枠', () => {
+describe('getSalonAvailability — 指名なし枠', () => {
   const MENU = {
     duration_minutes: 60,
     buffer_after_minutes: 0,
@@ -418,7 +421,7 @@ describe('getAvailability — 指名なし枠', () => {
       ],
       bookings: [],
     });
-    const result = await getAvailability(db, { ...params, staffId: 'ANY' });
+    const result = await getSalonAvailability(db, { ...params, staffId: 'ANY' });
     expect(result.by_staff).toHaveLength(1);
     expect(result.by_staff[0].staff_id).toBe('ANY');
     // S1 (09:00-11:00): 09:00 09:30 10:00 / S2 (10:00-12:00): 10:00 10:30 11:00
@@ -445,7 +448,7 @@ describe('getAvailability — 指名なし枠', () => {
         { staff_id: 'S1', starts_at: '2026-05-09T00:00:00.000Z', block_ends_at: '2026-05-09T01:00:00.000Z' },
       ],
     });
-    const result = await getAvailability(db, { ...params, staffId: 'ANY' });
+    const result = await getSalonAvailability(db, { ...params, staffId: 'ANY' });
     expect(result.by_staff[0].slots.map((s) => s.start)).toEqual(['09:00', '09:30', '10:00']);
   });
 
@@ -459,7 +462,7 @@ describe('getAvailability — 指名なし枠', () => {
       shifts: [{ staff_id: 'S1', work_date: '2026-05-09', start_time: '10:00', end_time: '12:00' }],
       bookings: [],
     });
-    const result = await getAvailability(db, { ...params, staffId: 'ANY' });
+    const result = await getSalonAvailability(db, { ...params, staffId: 'ANY' });
     expect(result.by_staff[0].has_working_hours).toBe(true);
     expect(result.by_staff[0].slots.length).toBe(3);
   });
@@ -478,7 +481,7 @@ describe('getAvailability — 指名なし枠', () => {
       ],
       bookings: [],
     });
-    const result = await getAvailability(db, { ...params, staffId: 'S2' });
+    const result = await getSalonAvailability(db, { ...params, staffId: 'S2' });
     expect(result.by_staff).toHaveLength(1);
     expect(result.by_staff[0].staff_id).toBe('S2');
     expect(result.by_staff[0].slots.map((s) => s.start)).toEqual(['14:00', '14:30', '15:00']);

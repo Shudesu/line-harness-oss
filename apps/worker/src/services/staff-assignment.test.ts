@@ -59,11 +59,21 @@ describe('countBookingsByStaffForDate', () => {
     expect(called).toBe(false);
   });
 
+  test('JST の 1 日を UTC の範囲にして数える', async () => {
+    let bound: unknown[] = [];
+    const db = {
+      prepare: () => ({
+        bind(...args: unknown[]) { bound = args; return this; },
+        async all() { return { results: [] }; },
+      }),
+    } as unknown as D1Database;
+    await countBookingsByStaffForDate(db, ['s1'], '2026-05-09');
+    expect(bound).toEqual(['s1', '2026-05-08T15:00:00.000Z', '2026-05-09T15:00:00.000Z']);
+  });
+
   test('枠を占有しないステータスは数えない', async () => {
     let sql = '';
     await countBookingsByStaffForDate(stubDB([], (s) => { sql = s; }), ['s1'], '2026-05-09');
     expect(sql).toContain("status IN ('requested','confirmed')");
-    // JST 日付で比較していること（starts_at は UTC 保存）
-    expect(sql).toContain("+9 hours");
   });
 });
