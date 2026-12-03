@@ -35,9 +35,9 @@ const isText = (value: unknown, max: number): value is string =>
 const isInteger = (value: unknown, min: number): boolean =>
   Number.isInteger(value) && (value as number) >= min;
 
-/** Parse a URL, standing in a placeholder for template variables expanded at send time. */
+/** Parse a URL, standing in a placeholder for the template variable expanded at send time. */
 function parseUrl(value: string): URL | null {
-  const sample = value.replace(/\{\{\s*(name|liff_id)\s*\}\}/g, 'x');
+  const sample = value.replace(/\{\{\s*liff_id\s*\}\}/g, 'x');
   if (/\s/.test(sample)) return null;
   try { return new URL(sample); } catch { return null; }
 }
@@ -73,9 +73,12 @@ export function validateImagemapContent(value: Record<string, unknown>, broadcas
   if (size?.width !== 1040 || !isInteger(size.height, 1)) {
     return 'imagemapのbaseSizeはwidthを1040、heightを正の整数で指定してください';
   }
-  // The broadcast's altText takes precedence over the payload's when sending.
+  // Per-recipient values could push a field over LINE's limits mid-delivery, so
+  // imagemaps are the same for every recipient.
+  if (/\{\{\s*name\s*\}\}/.test(JSON.stringify(value))) return 'imagemapでは{{name}}を使えません';
+  // Same precedence as the sender: broadcast altText, payload altText, then a default.
   const sentAltText = broadcastAltText || altText;
-  if (sentAltText !== undefined && !isText(sentAltText, 1500)) return 'imagemapのaltTextは1500文字以内で指定してください';
+  if (sentAltText && !isText(sentAltText, 1500)) return 'imagemapのaltTextは1500文字以内で指定してください';
   if ('video' in value) return 'imagemapの動画には対応していません';
   if (!Array.isArray(actions) || actions.length < 1 || actions.length > 50 || !actions.every(action => isImagemapAction(action, { width: 1040, height: size.height as number }))) {
     return 'imagemapのactionsは正しい形式で1〜50件指定してください';

@@ -1,4 +1,4 @@
-import { isImagemapContent, parseMessageGroup, packMessageItems, validateImagemapContent } from '@line-crm/shared';
+import { parseMessageGroup, packMessageItems } from '@line-crm/shared';
 // Broadcast template variables are expanded by L Harness before calling
 // the Messaging API. LINE's official textV2.substitution supports mentions
 // and LINE emoji only; it does not provide arbitrary recipient-name strings.
@@ -51,18 +51,10 @@ function renderJsonValue(value: unknown, context: BroadcastRenderContext): unkno
   return value;
 }
 
-function isImagemapJson(content: string): boolean {
-  try {
-    return isImagemapContent(JSON.parse(content));
-  } catch {
-    return false;
-  }
-}
-
 /**
- * Flex and imagemap content is JSON. Replacing raw bytes would break the JSON when a LINE
+ * Flex content is JSON. Replacing raw bytes would break the JSON when a LINE
  * display name contains a quote, backslash, or newline, so render parsed string
- * values and serialize them again. Other content remains unchanged except for
+ * values and serialize them again. Text content remains unchanged except for
  * the requested variables.
  */
 export function renderBroadcastMessageContent(
@@ -72,18 +64,9 @@ export function renderBroadcastMessageContent(
 ): string {
   const group = parseMessageGroup(content);
   if (group) return packMessageItems(group.map(item => ({ ...item, messageContent: renderBroadcastMessageContent(item.messageType, item.messageContent, context) }))).messageContent;
-  if (messageType !== 'flex' && !(messageType === 'image' && isImagemapJson(content))) {
-    return renderMessageContent(content, context);
-  }
+  if (messageType !== 'flex') return renderMessageContent(content, context);
   const parsed = JSON.parse(content) as unknown;
-  const rendered = renderJsonValue(parsed, context);
-  const result = JSON.stringify(rendered);
-  // Expansion can push a field over LINE's limits; fail here, before the push.
-  if (messageType === 'image' && result !== JSON.stringify(parsed)) {
-    const error = validateImagemapContent(rendered as Record<string, unknown>);
-    if (error) throw new Error(error);
-  }
-  return result;
+  return JSON.stringify(renderJsonValue(parsed, context));
 }
 
 export function assertNoUnresolvedBroadcastVariables(content: string): void {

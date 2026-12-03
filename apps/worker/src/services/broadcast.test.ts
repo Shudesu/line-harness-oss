@@ -157,9 +157,13 @@ describe('imagemap の保存時チェック', () => {
   });
 
   test('tel / line / テンプレート変数の linkUri は受け付ける', () => {
-    for (const linkUri of ['tel:0312345678', 'line://nv/chat', 'https://liff.line.me/{{ liff_id }}?n={{name}}']) {
+    for (const linkUri of ['tel:0312345678', 'line://nv/chat', 'https://liff.line.me/{{ liff_id }}']) {
       expect(validate({ ...imagemap, actions: [{ ...action, linkUri }] })).toBeNull();
     }
+  });
+
+  test('空の altText は既定値で送るので受け付ける', () => {
+    expect(validate({ ...imagemap, altText: '' })).toBeNull();
   });
 
   test('送信に使う broadcast 側の altText を確かめる', () => {
@@ -185,27 +189,18 @@ describe('imagemap の保存時チェック', () => {
 });
 
 describe('imagemap の変数置換', () => {
-  test('引用符や改行を含む表示名でも JSON が壊れない', () => {
-    const content = JSON.stringify({
-      ...imagemap,
-      altText: '{{name}}さんへ',
-      actions: [{ ...action, linkUri: 'https://liff.line.me/{{liff_id}}' }],
-    });
-    const rendered = renderBroadcastMessageContent('image', content, { displayName: 'A "B"\nC', liffId: '123-abc' });
-    expect(buildMessage('image', rendered)).toMatchObject({
-      type: 'imagemap',
-      altText: 'A "B"\nCさんへ',
-      actions: [{ linkUri: 'https://liff.line.me/123-abc' }],
-    });
+  test('受信者ごとに変わる {{name}} は保存時に拒否する', () => {
+    expect(validate({ ...imagemap, altText: '{{ name }}さんへ' })).not.toBeNull();
+    expect(validate({ ...imagemap, actions: [{ type: 'message', text: '{{name}}', area: action.area }] })).not.toBeNull();
   });
 
-  test('置換で上限を超える imagemap は送信前に失敗する', () => {
-    const content = JSON.stringify({
-      ...imagemap,
-      actions: [{ type: 'message', text: 'a'.repeat(392) + '{{name}}', area: action.area }],
+  test('{{liff_id}} は置換して送れる', () => {
+    const content = JSON.stringify({ ...imagemap, actions: [{ ...action, linkUri: 'https://liff.line.me/{{liff_id}}' }] });
+    const rendered = renderBroadcastMessageContent('image', content, { liffId: '123-abc' });
+    expect(buildMessage('image', rendered)).toMatchObject({
+      type: 'imagemap',
+      actions: [{ linkUri: 'https://liff.line.me/123-abc' }],
     });
-    expect(validate(JSON.parse(content))).toBeNull();
-    expect(() => renderBroadcastMessageContent('image', content, { displayName: 'a'.repeat(9) })).toThrow();
   });
 
   test('表示名の $& はそのまま差し込む', () => {
