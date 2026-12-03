@@ -74,7 +74,17 @@
     "067_mileage_keyword_auto_reply.sql",
     "068_media_inquiries.sql",
     "069_rich_menu_selected.sql",
-    "070_admin_sso_jti.sql"
+    "070_admin_sso_jti.sql",
+    "071_quota_alerts.sql",
+    "072_broadcast_last_error.sql",
+    "072_health_logs_composite_index.sql",
+    "073_x_line_first_gates.sql",
+    "074_security_hardening.sql",
+    "075_ig_link_token_uses.sql",
+    "076_api_idempotency_keys.sql",
+    "077_api_line_sends.sql",
+    "078_friend_scheduled_messages.sql",
+    "079_admin_security_keys_passkeys.sql"
   ],
-  "migrationCount": 75
+  "migrationCount": 85
 }

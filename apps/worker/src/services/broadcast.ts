@@ -1,3 +1,7 @@
+import { buildMessages } from './message-group.js';
+import { countSegmentAudience, savedSegmentAudience } from './saved-segment.js';
+import { BroadcastDeliveryError, BROADCAST_RECORDING_ERROR, broadcastDeliveryFailure, isDefiniteLineRejection } from './broadcast-delivery-error.js';
+import { BroadcastSenderError, resolveBroadcastSender } from './broadcast-sender.js';
 import { extractFlexAltText } from '../utils/flex-alt-text.js';
 import {
   getBroadcastById,
@@ -9,6 +13,7 @@ import {
   jstNow,
   updateBroadcastLineRequestId,
   createBroadcastInsight,
+  setBroadcastLastError,
 } from '@line-crm/db';
 import type { Broadcast } from '@line-crm/db';
 import type { LineClient } from '@line-crm/line-sdk';
@@ -31,8 +36,145 @@ import {
   type QuotaEnv,
 } from './quota.js';
 
+import {
+  allTargetGuardAudience,
+  getLinePlanQuotaShortfall,
+  isLineMonthlyLimit429,
+  LinePlanQuotaError,
+  notifyQuotaAlert,
+  readPlanQuotaSnapshot,
+} from './quota-alert.js';
+
 const MULTICAST_BATCH_SIZE = 500;
 const PERSONALIZED_PUSH_BATCH_SIZE = 10;
+
+/**
+ * LINE プラン月間クォータの送信前ガード (2026-09-01 事故対応)。
+ * 不足が確定したら broadcasts.last_error に理由を記録し、オペレーターへ通知した
+ * 上で LinePlanQuotaError を投げる。足りていれば何もしない。
+ * クォータ確認 API の失敗は fail-open (getLinePlanQuotaShortfall 内) — 送信は
+ * 止めない。audience は lazy 関数でも渡せる (上限なしプランなら COUNT が走らない)。
+ */
+async function assertLinePlanQuota(
+  db: D1Database,
+  lineClient: LineClient,
+  broadcast: Broadcast,
+  audience: number | (() => Promise<number>),
+): Promise<void> {
+  const shortfall = await getLinePlanQuotaShortfall(lineClient, audience);
+  if (!shortfall) return;
+
+  const accountId = broadcast.line_account_id ?? null;
+  let accountName: string | null = null;
+  if (accountId) {
+    try {
+      const { getLineAccountById } = await import('@line-crm/db');
+      accountName = (await getLineAccountById(db, accountId))?.name ?? null;
+    } catch {
+      // 名前解決は通知の見栄えのためだけ。失敗しても ID 表記で続行する。
+    }
+  }
+
+  const reason =
+    `LINEプラン月間クォータ不足のため送信を中止: ` +
+    `残り${shortfall.remaining}通 < 配信対象${shortfall.audience}人 ` +
+    `(上限${shortfall.limit}通・消費${shortfall.consumption}通)`;
+  await setBroadcastLastError(db, broadcast.id, reason);
+  // 単一アカウント運用 (line_account_id NULL) は通知キーとして 'default' を使う
+  // (env トークンの既定アカウントに相当)。pre-send 通知は dedup されないので、
+  // ban-monitor 側の実 ID キーと分かれていても通知が消えることはない。
+  await notifyQuotaAlert(db, {
+    lineAccountId: accountId ?? 'default',
+    accountName,
+    shortfall,
+    source: 'pre-send',
+    broadcastId: broadcast.id,
+    broadcastTitle: broadcast.title,
+  });
+  throw new LinePlanQuotaError(shortfall);
+}
+
+/**
+ * queue 経路用の送信前ガード。throw するとロック (batch_offset=-1) が残って
+ * recover 待ちになるため、不足時は draft へ戻して true を返す (理由は
+ * last_error + 通知に記録済み。draft なので次 tick 以降は拾われない)。
+ */
+async function revertQueuedBroadcastOnQuotaShortfall(
+  db: D1Database,
+  lineClient: LineClient,
+  broadcast: Broadcast,
+  audience: number | (() => Promise<number>),
+): Promise<boolean> {
+  try {
+    await assertLinePlanQuota(db, lineClient, broadcast, audience);
+    return false;
+  } catch (err) {
+    if (!(err instanceof LinePlanQuotaError)) throw err;
+    await db.prepare(
+      `UPDATE broadcasts SET status = 'draft', batch_offset = 0, batch_lock_at = NULL WHERE id = ?`,
+    ).bind(broadcast.id).run();
+    return true;
+  }
+}
+
+/**
+ * ガード通過後に LINE 本体がクォータ超過 429 を返したときの記録 + 通知。
+ * ここに来るのは送信前ガードが fail-open した (quota API の一時失敗) か、
+ * audience を過小見積もりしたケース — 記録しないと「配信が silent に draft へ
+ * 落ちた」という 2026-09-01 事故の形が内部経路で再演される (プロキシ経路には
+ * line-proxy.ts に同種の網がある)。best-effort: この関数の失敗が本来のエラー
+ * 処理 (draft 戻し) を壊さないよう例外はすべて握りつぶす。
+ */
+async function recordInternalUpstreamQuota429(
+  db: D1Database,
+  lineClient: LineClient,
+  broadcast: Broadcast,
+  outcome: { kind: 'reverted' } | { kind: 'partial'; successCount: number; totalCount: number },
+): Promise<void> {
+  try {
+    let snapshot: Awaited<ReturnType<typeof readPlanQuotaSnapshot>> = null;
+    try {
+      snapshot = await readPlanQuotaSnapshot(lineClient);
+    } catch {
+      // 残量詳細が取れなくても「超過した」事実は通知する (limit=0 の合成 shortfall)
+    }
+    // audience=0 は「対象人数は算出していない」印 (notifyQuotaAlert が人数の節を省く)。
+    const shortfall = snapshot
+      ? { ...snapshot, audience: 0 }
+      : { limit: 0, consumption: 0, remaining: 0, audience: 0 };
+
+    const accountId = broadcast.line_account_id ?? null;
+    let accountName: string | null = null;
+    if (accountId) {
+      try {
+        const { getLineAccountById } = await import('@line-crm/db');
+        accountName = (await getLineAccountById(db, accountId))?.name ?? null;
+      } catch {
+        // 名前解決は見栄えのためだけ。失敗しても ID 表記で続行する。
+      }
+    }
+
+    const quotaNote = snapshot ? ` (残り${snapshot.remaining}通 / 上限${snapshot.limit}通)` : '';
+    await setBroadcastLastError(
+      db,
+      broadcast.id,
+      outcome.kind === 'reverted'
+        ? `LINEがクォータ超過 (429) で送信を拒否したため下書きに戻しました${quotaNote}`
+        : `LINEがクォータ超過 (429) を返したため残りのバッチを中止しました` +
+            ` (送信済み${outcome.successCount}/${outcome.totalCount}人)${quotaNote}`,
+    );
+    await notifyQuotaAlert(db, {
+      lineAccountId: accountId ?? 'default',
+      accountName,
+      shortfall,
+      source: 'upstream-429',
+      broadcastId: broadcast.id,
+      broadcastTitle: broadcast.title,
+    });
+  } catch (err) {
+    console.error(`upstream 429 の記録に失敗 (broadcast ${broadcast.id}):`, err);
+  }
+}
 
 export async function processBroadcastSend(
   db: D1Database,
@@ -40,19 +182,37 @@ export async function processBroadcastSend(
   broadcastId: string,
   workerUrl?: string,
 ): Promise<Broadcast> {
-  // Mark as sending
-  await updateBroadcastStatus(db, broadcastId, 'sending');
-
   const broadcast = await getBroadcastById(db, broadcastId);
   if (!broadcast) {
     throw new Error(`Broadcast ${broadcastId} not found`);
   }
+
+  lineClient = await resolveBroadcastSender(db, broadcast, lineClient);
+  await updateBroadcastStatus(db, broadcastId, 'sending');
 
   const unsupportedVariables = getUnsupportedBroadcastVariables(broadcast.message_content);
   if (unsupportedVariables.length > 0) {
     throw new Error(
       `Unsupported broadcast variables: ${unsupportedVariables.map((v) => `{{${v}}}`).join(', ')}`,
     );
+  }
+
+  // Saved segment conditions (include/exclude tags etc.) always go through the
+  // resumable segment queue so the executor delivers only to the matching
+  // audience. Must run before the personalized/target branches, which would
+  // otherwise overwrite segment_conditions with the plain target marker.
+  const segmentAudience = savedSegmentAudience(broadcast);
+  if (segmentAudience) {
+    const { total, missingName } = await countSegmentAudience(db, broadcast, segmentAudience);
+    if (hasRecipientVariables(broadcast.message_content) && missingName > 0) {
+      throw new Error(`Cannot personalize broadcast: ${missingName} recipient(s) have no display name`);
+    }
+    await db.prepare(
+      `UPDATE broadcasts
+          SET status = 'sending', batch_offset = 0, total_count = ?, segment_conditions = ?
+        WHERE id = ?`,
+    ).bind(total, JSON.stringify(segmentAudience), broadcast.id).run();
+    return (await getBroadcastById(db, broadcastId))!;
   }
 
   // A recipient variable cannot be delivered through LINE broadcast or
@@ -67,6 +227,8 @@ export async function processBroadcastSend(
     if (accountId) {
       where.push('f.line_account_id = ?');
       binds.push(accountId);
+    } else {
+      where.push('f.line_account_id IS NULL');
     }
     if (broadcast.target_type === 'tag') {
       if (!broadcast.target_tag_id) throw new Error('target_tag_id is required for personalized tag broadcast');
@@ -145,9 +307,15 @@ export async function processBroadcastSend(
   }
   assertNoUnresolvedBroadcastVariables(finalContent);
   const altText = (broadcast as unknown as Record<string, unknown>).alt_text as string | undefined;
-  const message = buildMessage(finalType, finalContent, altText || undefined);
+  const message = buildMessages(finalType, finalContent, buildMessage, altText || undefined);
   let totalCount = 0;
   let successCount = 0;
+  let attempted = false;
+  let accepted = false;
+  let lastError: string | null = null;
+  // tag 経路のバッチ送信中に LINE の月間クォータ超過 429 に当たった印。
+  // partial 確定 (status='sent') 後に理由の記録と通知を行う。
+  let hitUpstreamQuota429 = false;
 
   try {
     if (broadcast.target_type === 'all') {
@@ -172,6 +340,9 @@ export async function processBroadcastSend(
         : await db
             .prepare('SELECT COUNT(*) as count FROM friends WHERE is_following = 1')
             .first<{ count: number }>();
+      // 送信前クォータガード: 残量が全員配信1回分に満たなければ中止する。
+      // throw → 下の catch が draft へ戻す (last_error に理由記録済み)。
+      await assertLinePlanQuota(db, lineClient, broadcast, allTargetGuardAudience(db, broadcastAccountId));
       // Use LINE broadcast API (sends to all followers)
       const retryKey = await createBroadcastRetryKey(
         broadcast.id,
@@ -179,18 +350,25 @@ export async function processBroadcastSend(
         finalType,
         finalContent,
       );
-      const { requestId } = await lineClient.broadcast([message], retryKey);
-      await updateBroadcastLineRequestId(db, broadcast.id, requestId, null);
       totalCount = followerRow?.count ?? 0;
+      attempted = true;
+      const { requestId } = await lineClient.broadcast(message, retryKey);
+      accepted = true;
       successCount = totalCount;
+      await updateBroadcastLineRequestId(db, broadcast.id, requestId, null);
     } else if (broadcast.target_type === 'tag') {
       if (!broadcast.target_tag_id) {
         throw new Error('target_tag_id is required for tag-targeted broadcasts');
       }
 
-      const friends = await getFriendsByTag(db, broadcast.target_tag_id);
-      const followingFriends = friends.filter((f) => f.is_following);
+      const friends = await getFriendsByTag(db, broadcast.target_tag_id, broadcast.line_account_id);
+      const followingFriends = friends.filter((f) => f.is_following && (broadcast.line_account_id != null || f.line_account_id == null));
       totalCount = followingFriends.length;
+
+      // 送信前クォータガード (all と同じ)。バッチ途中でのクォータ切れによる
+      // 部分送信をここで未然に防ぐ (タグ対象は followingFriends が実母数なので
+      // そのまま渡す)。
+      await assertLinePlanQuota(db, lineClient, broadcast, totalCount);
 
       // Send in batches with stealth delays to mimic human patterns
       const now = jstNow();
@@ -209,10 +387,11 @@ export async function processBroadcastSend(
 
         // Stealth: add slight variation to text messages
         let batchMessage = message;
-        if (message.type === 'text' && totalBatches > 1) {
-          batchMessage = { ...message, text: addMessageVariation(message.text, batchIndex) };
+        if (totalBatches > 1) {
+          batchMessage = message.map(item => item.type === 'text' ? { ...item, text: addMessageVariation(item.text, batchIndex) } : item);
         }
 
+        let batchAccepted = false;
         try {
           const retryKey = await createBroadcastRetryKey(
             broadcast.id,
@@ -220,7 +399,10 @@ export async function processBroadcastSend(
             ...batch.map((f) => f.id),
             JSON.stringify(batchMessage),
           );
-          await lineClient.multicast(lineUserIds, [batchMessage], [unit], retryKey);
+          attempted = true;
+          await lineClient.multicast(lineUserIds, batchMessage, [unit], retryKey);
+          batchAccepted = true;
+          accepted = true;
           successCount += batch.length;
 
           // Log only successfully sent messages (batch insert for performance)
@@ -235,8 +417,22 @@ export async function processBroadcastSend(
           );
           await db.batch(logStmts);
         } catch (err) {
-          console.error(`Multicast batch ${i / MULTICAST_BATCH_SIZE} failed:`, err);
-          // Continue with next batch; failed batch is not logged
+          // LINE 由来の月間クォータ超過はバッチ個別の一過性エラーではない —
+          // 残りのバッチも全て 429 になるので続行せず中止し、通知して残りを
+          // 諦める (status は 'sent' のまま partial として確定。draft へ戻すと
+          // リトライで送信済みバッチの友だちに重複配信される)。理由は
+          // updateBroadcastStatus('sent') が last_error を clear した後に書く。
+          if (isLineMonthlyLimit429(err)) {
+            console.error(
+              `Multicast aborted at batch ${i / MULTICAST_BATCH_SIZE}: LINE monthly quota exceeded`,
+            );
+            hitUpstreamQuota429 = true;
+            lastError = 'LINEの月間配信上限に達したため、残りの配信を停止しました。';
+            break;
+          }
+          console.error(`Multicast batch ${i / MULTICAST_BATCH_SIZE} failed:`, broadcastDeliveryFailure(err));
+          lastError = batchAccepted ? BROADCAST_RECORDING_ERROR : broadcastDeliveryFailure(err);
+          break; // Do not hide a failed batch behind later successful batches.
         }
       }
       await updateBroadcastLineRequestId(db, broadcast.id, null, unit);
@@ -244,13 +440,41 @@ export async function processBroadcastSend(
     // multi-account-dedup はこの関数の冒頭で queue に委譲済み (ここには到達しない)。
 
     await createBroadcastInsight(db, broadcast.id);
-    await updateBroadcastStatus(db, broadcastId, 'sent', { totalCount, successCount });
+    await updateBroadcastStatus(db, broadcastId, 'sent', { totalCount, successCount, lastError });
+    // 'sent' 遷移が last_error を clear するので、クォータ 429 の記録はその後に書く。
+    if (hitUpstreamQuota429) {
+      await recordInternalUpstreamQuota429(db, lineClient, broadcast, {
+        kind: 'partial',
+        successCount,
+        totalCount,
+      });
+    }
   } catch (err) {
-    // On failure, reset to draft so it can be retried
+    // ガードを通過した後に LINE 本体がクォータ超過 429 を返したケース
+    // ('all' の broadcast API 等)。silent に draft へ落とすと 2026-09-01 事故の
+    // 再演になるため、理由の記録と通知を済ませてから戻す。
+    if (isLineMonthlyLimit429(err)) {
+      await recordInternalUpstreamQuota429(db, lineClient, broadcast, { kind: 'reverted' });
+    }
+    if (attempted) {
+      // A provider acceptance followed by a D1/insight failure must never put
+      // this campaign back into the sendable draft/scheduled state. A timeout
+      // is also not evidence that LINE rejected the request.
+      const needsReview = accepted || !isDefiniteLineRejection(err);
+      const reason = accepted ? BROADCAST_RECORDING_ERROR : broadcastDeliveryFailure(err);
+      try {
+        await updateBroadcastStatus(db, broadcastId, needsReview ? 'sent' : 'draft', {
+          totalCount, successCount,
+          ...(isLineMonthlyLimit429(err) ? {} : { lastError: reason }),
+        });
+      } catch { /* Caller must not undo the send claim even if D1 is unavailable. */ }
+      throw new BroadcastDeliveryError(reason);
+    }
     await updateBroadcastStatus(db, broadcastId, 'draft');
     throw err;
   }
 
+  if (lastError) throw new BroadcastDeliveryError(lastError);
   return (await getBroadcastById(db, broadcastId))!;
 }
 
@@ -305,6 +529,7 @@ export async function processScheduledBroadcasts(
       }
     }
     try {
+      await resolveBroadcastSender(db, broadcast, lineClient);
       // Optimistic lock: claim this broadcast (scheduled → sending)
       const lockResult = await db
         .prepare(`UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'scheduled'`)
@@ -312,21 +537,10 @@ export async function processScheduledBroadcasts(
         .run();
       if (!lockResult.meta.changes || lockResult.meta.changes === 0) continue;
 
-      // Resolve correct lineClient for this broadcast's account
-      let deliveryClient = lineClient;
-      const accountId = (broadcast as unknown as Record<string, unknown>).line_account_id as string | null;
-      if (accountId) {
-        const { getLineAccountById } = await import('@line-crm/db');
-        const account = await getLineAccountById(db, accountId);
-        if (account) {
-          const { LineClient: LC } = await import('@line-crm/line-sdk');
-          deliveryClient = new LC(account.channel_access_token);
-        }
-      }
-
-      await processBroadcastSend(db, deliveryClient, broadcast.id, workerUrl);
+      await processBroadcastSend(db, lineClient, broadcast.id, workerUrl);
     } catch (err) {
       console.error(`Failed to send scheduled broadcast ${broadcast.id}:`, err);
+      if (err instanceof BroadcastDeliveryError) continue;
       // Reset to scheduled so it can be retried next cron
       try {
         await db.prepare(`UPDATE broadcasts SET status = 'scheduled' WHERE id = ? AND status = 'sending'`)
@@ -354,19 +568,14 @@ export async function processQueuedBroadcasts(
   // stopped per batch inside the executor.
   const queued = await getQueuedBroadcasts(db);
   for (const broadcast of queued) {
-    // アカウント別のlineClientを解決
-    const accountId = (broadcast as unknown as Record<string, unknown>).line_account_id as string | null;
-    let client = lineClient;
-    if (accountId) {
-      const { getLineAccountById } = await import('@line-crm/db');
-      const account = await getLineAccountById(db, accountId);
-      if (account) client = new (await import('@line-crm/line-sdk')).LineClient(account.channel_access_token);
-    }
-
     try {
+      const client = await resolveBroadcastSender(db, broadcast, lineClient);
       await processQueuedBroadcastBatches(db, client, broadcast, workerUrl, quotaEnv);
     } catch (err) {
       console.error(`Failed to process queued broadcast ${broadcast.id}:`, err);
+      if (!(err instanceof BroadcastSenderError)) {
+        try { await setBroadcastLastError(db, broadcast.id, '配信処理を継続できませんでした。配信状況を確認してください。'); } catch { /* best effort */ }
+      }
     }
   }
 }
@@ -454,7 +663,7 @@ async function processQueuedBroadcastBatches(
     finalContent = renderBroadcastMessageContent(finalType, finalContent, { liffId });
   }
   const altText = raw.alt_text as string | undefined;
-  const message = buildMessage(finalType, finalContent, altText || undefined);
+  const message = buildMessages(finalType, finalContent, buildMessage, altText || undefined);
 
   // multi-account-dedup: delegate to processMultiAccountDedupBroadcast.
   // dedup ループは内部で per-account に {{liff_id}} 置換 + buildMessage する。
@@ -481,6 +690,11 @@ async function processQueuedBroadcastBatches(
       totalCount: result.totalCount,
       successCount: result.successCount,
     });
+    // 'sent' 遷移は last_error を clear するので、クォータ不足による一部アカウント
+    // スキップの理由はその後に書き戻す (部分完了の caveat として UI に残す)。
+    if (result.quotaSkippedSummary) {
+      await setBroadcastLastError(db, broadcast.id, result.quotaSkippedSummary);
+    }
     return;
   }
 
@@ -492,11 +706,15 @@ async function processQueuedBroadcastBatches(
     const condition = JSON.parse(segmentConditionsStr);
     const { sql, bindings } = buildSegmentQuery(condition);
     // アカウントフィルタを追加（line_account_idで絞り込み）
-    let accountSql = sql;
+    let accountSql = broadcast.target_type === 'tag'
+      ? sql.replace('WHERE', 'WHERE f.is_following = 1 AND')
+      : sql;
     const accountBindings = [...bindings];
     if (accountId) {
-      accountSql = sql.replace('WHERE', 'WHERE f.line_account_id = ? AND');
+      accountSql = accountSql.replace('WHERE', 'WHERE f.line_account_id = ? AND');
       accountBindings.unshift(accountId);
+    } else {
+      accountSql = accountSql.replace('WHERE', 'WHERE f.line_account_id IS NULL AND');
     }
     const result = await db.prepare(accountSql).bind(...accountBindings).all<{
       id: string;
@@ -506,8 +724,8 @@ async function processQueuedBroadcastBatches(
     friends = result.results ?? [];
   } else if (broadcast.target_tag_id) {
     const { getFriendsByTag } = await import('@line-crm/db');
-    const tagFriends = await getFriendsByTag(db, broadcast.target_tag_id);
-    friends = tagFriends.filter(f => f.is_following).map(f => ({
+    const tagFriends = await getFriendsByTag(db, broadcast.target_tag_id, broadcast.line_account_id);
+    friends = tagFriends.filter(f => f.is_following && (broadcast.line_account_id != null || f.line_account_id == null)).map(f => ({
       id: f.id,
       line_user_id: f.line_user_id,
       display_name: f.display_name,
@@ -529,13 +747,19 @@ async function processQueuedBroadcastBatches(
           .prepare('SELECT COUNT(*) as count FROM friends WHERE is_following = 1')
           .first<{ count: number }>();
     const followerCount = followerRow?.count ?? 0;
+    // 送信前クォータガード (queue 経路は draft 戻しで中止)。
+    if (await revertQueuedBroadcastOnQuotaShortfall(
+      db, lineClient, broadcast, allTargetGuardAudience(db, accountId),
+    )) {
+      return;
+    }
     const retryKey = await createBroadcastRetryKey(
       broadcast.id,
       'queued-broadcast',
       finalType,
       finalContent,
     );
-    const { requestId } = await lineClient.broadcast([message], retryKey);
+    const { requestId } = await lineClient.broadcast(message, retryKey);
     await updateBroadcastLineRequestId(db, broadcast.id, requestId, null);
     await createBroadcastInsight(db, broadcast.id);
     await updateBroadcastStatus(db, broadcast.id, 'sent', { totalCount: followerCount, successCount: followerCount });
@@ -546,8 +770,15 @@ async function processQueuedBroadcastBatches(
   if (batchOffset === 0) {
     await db.prepare('UPDATE broadcasts SET total_count = ? WHERE id = ?')
       .bind(friends.length, broadcast.id).run();
+
+    // 送信前クォータガード (fresh 開始時のみ — まだ1通も送っていないので draft へ
+    // 戻して安全に中止できる。resume 中の row は既存のバッチ単位失敗処理に任せる)。
+    if (await revertQueuedBroadcastOnQuotaShortfall(db, lineClient, broadcast, friends.length)) {
+      return;
+    }
   }
 
+  let recordingError = broadcast.last_error?.includes(BROADCAST_RECORDING_ERROR) ? BROADCAST_RECORDING_ERROR : null;
   const now = jstNow();
   const unit = `bcast_${broadcast.id.slice(0, 8).replace(/[^a-zA-Z0-9_]/g, '_')}`;
   let currentOffset = batchOffset;
@@ -597,12 +828,13 @@ async function processQueuedBroadcastBatches(
           continue;
         }
 
+        let recipientAccepted = false;
         try {
           const renderedContent = renderBroadcastMessageContent(finalType, finalContent, {
             displayName: friend.display_name,
           });
           assertNoUnresolvedBroadcastVariables(renderedContent);
-          const personalizedMessage = buildMessage(finalType, renderedContent, altText || undefined);
+          const personalizedMessage = buildMessages(finalType, renderedContent, buildMessage, altText || undefined);
           const retryKey = await createBroadcastRetryKey(
             broadcast.id,
             'personalized-push',
@@ -610,7 +842,8 @@ async function processQueuedBroadcastBatches(
             finalType,
             renderedContent,
           );
-          await lineClient.pushMessage(friend.line_user_id, [personalizedMessage], retryKey, [unit]);
+          await lineClient.pushMessage(friend.line_user_id, personalizedMessage, retryKey, [unit]);
+          recipientAccepted = true;
 
           await db.prepare(
             `INSERT INTO messages_log
@@ -627,7 +860,10 @@ async function processQueuedBroadcastBatches(
           ).run();
           currentOffset++;
         } catch (err) {
-          console.error(`Personalized broadcast recipient ${friend.id} failed:`, err);
+          if (recipientAccepted) recordingError = BROADCAST_RECORDING_ERROR;
+          const reason = recipientAccepted ? BROADCAST_RECORDING_ERROR : broadcastDeliveryFailure(err);
+          console.error(`Personalized broadcast recipient ${friend.id} failed:`, reason);
+          await setBroadcastLastError(db, broadcast.id, [recordingError, recipientAccepted ? null : reason].filter(Boolean).join('\n'));
           await db.prepare(
             `UPDATE broadcasts
                 SET batch_offset = ?, batch_lock_at = NULL,
@@ -664,8 +900,8 @@ async function processQueuedBroadcastBatches(
 
     // テキストメッセージのバリエーション
     let batchMessage = message;
-    if (message.type === 'text' && totalBatches > 1) {
-      batchMessage = { ...message, text: addMessageVariation((message as { text: string }).text, batchIndex) };
+    if (totalBatches > 1) {
+      batchMessage = message.map(item => item.type === 'text' ? { ...item, text: addMessageVariation(item.text, batchIndex) } : item);
     }
 
     try {
@@ -675,9 +911,10 @@ async function processQueuedBroadcastBatches(
         ...batch.map((f) => f.id),
         JSON.stringify(batchMessage),
       );
-      await lineClient.multicast(lineUserIds, [batchMessage], [unit], retryKey);
+      await lineClient.multicast(lineUserIds, batchMessage, [unit], retryKey);
     } catch (err) {
-      console.error(`Queued broadcast batch ${batchIndex} send failed:`, err);
+      console.error(`Queued broadcast batch ${batchIndex} send failed:`, broadcastDeliveryFailure(err));
+      await setBroadcastLastError(db, broadcast.id, [recordingError, broadcastDeliveryFailure(err)].filter(Boolean).join("\n"));
       // 送信失敗: ロック解除 + offsetを保存して次のCronで再開
       await updateBroadcastBatchProgress(db, broadcast.id, currentOffset, 0);
       return; // batch_offset が currentOffset に戻り、次の cron で再開可能
@@ -697,6 +934,8 @@ async function processQueuedBroadcastBatches(
       await db.batch(stmts);
     } catch (logErr) {
       console.error(`Queued broadcast batch ${batchIndex} log failed (messages already sent):`, logErr);
+      recordingError = BROADCAST_RECORDING_ERROR;
+      try { await setBroadcastLastError(db, broadcast.id, recordingError); } catch { /* Persist with final status below. */ }
     }
 
     currentOffset += batch.length;
@@ -709,7 +948,7 @@ async function processQueuedBroadcastBatches(
   // 全バッチ完了 — ロック解除 + 完了マーク
   await updateBroadcastLineRequestId(db, broadcast.id, null, unit);
   await createBroadcastInsight(db, broadcast.id);
-  await updateBroadcastStatus(db, broadcast.id, 'sent');
+  await updateBroadcastStatus(db, broadcast.id, 'sent', { lastError: recordingError });
 }
 
 export function buildMessage(messageType: string, messageContent: string, altText?: string): Message {
