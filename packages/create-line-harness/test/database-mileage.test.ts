@@ -229,6 +229,8 @@ describe("setup mileage migration transport", () => {
     await assertSetupMileageHandoffCompatible({ databaseId: ID, databaseName: "offline" });
     expect(commands).toHaveLength(3);
     expect(commands.every((sql) => /^SELECT\b/.test(sql))).toBe(true);
+    // The Windows command shim must receive each probe as a single-line argument.
+    for (const sql of commands) expect(sql).not.toMatch(/[\r\n]/);
   });
 
   it("blocks unresolved claims even when their entire queue table is missing", async () => {
