@@ -6,8 +6,8 @@ import { Button } from '@cloudflare/kumo/components/button'
 import { api, ApiError } from '@/lib/api'
 
 // 登録直後に「LINE Developers の Webhook URL を自動で設定する」ボタン。
-// PUT /api/line-accounts/:id/webhook-endpoint を呼ぶ。すでに別の URL があるときは 409 で止まるので、
-// 上書きしてよいか確認してから confirm=true で再実行する（黙って上書きしない）。
+// PUT /api/line-accounts/:id/webhook-endpoint を呼ぶ。confirm 無しの呼び出しは常に 409 で止まる
+// （未設定でも）ので、書き換えてよいか確認してから confirm=true で再実行する（黙って上書きしない）。
 
 export type WebhookAutoState =
   | { status: 'idle' }
@@ -49,6 +49,11 @@ export default function WebhookAutoSet({
         setState({ status: 'confirm' })
         return
       }
+      if (error instanceof ApiError && error.status === 502) {
+        // サーバーの説明（書き換え自体の失敗か、書き換え後の受信テスト失敗か）をそのまま見せる
+        setState({ status: 'fail', message: error.message })
+        return
+      }
       if (error instanceof ApiError && error.status === 403) {
         setState({ status: 'fail', message: 'Webhook の自動設定はオーナーだけができます。オーナーに依頼するか、下の URL を LINE Developers に貼ってください。' })
         return
@@ -66,15 +71,15 @@ export default function WebhookAutoSet({
       {state.status === 'confirm' ? (
         <Banner
           variant="alert"
-          title="すでに別の Webhook URL が設定されています"
-          description="上書きすると、これまでの受け口には LINE からの通知が届かなくなります。他のツールで使っていないか確認してから上書きしてください。"
+          title="Webhook URL を書き換えます。よろしいですか？"
+          description="すでに別の URL が設定されている場合は上書きされ、これまでの受け口には LINE からの通知が届かなくなります。他のツールで使っていないか確認してから設定してください。"
         />
       ) : null}
       {state.status === 'ok' ? <Banner variant="default" title="Webhook を設定しました" description={detail} /> : null}
       {state.status === 'fail' ? <Banner variant="error" title="自動設定を完了できませんでした" description={state.message} /> : null}
       <div className="flex gap-2">
         {state.status === 'confirm' ? (
-          <Button type="button" variant="primary" onClick={() => void run(true)}>上書きして設定する</Button>
+          <Button type="button" variant="primary" onClick={() => void run(true)}>確認して設定する</Button>
         ) : (
           <Button type="button" variant="secondary" loading={state.status === 'working'} disabled={state.status === 'ok'} onClick={() => void run(false)}>
             {state.status === 'fail' ? 'もう一度設定する' : 'Webhook を自動で設定する'}

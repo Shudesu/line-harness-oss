@@ -50,6 +50,35 @@ import {
 const MULTICAST_BATCH_SIZE = 500;
 const PERSONALIZED_PUSH_BATCH_SIZE = 10;
 
+/** An explicit segment broadcast that must not be queued as it is. */
+export class SegmentQueueError extends Error {}
+
+/**
+ * Validate an explicit segment target (target_type='segment') and count its
+ * audience. Callers run this BEFORE claiming the row: a claimed row with
+ * conditions is visible to the queue executor, which may start sending at once.
+ */
+export async function prepareSegmentQueue(db: D1Database, broadcast: Broadcast): Promise<{ total: number }> {
+  const unsupported = getUnsupportedBroadcastVariables(broadcast.message_content);
+  if (unsupported.length > 0) {
+    throw new SegmentQueueError(`Unsupported broadcast variables: ${unsupported.map((v) => `{{${v}}}`).join(', ')}`);
+  }
+  let conditions: SegmentCondition | null;
+  try {
+    conditions = parseSavedSegmentConditions(broadcast.segment_conditions);
+  } catch {
+    throw new SegmentQueueError('Saved segment conditions are invalid; edit the broadcast conditions before sending');
+  }
+  if (!conditions) {
+    throw new SegmentQueueError('Segment broadcast has no conditions; edit the broadcast before sending');
+  }
+  const { total, missingName } = await countSegmentAudience(db, broadcast, conditions);
+  if (hasRecipientVariables(broadcast.message_content) && missingName > 0) {
+    throw new SegmentQueueError(`Cannot personalize broadcast: ${missingName} recipient(s) have no display name`);
+  }
+  return { total };
+}
+
 /**
  * LINE プラン月間クォータの送信前ガード (2026-09-01 事故対応)。
  * 不足が確定したら broadcasts.last_error に理由を記録し、オペレーターへ通知した
@@ -219,23 +248,13 @@ export async function processBroadcastSend(
 
   // An explicit segment target carries its own conditions: queue it as-is for
   // the resumable executor (the caller's claim already set status='sending';
-  // only the total is recorded here, never resetting a running queue's progress). Without this it would fall through every branch
-  // below and be marked 'sent' with zero recipients and nothing delivered.
+  // only the total is recorded here, never resetting a running queue's
+  // progress). Without this it would fall through every branch below and be
+  // marked 'sent' with zero recipients and nothing delivered.
+  // The scheduler and the /send route queue segments themselves (they validate
+  // before the claim); this covers any other caller.
   if (broadcast.target_type === 'segment') {
-    const raw = (broadcast as unknown as Record<string, unknown>).segment_conditions;
-    let conditions: SegmentCondition | null;
-    try {
-      conditions = parseSavedSegmentConditions(raw);
-    } catch {
-      throw new Error('Saved segment conditions are invalid; edit the broadcast conditions before sending');
-    }
-    if (!conditions) {
-      throw new Error('Segment broadcast has no conditions; edit the broadcast before sending');
-    }
-    const { total, missingName } = await countSegmentAudience(db, broadcast, conditions);
-    if (hasRecipientVariables(broadcast.message_content) && missingName > 0) {
-      throw new Error(`Cannot personalize broadcast: ${missingName} recipient(s) have no display name`);
-    }
+    const { total } = await prepareSegmentQueue(db, broadcast);
     await db.prepare(
       `UPDATE broadcasts SET total_count = ? WHERE id = ? AND status = 'sending' AND batch_offset = 0`,
     ).bind(total, broadcast.id).run();
@@ -526,41 +545,56 @@ export async function processScheduledBroadcasts(
     // per tick) because an earlier due send in this same loop can cross the
     // limit. The check runs before the claim, so remaining rows stay
     // 'scheduled' and are picked up again once back under the limit.
-    if (quotaEnv && quotaEnabled(quotaEnv)) {
-      const usage = await getQuotaUsage(db, quotaEnv);
-      if (usage.exceeded) return;
-      // Same projected-audience refusal as the /send route: a due send whose
-      // estimate would cross the monthly limit is skipped before the claim
-      // (it stays 'scheduled' and is re-evaluated next tick). Dedup targets
-      // have no cheap COUNT (estimateSendAudience → null), so they get the
-      // same preview-based projected total as the /send route — computed only
-      // when a dedup broadcast is actually due, so normal ticks pay nothing
-      // extra. All estimate queries run only while a monthly limit is
-      // configured.
-      if (usage.monthlyMessages.max > 0) {
-        // Each target is estimated against its real send population: dedup
-        // uses the preview projection, personalized sends use their exact
-        // account-filtered audience (same figure as the /send guard — the
-        // generic tag estimate is deliberately unfiltered and would
-        // over-estimate them), and everything else uses the cheap generic
-        // estimate.
-        let estimate: number | null;
-        if (broadcast.target_type === 'multi-account-dedup') {
-          estimate = await (await import('./dedup-broadcast.js')).projectedDedupAudience(db, broadcast);
-        } else if (hasRecipientVariables(broadcast.message_content)) {
-          estimate = await personalizedAudienceCount(db, broadcast);
-        } else {
-          estimate = await estimateSendAudience(db, broadcast);
-        }
-        if (wouldExceedMonthlyQuota(usage, estimate)) continue;
+    const usage = quotaEnv && quotaEnabled(quotaEnv) ? await getQuotaUsage(db, quotaEnv) : null;
+    if (usage?.exceeded) return;
+    // Explicit segments are validated and counted before anything is claimed.
+    // An invalid one stays 'scheduled' and must not stop the other due sends.
+    let segmentTotal: number | undefined;
+    if (broadcast.target_type === 'segment') {
+      try {
+        segmentTotal = (await prepareSegmentQueue(db, broadcast)).total;
+      } catch (err) {
+        console.error(`Failed to send scheduled broadcast ${broadcast.id}:`, err);
+        continue;
       }
+    }
+    // Same projected-audience refusal as the /send route: a due send whose
+    // estimate would cross the monthly limit is skipped before the claim
+    // (it stays 'scheduled' and is re-evaluated next tick). Dedup targets
+    // have no cheap COUNT (estimateSendAudience → null), so they get the
+    // same preview-based projected total as the /send route — computed only
+    // when a dedup broadcast is actually due, so normal ticks pay nothing
+    // extra. All estimate queries run only while a monthly limit is
+    // configured.
+    if (usage && usage.monthlyMessages.max > 0) {
+      // Each target is estimated against its real send population: dedup
+      // uses the preview projection, personalized sends use their exact
+      // account-filtered audience (same figure as the /send guard — the
+      // generic tag estimate is deliberately unfiltered and would
+      // over-estimate them), and everything else uses the cheap generic
+      // estimate.
+      let estimate: number | null;
+      if (segmentTotal !== undefined) {
+        estimate = segmentTotal;
+      } else if (broadcast.target_type === 'multi-account-dedup') {
+        estimate = await (await import('./dedup-broadcast.js')).projectedDedupAudience(db, broadcast);
+      } else if (hasRecipientVariables(broadcast.message_content)) {
+        estimate = await personalizedAudienceCount(db, broadcast);
+      } else {
+        estimate = await estimateSendAudience(db, broadcast);
+      }
+      if (wouldExceedMonthlyQuota(usage, estimate)) continue;
     }
     let claimed = false;
     try {
       await resolveBroadcastSender(db, broadcast, lineClient);
-      // Optimistic lock: claim this broadcast (scheduled → sending)
-      claimed = await claimBroadcastStart(db, broadcast);
-      if (!claimed) continue;
+      // Optimistic lock: claim this broadcast (scheduled → sending).
+      // A segment claim publishes the validated row to the queue in one write;
+      // nothing may run (or restore the status) after it.
+      claimed = await claimBroadcastStart(
+        db, broadcast, segmentTotal === undefined ? undefined : { totalCount: segmentTotal },
+      );
+      if (!claimed || segmentTotal !== undefined) continue;
 
       await processBroadcastSend(db, lineClient, broadcast.id, workerUrl);
     } catch (err) {

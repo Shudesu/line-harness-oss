@@ -306,7 +306,7 @@ export default function AccountsPage() {
           </div>
           <p className="mb-1 text-sm font-semibold text-kumo-strong">次にやること：{nextActionAfterConnect({ webhookConfirmed: false, friendCount: 0 }).label}</p>
           <p className="mb-3 text-xs text-kumo-subtle">{nextActionAfterConnect({ webhookConfirmed: false, friendCount: 0 }).hint}</p>
-          <div className="mb-3"><WebhookAutoSet accountId={justCreated.id} /></div>
+          <div className="mb-3"><WebhookAutoSet key={justCreated.id} accountId={justCreated.id} /></div>
           <AccountSetupUrls liffId={justCreated.liffId} heading="登録するURL" />
           <Button type="button" size="xs" variant="ghost" className="mt-3" onClick={() => setJustCreated(null)}>閉じる</Button>
         </LayerCard>

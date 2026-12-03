@@ -309,12 +309,14 @@ export default function DashboardPage() {
             friends = await api.friends.count().then((res) => (res.success ? res.data.count : null), () => null)
           }
           const scenarios = scenariosRes.status === 'fulfilled' && scenariosRes.value.success ? scenariosRes.value.data.filter((s) => s.isActive).length : null
-          setSetup({
+          setSetup((previous) => ({
             friends,
-            autoReplyRules: null, // 必要なときだけ、下の effect で読む
+            // 必要なときだけ、下の effect で読む。ルール数は全アカウント共通なので、
+            // 「ある」と分かった結果はアカウントを切り替えても持ち越す（0 は読み直す）。
+            autoReplyRules: previous?.autoReplyRules || null,
             scenarios,
             broadcastsSent: broadcastsRes.status === 'fulfilled' && broadcastsRes.value.success ? countSentBroadcasts(broadcastsRes.value.data) : null,
-          })
+          }))
         }
 
         setStats({
