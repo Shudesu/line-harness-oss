@@ -375,18 +375,34 @@ const INLINE_REQUEUE_EXPIRED_ERROR =
  * クォータ停止などで期限後まで送れなかった場合は下書きに戻して true を返す。
  * 通常の予約配信は batch_lock_at が NULL なので期限の対象外 (追加の D1 呼び出しも無い)。
  */
-export async function expireRequeuedBroadcast(db: D1Database, broadcast: Broadcast): Promise<boolean> {
-  if (!broadcast.batch_lock_at || !broadcast.scheduled_at) return false;
-  const ageMs = Date.now() - new Date(broadcast.scheduled_at).getTime();
-  if (ageMs < INLINE_REQUEUE_WINDOW_HOURS * 3_600_000) return false;
-  await db
+export async function expireRequeuedBroadcast(db: D1Database, id: string): Promise<boolean> {
+  const result = await db
     .prepare(
       `UPDATE broadcasts SET status = 'draft', batch_lock_at = NULL, last_error = ?
-       WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS NOT NULL`,
+       WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS NOT NULL
+       AND julianday('now') - julianday(scheduled_at) >= ${INLINE_REQUEUE_WINDOW_HOURS} / 24.0`,
     )
-    .bind(INLINE_REQUEUE_EXPIRED_ERROR, broadcast.id)
+    .bind(INLINE_REQUEUE_EXPIRED_ERROR, id)
     .run();
-  return true;
+  return Boolean(result.meta.changes);
+}
+
+/**
+ * 再送待ちの予約配信を claim する。期限の判定と claim を同じ UPDATE で行うので、
+ * 事前チェックの後に期限をまたいでも送らない。期限切れなら下書きに戻して false。
+ */
+export async function claimRequeuedBroadcast(db: D1Database, id: string): Promise<boolean> {
+  const result = await db
+    .prepare(
+      `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
+       WHERE id = ? AND status = 'scheduled'
+       AND julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_HOURS} / 24.0`,
+    )
+    .bind(id)
+    .run();
+  if (result.meta.changes) return true;
+  await expireRequeuedBroadcast(db, id);
+  return false;
 }
 
 /**
@@ -483,10 +499,13 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
   //    afterwards it goes back to 'draft' with a note for the operator. A
   //    requeued row keeps batch_lock_at so that the same deadline is enforced
   //    when it is claimed again (expireRequeuedBroadcast).
-  //    Cost: one UPDATE per recovery cron tick over 'sending' rows
-  //    (idx_broadcasts_status); the messages_log lookup uses
+  //    Cost: one UPDATE per recovery cron tick (5 min, 288/day). It examines only
+  //    'sending' rows (idx_broadcasts_status), not the broadcast history, and
+  //    writes only stalled rows (at most 4 writes per broadcast: 3 requeues and
+  //    the return to draft). The messages_log lookup uses
   //    idx_messages_log_broadcast_id and runs only for matching rows. A
   //    scheduled inline send adds one primary-key UPDATE before the request.
+  //    Checked by test/broadcast-recovery-cost.test.ts.
   const stillFresh = `julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_HOURS} / 24.0`;
   await db
     .prepare(

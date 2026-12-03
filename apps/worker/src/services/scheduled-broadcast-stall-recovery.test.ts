@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs';
 import { URL } from 'node:url';
 import { Hono } from 'hono';
 import { LineClient } from '@line-crm/line-sdk';
-import { recoverStalledBroadcasts } from '@line-crm/db';
+import { claimRequeuedBroadcast, recoverStalledBroadcasts } from '@line-crm/db';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import { broadcasts } from '../routes/broadcasts.js';
 import { processScheduledBroadcasts } from './broadcast.js';
@@ -126,6 +126,38 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
     expect(s.state()).toMatchObject({ status: 'draft', batch_lock_at: null });
     expect(s.state().last_error).toContain('下書きに戻しました');
     expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  async function requeue() {
+    const s = setup('tag');
+    await s.runTerminatedInvocation();
+    s.ageClaim(31);
+    await recoverStalledBroadcasts(s.db);
+    return s;
+  }
+
+  it('keeps the retry deadline when a requeued send fails before sending and is rolled back', async () => {
+    const s = await requeue();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    // Fails inside processBroadcastSend before anything is sent, outside its inner try.
+    s.sqlite.exec(`CREATE TRIGGER fail_prepare BEFORE UPDATE OF status ON broadcasts
+      WHEN OLD.status = 'sending' AND NEW.status = 'sending' BEGIN SELECT RAISE(ABORT, 'transient'); END`);
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+    expect(s.state()).toMatchObject({ status: 'scheduled' });
+    expect(s.state().batch_lock_at).toEqual(expect.any(String));
+
+    s.sqlite.exec('DROP TRIGGER fail_prepare');
+    makeOverdue(s);
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+    expect(s.state()).toMatchObject({ status: 'draft', batch_lock_at: null });
+    expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  it('checks the deadline again in the claim itself', async () => {
+    const s = await requeue();
+    makeOverdue(s);
+    expect(await claimRequeuedBroadcast(s.db, 'campaign')).toBe(false);
+    expect(s.state()).toMatchObject({ status: 'draft', batch_lock_at: null });
   });
 
   it('returns to draft instead of requeueing once the scheduled time is more than 2 hours old', async () => {

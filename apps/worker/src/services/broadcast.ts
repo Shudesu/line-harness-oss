@@ -15,6 +15,7 @@ import {
   createBroadcastInsight,
   setBroadcastLastError,
   expireRequeuedBroadcast,
+  claimRequeuedBroadcast,
 } from '@line-crm/db';
 import type { Broadcast } from '@line-crm/db';
 import type { LineClient } from '@line-crm/line-sdk';
@@ -515,7 +516,8 @@ export async function processScheduledBroadcasts(
   for (const broadcast of scheduled) {
     // A send requeued after a terminated invocation must not go out long after
     // its scheduled time (e.g. once a quota pause lifts) (#371).
-    if (broadcast.batch_lock_at && (await expireRequeuedBroadcast(db, broadcast))) continue;
+    const requeued = Boolean(broadcast.batch_lock_at);
+    if (requeued && (await expireRequeuedBroadcast(db, broadcast.id))) continue;
     // Bulk sends pause while over quota. Re-checked per broadcast (not once
     // per tick) because an earlier due send in this same loop can cross the
     // limit. The check runs before the claim, so remaining rows stay
@@ -557,23 +559,32 @@ export async function processScheduledBroadcasts(
       // ...), no catch runs and the row stays 'sending'; recoverStalledBroadcasts
       // uses this timestamp to put an inline (tag / all) send that never
       // reached the first LINE request back to 'scheduled' (#371).
-      const lockResult = await db
-        .prepare(
-          `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
-           WHERE id = ? AND status = 'scheduled'`,
-        )
-        .bind(broadcast.id)
-        .run();
-      if (!lockResult.meta.changes || lockResult.meta.changes === 0) continue;
+      if (requeued) {
+        // Re-checks the deadline atomically: the estimate / sender lookup above
+        // may have taken the broadcast past it.
+        if (!(await claimRequeuedBroadcast(db, broadcast.id))) continue;
+      } else {
+        const lockResult = await db
+          .prepare(
+            `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
+             WHERE id = ? AND status = 'scheduled'`,
+          )
+          .bind(broadcast.id)
+          .run();
+        if (!lockResult.meta.changes || lockResult.meta.changes === 0) continue;
+      }
 
       await processBroadcastSend(db, lineClient, broadcast.id, workerUrl);
     } catch (err) {
       console.error(`Failed to send scheduled broadcast ${broadcast.id}:`, err);
       if (err instanceof BroadcastDeliveryError) continue;
-      // Reset to scheduled so it can be retried next cron
+      // Reset to scheduled so it can be retried next cron. A requeued send
+      // keeps batch_lock_at so the retry deadline still applies to it.
       try {
-        await db.prepare(`UPDATE broadcasts SET status = 'scheduled', batch_lock_at = NULL WHERE id = ? AND status = 'sending'`)
-          .bind(broadcast.id).run();
+        await db.prepare(
+          `UPDATE broadcasts SET status = 'scheduled', batch_lock_at = CASE WHEN ? THEN batch_lock_at ELSE NULL END
+           WHERE id = ? AND status = 'sending'`,
+        ).bind(requeued ? 1 : 0, broadcast.id).run();
       } catch (resetErr) {
         console.error(`Failed to reset broadcast ${broadcast.id} status:`, resetErr);
       }
