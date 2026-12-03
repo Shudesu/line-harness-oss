@@ -186,7 +186,7 @@ describe('scenario stop boundaries', () => {
   }
 
   for (const lane of ['cron', 'immediate'] as const) {
-    it(`${lane}: releases the unsent claim when the pre-send read fails`, async () => {
+    it(`${lane}: ${lane === 'cron' ? 'keeps the claim for recovery backoff' : 'releases the unsent claim'} when the pre-send read fails`, async () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
       let failed = false;
       const db = hooked(async sql => {
@@ -195,7 +195,7 @@ describe('scenario stop boundaries', () => {
       await run(lane, db);
       expect(failed).toBe(true);
       expect(sends).toEqual([]);
-      expect(state()).toMatchObject({ status: 'active', current_step_order: 0 });
+      expect(state()).toMatchObject({ status: lane === 'cron' ? 'delivering' : 'active', current_step_order: 0 });
     });
   }
 

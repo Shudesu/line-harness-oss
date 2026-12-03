@@ -15,8 +15,13 @@ rules: [cloudflare-cost-review.md](cloudflare-cost-review.md).
 - **Upper bound:** for the cron, at most 40 extra `SELECT`s per run
   (57,600 per day at one run per minute). Rows examined per statement do not
   depend on how many scenarios or enrollments exist.
-- **Retries:** none added. A stopped scenario is already excluded by the due
-  query, so a released row is not reselected while the scenario stays stopped.
+- **Retries:** no new retry loop. A stopped scenario is already excluded by the
+  due query, so a released row is not reselected while the scenario stays
+  stopped. If the pre-send read itself fails, the cron keeps the claim and the
+  existing recovery sweep frees it after more than 5 minutes, so one enrollment
+  is retried at most about once per 5 minutes and cannot be reselected on every
+  tick. The immediate path releases the claim, as it does for other failures
+  before a send, and the cron picks the row up.
 - **Growth (100x / 1000x):** unrelated history, friends and tenants do not widen
   the primary-key lookups. Higher send frequency scales the `SELECT` count
   linearly.
