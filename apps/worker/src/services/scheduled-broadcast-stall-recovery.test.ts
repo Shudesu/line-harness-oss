@@ -43,8 +43,8 @@ function setup(targetType: 'tag' | 'all') {
     sqlite.prepare("INSERT INTO friend_tags(friend_id,tag_id) VALUES(?,'tag')").run(`f${i}`);
   }
   sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,target_tag_id,line_account_id,status,scheduled_at,track_links)
-    VALUES('campaign','Campaign','text','Hello',?,?, 'a','scheduled','2000-01-01T00:00:00Z',0)`)
-    .run(targetType, targetType === 'tag' ? 'tag' : null);
+    VALUES('campaign','Campaign','text','Hello',?,?, 'a','scheduled',?,0)`)
+    .run(targetType, targetType === 'tag' ? 'tag' : null, new Date(Date.now() - 60_000).toISOString());
 
   const state = () => sqlite.prepare(
     "SELECT status,success_count,sent_at,batch_offset,batch_lock_at,last_error FROM broadcasts WHERE id='campaign'",
@@ -93,6 +93,34 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
       expect(targetType === 'tag' ? s.multicast : s.sendAll).toHaveBeenCalledTimes(1);
     });
   }
+
+  for (const targetType of ['tag', 'all'] as const) {
+    it(`${targetType}: is never resent when terminated during the LINE request (outcome unknown)`, async () => {
+      const s = setup(targetType);
+      const send = targetType === 'tag' ? s.multicast : s.sendAll;
+      send.mockImplementationOnce(() => new Promise(() => {}));
+      void processScheduledBroadcasts(s.db, new LineClient('test-default'));
+      await vi.waitFor(() => expect(send).toHaveBeenCalled());
+
+      expect(s.state()).toMatchObject({ status: 'sending', success_count: 0, batch_lock_at: null });
+      await recoverStalledBroadcasts(s.db);
+      await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+      expect(s.state().status).toBe('sending');
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+  }
+
+  it('stops requeueing once the scheduled time is more than 2 hours old', async () => {
+    const s = setup('tag');
+    await s.runTerminatedInvocation();
+    s.sqlite.prepare("UPDATE broadcasts SET scheduled_at = ? WHERE id = 'campaign'")
+      .run(new Date(Date.now() - 121 * 60_000).toISOString());
+    s.ageClaim(31);
+    await recoverStalledBroadcasts(s.db);
+
+    expect(s.state()).toMatchObject({ status: 'sending', batch_lock_at: null });
+    expect(s.state().last_error).toContain('自動では再送しません');
+  });
 
   it('does not revert a stale claim once a batch was logged as sent', async () => {
     const s = setup('tag');

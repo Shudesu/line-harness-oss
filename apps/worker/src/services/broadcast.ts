@@ -176,6 +176,16 @@ async function recordInternalUpstreamQuota429(
   }
 }
 
+/**
+ * LINE への最初の送信リクエストの直前に claim 時刻 (batch_lock_at) を消す (#371)。
+ * recoverStalledBroadcasts が予約待ちに戻すのは claim 時刻が残る行だけなので、
+ * これ以降に中断した配信は「LINE に届いたか不明」として自動再送しない
+ * (受理直後の中断は line_request_id / messages_log が書かれないまま残り得る)。
+ */
+async function markInlineSendStarted(db: D1Database, broadcastId: string): Promise<void> {
+  await db.prepare('UPDATE broadcasts SET batch_lock_at = NULL WHERE id = ?').bind(broadcastId).run();
+}
+
 export async function processBroadcastSend(
   db: D1Database,
   lineClient: LineClient,
@@ -351,6 +361,7 @@ export async function processBroadcastSend(
         finalContent,
       );
       totalCount = followerRow?.count ?? 0;
+      await markInlineSendStarted(db, broadcast.id);
       attempted = true;
       const { requestId } = await lineClient.broadcast(message, retryKey);
       accepted = true;
@@ -374,6 +385,8 @@ export async function processBroadcastSend(
       const now = jstNow();
       const totalBatches = Math.ceil(followingFriends.length / MULTICAST_BATCH_SIZE);
       const unit = `bcast_${broadcast.id.slice(0, 8)}`;
+      // バッチ用 try の外で呼ぶ: ここで失敗した場合は未送信のまま draft へ戻る。
+      if (followingFriends.length > 0) await markInlineSendStarted(db, broadcast.id);
       for (let i = 0; i < followingFriends.length; i += MULTICAST_BATCH_SIZE) {
         const batchIndex = Math.floor(i / MULTICAST_BATCH_SIZE);
         const batch = followingFriends.slice(i, i + MULTICAST_BATCH_SIZE);
@@ -534,8 +547,8 @@ export async function processScheduledBroadcasts(
       // batch_lock_at records the claim time. If the runtime terminates this
       // invocation before processBroadcastSend finishes (CPU limit, deploy,
       // ...), no catch runs and the row stays 'sending'; recoverStalledBroadcasts
-      // uses this timestamp to put an untouched inline (tag / all) send back
-      // to 'scheduled' (#371).
+      // uses this timestamp to put an inline (tag / all) send that never
+      // reached the first LINE request back to 'scheduled' (#371).
       const lockResult = await db
         .prepare(
           `UPDATE broadcasts SET status = 'sending', batch_lock_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
