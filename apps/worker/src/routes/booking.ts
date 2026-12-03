@@ -452,14 +452,14 @@ booking.post('/api/liff/booking/requests', async (c) => {
     googleCredentials: googleCredentials(c.env),
   });
   // 指名なし枠は、空いている実スタッフが優先順に並ぶ。指名ありは本人のみ。
-  const candidateStaffIds = await findAssignableStaff(
+  const { staffIds: candidateStaffIds, freeStaffIds } = await findAssignableStaff(
     c.env.DB,
     latestAvailability,
     startJstDate,
     startJstHHMM,
   );
   if (candidateStaffIds.length === 0) return c.json({ error: 'slot_not_available' }, 422);
-  const guard = poolCapacityGuard(latestAvailability.pool, candidateStaffIds, startsAt, blockEndsAt);
+  const guard = poolCapacityGuard(latestAvailability.pool, freeStaffIds, startsAt, blockEndsAt);
 
   const bookingId = crypto.randomUUID();
   const nowIso = new Date().toISOString();
@@ -902,14 +902,14 @@ booking.post('/api/booking/admin/bookings', async (c) => {
     googleCredentials: googleCredentials(c.env),
   });
   // 指名なし枠は、空いている実スタッフが優先順に並ぶ。指名ありは本人のみ。
-  const candidateStaffIds = await findAssignableStaff(
+  const { staffIds: candidateStaffIds, freeStaffIds } = await findAssignableStaff(
     c.env.DB,
     latestAvailability,
     startJstDate,
     startJstHHMM,
   );
   if (candidateStaffIds.length === 0) return c.json({ error: 'slot_not_available' }, 422);
-  const guard = poolCapacityGuard(latestAvailability.pool, candidateStaffIds, startsAt, blockEndsAt);
+  const guard = poolCapacityGuard(latestAvailability.pool, freeStaffIds, startsAt, blockEndsAt);
 
   const bookingId = crypto.randomUUID();
   const nowIso = new Date().toISOString();

@@ -175,6 +175,9 @@ function stubDB(data: StubData): D1Database {
           if (sql.includes('FROM bookings')) {
             return { results: data.bookings ?? [] };
           }
+          if (sql.includes('FROM google_calendar_connections')) {
+            return { results: data.calendarConnection ? [{ staff_id: 'S1', ...data.calendarConnection }] : [] };
+          }
           return { results: [] };
         },
         async run() { return { success: true, meta: {} }; },

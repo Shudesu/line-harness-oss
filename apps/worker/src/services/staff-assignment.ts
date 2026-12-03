@@ -27,9 +27,9 @@ import type { AvailabilityByStaff } from './booking-types.js';
 export interface SalonAvailability {
   by_staff: AvailabilityByStaff[];
   calendar_sync: CalendarSyncState[];
-  /** 指名なし枠を指定した場合のみ。 */
+  /** 実スタッフ全体の人数で空きを判定した場合のみ (staffId 指定時)。 */
   pool?: {
-    /** 割当先になれる実スタッフごとの空き枠。 */
+    /** 実スタッフごとの空き枠。 */
     assignable: AvailabilityByStaff[];
     /** この行に直接入っている予約も、実スタッフ 1 名分を押さえているものとして数える。 */
     optionalStaffIds: string[];
@@ -64,53 +64,119 @@ export async function getSalonAvailability(
     .all<OfferedStaff>();
   const requested = offered.filter((s) => !params.staffId || s.id === params.staffId);
   const real = offered.filter((s) => !s.is_designation_optional);
-  const optional = offered.filter((s) => s.is_designation_optional);
-  if (real.length === 0 || !requested.some((s) => s.is_designation_optional)) {
+  const optionalStaffIds = offered.filter((s) => s.is_designation_optional).map((s) => s.id);
+  if (requested.length === 0 || real.length === 0 || optionalStaffIds.length === 0) {
+    return getAvailability(db, params);
+  }
+  // 実スタッフの指名は、指名なし枠の行に予約が残っていなければ本人の空きだけで決まる。
+  if (
+    params.staffId
+    && !requested[0].is_designation_optional
+    && !(await hasUnassignedBooking(db, optionalStaffIds, params.from, params.to))
+  ) {
     return getAvailability(db, params);
   }
 
   // スケジュール・予約・Google カレンダーは 1 回だけ読み、所要時間ごとの計算で使い回す。
-  const schedules = await loadStaffSchedules(db, params, params.staffId ? [...real, ...requested] : offered);
-  const optionalStaffIds = optional.map((s) => s.id);
+  const schedules = await loadStaffSchedules(db, params, real, optionalStaffIds);
   // 指名なし枠を指定しない一覧では、実スタッフの行はメニュー標準の所要時間。
-  const baseDuration = params.staffId ? 0 : await menuDuration(db, params);
+  const baseDuration = params.staffId ? null : await menuDuration(db, params);
 
   let pool: SalonAvailability['pool'];
   const by_staff: AvailabilityByStaff[] = [];
   const calendarSync: CalendarSyncState[] = [];
   for (const s of requested) {
-    if (!s.is_designation_optional) {
-      by_staff.push(buildStaffAvailability(
-        s,
-        schedules,
-        { duration_minutes: baseDuration, buffer_after_minutes: s.buffer_after_minutes },
-        params,
-      ));
+    // 価格と同じく所要時間も、顧客が選んだ行の提示値に揃える。
+    const menu = {
+      duration_minutes: s.is_designation_optional ? s.duration_minutes : baseDuration ?? s.duration_minutes,
+      buffer_after_minutes: s.buffer_after_minutes,
+    };
+    const assignable = real.map((r) => buildStaffAvailability(r, schedules, menu, params));
+    const open = openSlots(assignable, schedules, optionalStaffIds, s.buffer_after_minutes);
+    if (params.staffId) pool = { assignable, optionalStaffIds };
+
+    const own = assignable.find((e) => e.staff_id === s.id);
+    if (own) {
+      by_staff.push({ ...own, slots: own.slots.filter((slot) => open.has(slotKey(slot))) });
       calendarSync.push(...schedules.calendarSync.filter((c) => c.staff_id === s.id));
       continue;
     }
-    // 価格と同じく所要時間も、顧客が選んだ指名なし枠の提示値に揃える。
-    const assignable = real.map((r) => buildStaffAvailability(r, schedules, s, params));
-    const merged = mergeSlots(assignable, schedules, optionalStaffIds, s.buffer_after_minutes);
     // 空き枠がなく、かつ Google カレンダーを読めなかったスタッフがいるときは
     // 「満席」ではなく「確認できない」と伝える。
-    const realSync = schedules.calendarSync.filter((c) => real.some((r) => r.id === c.staff_id));
-    const unavailable = merged.length === 0 && realSync.some((c) => !c.ok);
+    const unavailable = open.size === 0 && schedules.calendarSync.some((c) => !c.ok);
     by_staff.push({
       staff_id: s.id,
       display_name: s.display_name,
-      slots: merged,
+      slots: [...open.keys()].sort().map((key) => open.get(key)!),
       has_working_hours: assignable.some((e) => e.has_working_hours),
     });
     calendarSync.push({
       staff_id: s.id,
-      configured: realSync.some((c) => c.configured),
+      configured: schedules.calendarSync.some((c) => c.configured),
       ok: !unavailable,
       ...(unavailable ? { error: 'unavailable' as const } : {}),
     });
-    if (params.staffId) pool = { assignable, optionalStaffIds };
   }
   return { by_staff, calendar_sync: calendarSync, ...(pool ? { pool } : {}) };
+}
+
+type Slot = AvailabilityByStaff['slots'][number];
+
+const slotKey = (slot: Slot) => `${slot.date} ${slot.start}`;
+
+async function hasUnassignedBooking(
+  db: D1Database,
+  optionalStaffIds: string[],
+  from: string,
+  to: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT 1 AS ok FROM bookings
+        WHERE staff_id IN (SELECT value FROM json_each(?))
+          AND status IN ('requested','confirmed')
+          AND starts_at < ?
+          AND block_ends_at > ?
+        LIMIT 1`,
+    )
+    .bind(
+      JSON.stringify(optionalStaffIds),
+      new Date(new Date(`${to}T00:00:00+09:00`).getTime() + 24 * 60 * 60_000).toISOString(),
+      new Date(`${from}T00:00:00+09:00`).toISOString(),
+    )
+    .first();
+  return row !== null;
+}
+
+/**
+ * 実スタッフの空き枠の和集合。指名なし枠の行に直接入っている予約 (この仕組みより前の
+ * 予約など) は実スタッフの誰かが対応するので、その件数より空きが多い時刻だけ残す。
+ */
+function openSlots(
+  assignable: AvailabilityByStaff[],
+  schedules: StaffSchedules,
+  optionalStaffIds: string[],
+  bufferMinutes: number,
+): Map<string, Slot> {
+  const free = new Map<string, { slot: Slot; count: number }>();
+  for (const entry of assignable) {
+    for (const slot of entry.slots) {
+      const seen = free.get(slotKey(slot));
+      if (seen) seen.count += 1;
+      else free.set(slotKey(slot), { slot, count: 1 });
+    }
+  }
+  const unassigned = schedules.bookings.filter((b) => optionalStaffIds.includes(b.staff_id));
+  const open = new Map<string, Slot>();
+  for (const [key, { slot, count }] of free) {
+    const start = Date.parse(`${slot.date}T${slot.start}:00+09:00`);
+    const blockEnd = Date.parse(`${slot.date}T${slot.end}:00+09:00`) + bufferMinutes * 60_000;
+    const reserved = unassigned.filter(
+      (b) => Date.parse(b.starts_at) < blockEnd && Date.parse(b.block_ends_at) > start,
+    ).length;
+    if (count > reserved) open.set(key, slot);
+  }
+  return open;
 }
 
 async function menuDuration(db: D1Database, params: GetAvailabilityParams): Promise<number> {
@@ -208,33 +274,41 @@ export async function countBookingsByStaffForDate(
 }
 
 /**
- * 指定の時刻に予約を受けられるスタッフを優先順に返す。空配列なら受付不可。
+ * 指定の時刻に予約を受けられるスタッフを優先順に返す (staffIds が空なら受付不可)。
+ * freeStaffIds はその時刻に空いている実スタッフ全員で、確保時の人数判定に使う。
  */
 export async function findAssignableStaff(
   db: D1Database,
   availability: Pick<SalonAvailability, 'by_staff' | 'pool'>,
   date: string,
   start: string,
-): Promise<string[]> {
+): Promise<{ staffIds: string[]; freeStaffIds: string[] }> {
   const hasSlot = (entry: AvailabilityByStaff) =>
     entry.slots.some((slot) => slot.date === date && slot.start === start);
   const own = availability.by_staff[0];
-  if (!own || !hasSlot(own)) return [];
-  if (!availability.pool) return [own.staff_id];
-  const free = availability.pool.assignable.filter(hasSlot).map((e) => e.staff_id);
+  if (!own || !hasSlot(own)) return { staffIds: [], freeStaffIds: [] };
+  const { pool } = availability;
+  if (!pool) return { staffIds: [own.staff_id], freeStaffIds: [] };
+  const free = pool.assignable.filter(hasSlot).map((e) => e.staff_id);
+  if (!pool.optionalStaffIds.includes(own.staff_id)) {
+    return { staffIds: [own.staff_id], freeStaffIds: free };
+  }
   const counts = await countBookingsByStaffForDate(db, free, date);
-  return orderAssignmentCandidates(
-    free.map((staffId) => ({ staffId, dayBookingCount: counts.get(staffId) ?? 0 })),
-  );
+  return {
+    staffIds: orderAssignmentCandidates(
+      free.map((staffId) => ({ staffId, dayBookingCount: counts.get(staffId) ?? 0 })),
+    ),
+    freeStaffIds: free,
+  };
 }
 
 /**
- * 指名なし予約の INSERT に足す条件。指名なし枠の行に直接入っている予約がある時刻は、
- * 候補の空き人数がその件数を上回るときだけ確保する (同時実行でも 1 文で判定する)。
+ * 予約の INSERT に足す条件。指名なし枠の行に直接入っている予約がある時刻は、
+ * 空いている実スタッフがその件数を上回るときだけ確保する (同時実行でも 1 文で判定する)。
  */
 export function poolCapacityGuard(
   pool: SalonAvailability['pool'],
-  candidateStaffIds: string[],
+  freeStaffIds: string[],
   startsAt: Date,
   blockEndsAt: Date,
 ): { sql: string; params: Array<string | number> } {
@@ -249,9 +323,9 @@ export function poolCapacityGuard(
           AND (SELECT COUNT(DISTINCT staff_id) FROM bookings WHERE ${overlapping})
             + (SELECT COUNT(*) FROM bookings WHERE ${overlapping}) < ?`,
     params: [
-      JSON.stringify(candidateStaffIds), ...range,
+      JSON.stringify(freeStaffIds), ...range,
       JSON.stringify(pool.optionalStaffIds), ...range,
-      candidateStaffIds.length,
+      freeStaffIds.length,
     ],
   };
 }

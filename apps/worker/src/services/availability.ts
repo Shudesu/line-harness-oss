@@ -5,7 +5,7 @@
 
 import type { AvailabilityByStaff } from './booking-types.js';
 import { SLOT_GRANULARITY_MINUTES } from './booking-types.js';
-import { getStaffGoogleBusy } from './booking-calendar-sync.js';
+import { getConnectionGoogleBusy, type StaffCalendarConnection } from './booking-calendar-sync.js';
 import type { GoogleCalendarCredentials } from './google-oauth.js';
 
 export interface Interval {
@@ -203,6 +203,8 @@ export async function loadStaffSchedules(
   db: D1Database,
   params: Pick<GetAvailabilityParams, 'lineAccountId' | 'from' | 'to' | 'googleCredentials'>,
   staffRows: Array<{ id: string }>,
+  /** Staff whose bookings are needed but who never work (no hours, no calendar). */
+  bookingsOnlyStaffIds: string[] = [],
 ) {
   // 1 パラメータの JSON 配列で渡し、D1 の 1 文 100 バインド上限に人数が当たらないようにする。
   const staffIdsJson = JSON.stringify(staffRows.map((s) => s.id));
@@ -241,21 +243,39 @@ export async function loadStaffSchedules(
           AND starts_at < ?
           AND block_ends_at > ?`,
     )
-    .bind(staffIdsJson, rangeEnd.toISOString(), rangeStart.toISOString())
+    .bind(
+      JSON.stringify([...staffRows.map((s) => s.id), ...bookingsOnlyStaffIds]),
+      rangeEnd.toISOString(),
+      rangeStart.toISOString(),
+    )
     .all<{ staff_id: string; starts_at: string; block_ends_at: string }>();
 
+  // 接続情報は 1 クエリでまとめて読む。Google を呼ぶのは接続済みのスタッフだけ。
+  const connections = await db
+    .prepare(
+      `SELECT staff_id, id, calendar_id, auth_type, access_token, refresh_token
+         FROM google_calendar_connections
+        WHERE line_account_id = ? AND is_active = 1
+          AND staff_id IN (SELECT value FROM json_each(?))`,
+    )
+    .bind(params.lineAccountId, staffIdsJson)
+    .all<StaffCalendarConnection & { staff_id: string }>();
   const googleBusyByStaff = new Map<string, Array<{ start: string; end: string }> | null>();
   const calendarSync: CalendarSyncState[] = [];
   for (const staff of staffRows) {
+    const connection = connections.results.find((c) => c.staff_id === staff.id);
+    if (!connection) {
+      googleBusyByStaff.set(staff.id, null);
+      calendarSync.push({ staff_id: staff.id, configured: false, ok: true });
+      continue;
+    }
     try {
-      const busy = await getStaffGoogleBusy(db, params.googleCredentials ?? {}, {
-        lineAccountId: params.lineAccountId,
-        staffId: staff.id,
+      const busy = await getConnectionGoogleBusy(connection, params.googleCredentials ?? {}, {
         timeMin: new Date(`${params.from}T00:00:00+09:00`).toISOString(),
         timeMax: new Date(new Date(`${params.to}T00:00:00+09:00`).getTime() + 24 * 60 * 60_000).toISOString(),
       });
       googleBusyByStaff.set(staff.id, busy);
-      calendarSync.push({ staff_id: staff.id, configured: busy !== null, ok: true });
+      calendarSync.push({ staff_id: staff.id, configured: true, ok: true });
     } catch (error) {
       // Configured calendar must fail closed. Showing slots while Google is
       // unreachable can create double bookings.

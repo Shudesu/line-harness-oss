@@ -197,4 +197,47 @@ describe('指名なし予約の割当', () => {
     expect((await book('any')).status).toBe(201);
     expect(Math.max(...bound)).toBeLessThanOrEqual(100);
   });
+
+  test('残っている予約の分は、指名予約でも空けておく', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 's1', 0);
+    addHours(sqlite, 's1');
+    addLegacyBooking('any');
+
+    expect(await starts('s1')).toEqual([['s1', ['11:00']]]);
+    expect((await book('s1')).status).toBe(422);
+    expect((await book('s1', '2030-01-05T02:00:00.000Z')).status).toBe(201);
+  });
+
+  test('別の指名なし枠に残っている予約も、表示と確保で同じように数える', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 'any2', 1);
+    addStaff(sqlite, 's1', 0);
+    addHours(sqlite, 's1');
+    addLegacyBooking('any2');
+
+    expect(await starts('any')).toEqual([['any', ['11:00']]]);
+    expect((await book('any')).status).toBe(422);
+  });
+
+  test('D1 のクエリ数はスタッフの人数で増えない', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 's0', 0);
+    addHours(sqlite, 's0');
+    const inner = db;
+    let queries = 0;
+    db = {
+      batch: (statements: D1PreparedStatement[]) => inner.batch(statements),
+      prepare(sql: string) {
+        queries += 1;
+        return inner.prepare(sql);
+      },
+    } as unknown as D1Database;
+    await starts('any');
+    const small = queries;
+    for (let i = 1; i < 100; i++) addStaff(sqlite, `s${i}`, 0);
+    queries = 0;
+    await starts('any');
+    expect(queries).toBe(small);
+  });
 });
