@@ -217,6 +217,8 @@ describe('PUT /api/line-accounts/:id/webhook-endpoint (B-10)', () => {
     // The set happened, but the probe against the Worker's expected URL is a
     // mismatch → outcome.ok is false.
     expect(res.status).toBe(502);
+    // …and the body says the URL was written, not that the write failed.
+    expect(((await res.json()) as { error: string }).error).toContain('書き換えましたが');
     expect(lineClientMocks.setWebhookEndpoint).toHaveBeenCalledWith(customTarget);
     expect(dbMocks.recordWebhookEndpointCheck).toHaveBeenCalledWith(
       expect.anything(),
