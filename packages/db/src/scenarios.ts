@@ -411,23 +411,30 @@ export async function scenarioAllowedForFriendAccount(
 
 /**
  * Does ANOTHER friend row UUID-linked to this one follow `accountId`?
- * Reads this friend by primary key, then only that person's rows (idx_friends_user_id).
+ * Reads this friend by primary key; an unlinked friend stops there, otherwise
+ * only that person's rows are read.
  */
 export async function hasFollowingLinkedFriend(
   db: D1Database,
   friendId: string,
   accountId: string,
 ): Promise<boolean> {
+  const source = await db
+    .prepare(`SELECT user_id FROM friends WHERE id = ?`)
+    .bind(friendId)
+    .first<{ user_id: string | null }>();
+  if (!source?.user_id) return false;
   const linked = await db
     .prepare(LINKED_FRIEND_SQL)
-    .bind(friendId, accountId)
+    .bind(source.user_id, friendId, accountId)
     .first();
   return linked !== null;
 }
 
-export const LINKED_FRIEND_SQL = `SELECT 1 FROM friends src
-  JOIN friends linked ON linked.user_id = src.user_id AND linked.id <> src.id
-  WHERE src.id = ? AND linked.line_account_id = ? AND linked.is_following = 1
+// INDEXED BY: with planner statistics on mostly-unlinked tenants SQLite would
+// otherwise prefer scanning every friend.
+export const LINKED_FRIEND_SQL = `SELECT 1 FROM friends INDEXED BY idx_friends_user_id
+  WHERE user_id = ? AND id <> ? AND line_account_id = ? AND is_following = 1
   LIMIT 1`;
 
 export async function enrollFriendInScenario(

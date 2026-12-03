@@ -15,7 +15,6 @@ import {
   addTagToFriend,
   getLineAccountByChannelId,
   getScenarioAccountId,
-  hasFollowingLinkedFriend,
   getLineAccountById,
   getLineAccounts,
   getTrafficPoolBySlug,
@@ -959,12 +958,10 @@ liffRoutes.get('/auth/callback', async (c) => {
     if (referralRouteForOverride?.scenario_id && accountParam) {
       const overrideAccount = await getLineAccountByChannelId(db, accountParam);
       const routeAccountId = await getScenarioAccountId(db, referralRouteForOverride.scenario_id);
-      if (
-        overrideAccount &&
-        routeAccountId &&
-        routeAccountId !== overrideAccount.id &&
-        !(await hasFollowingLinkedFriend(db, friend.id, routeAccountId))
-      ) {
+      // No linked-identity exception here, unlike the follow webhook: this path
+      // runs the referral through pushImmediateFirstStep, which cannot send or
+      // enroll it from this channel, so the welcome must stay on.
+      if (overrideAccount && routeAccountId && routeAccountId !== overrideAccount.id) {
         console.error(
           `[liff] referral route override ignored: ref=${ref} belongs to account ` +
             `${routeAccountId}, not ${overrideAccount.id}`,
