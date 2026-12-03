@@ -235,6 +235,25 @@ describe('scenario stop boundaries', () => {
     expect(state()).toMatchObject({ status: 'active', current_step_order: 0 });
   });
 
+  it('does not pause on the old account when the scenario moves right after the due query', async () => {
+    fixture.sqlite.exec(`INSERT INTO line_accounts(id,channel_id,name,channel_access_token,channel_secret)
+        VALUES('other','other-channel','Other','other-token','other-secret');
+      UPDATE friends SET line_account_id='other' WHERE id='friend'`);
+    let changed = false;
+    const db = hooked(async sql => {
+      if (!changed && sql.includes('SELECT fs.*, s.delivery_mode')) {
+        changed = true;
+        fixture.sqlite.exec("UPDATE scenarios SET line_account_id='other' WHERE id='scenario'");
+      }
+    });
+    await run('cron', db);
+    expect(changed).toBe(true);
+    expect(sends).toEqual([]);
+    expect(state()).toMatchObject({ status: 'active', current_step_order: 0 });
+    await run('cron');
+    expect(sends).toEqual(['LINE-USER']);
+  });
+
   // Workers Free allows 50 D1 queries per invocation, so one more query per
   // delivery moves a push past the last query that can still record it.
   it.each([['account-bound', 'account', 7], ['unbound', null, 6]] as const)(

@@ -278,12 +278,21 @@ async function processSingleDelivery(
     line_account_id: fs.scenario_line_account_id,
   };
 
+  // Pausing or completing on the strength of an account the scenario has since
+  // left would strand a deliverable enrollment: hand the claim back instead.
+  const releasedAsStale = async (): Promise<boolean> => {
+    if (await isScenarioDeliveryCurrent(db, fs.scenario_id, claim, scenarioRow.line_account_id)) return false;
+    await releaseFriendScenarioClaim(db, claim);
+    return true;
+  };
+
   const friend = await resolveScenarioDeliveryFriend(
     db,
     enrolledFriend,
     scenarioRow.line_account_id,
   );
   if (!friend) {
+    if (await releasedAsStale()) return false;
     await pauseFriendScenarioDelivery(db, fs.id);
     console.warn(
       `[step-delivery] paused enrollment=${fs.id}: no following friend for scenario account=${scenarioRow.line_account_id}`,
@@ -291,6 +300,7 @@ async function processSingleDelivery(
     return false;
   }
   if (!friend.is_following) {
+    if (await releasedAsStale()) return false;
     await completeFriendScenario(db, fs.id);
     return false;
   }
@@ -398,6 +408,7 @@ async function processSingleDelivery(
     const { getLineAccountById } = await import('@line-crm/db');
     const account = await getLineAccountById(db, deliveryAccountId);
     if (!account) {
+      if (await releasedAsStale()) return false;
       await pauseFriendScenarioDelivery(db, fs.id);
       console.warn(
         `[step-delivery] paused enrollment=${fs.id}: missing LINE account=${deliveryAccountId}`,
