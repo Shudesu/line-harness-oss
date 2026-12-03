@@ -106,7 +106,7 @@ describe('PATCH /api/booking/admin/requests/:id cancel', () => {
     expect(LineClient.prototype.pushMessage).toHaveBeenCalledTimes(1);
     expect(LineClient.prototype.pushMessage).toHaveBeenCalledWith('U-meet', [{
       type: 'text',
-      text: 'お店の都合により、ご予約がキャンセルされました。\nメニュー: consultation\n担当: Staff\n日時: 2026-08-10 19:00',
+      text: 'お店にてご予約をキャンセルいたしました。\nメニュー: consultation\n担当: Staff\n日時: 2026-08-10 19:00',
     }]);
   });
 });

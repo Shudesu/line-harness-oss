@@ -29,7 +29,7 @@ export function renderNotificationText(
     case 'rejected':
       return `申し訳ありません、ご希望の枠でお取りできませんでした。\n別の日時で再度お試しください。`;
     case 'cancelled':
-      return `お店の都合により、ご予約がキャンセルされました。${detail}`;
+      return `お店にてご予約をキャンセルいたしました。${detail}`;
     case 'expired':
       return `予約リクエストが 24 時間返信が無かったため、期限切れになりました。${detail}`;
     case 'day_before':
