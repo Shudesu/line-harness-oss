@@ -33,6 +33,7 @@ import {
 import { buildIntroMessage } from '../services/intro-message.js';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
 import { pushImmediateFirstStep } from '../services/immediate-first-step.js';
+import { resolveSendAccount, senderOwnsScenario } from '../services/scenario-sender.js';
 import { notifyAffiliateFriendAdd } from '../services/affiliate-notifier.js';
 import { verifyCallerLineUserId } from '../services/liff-auth.js';
 import { awardActivityMileage } from '../services/activity-mileage.js';
@@ -953,20 +954,40 @@ liffRoutes.get('/auth/callback', async (c) => {
       ref && !ref.startsWith('xh:') ? await getEntryRouteByRefCode(db, ref) : null;
 
     // Same cross-account rule as the follow webhook: a route belonging to a
-    // different account must not suppress THIS account's own friend_add welcome
-    // (its scenario is already blocked by scenarioAllowedForFriendAccount).
-    if (referralRouteForOverride?.scenario_id && accountParam) {
-      const overrideAccount = await getLineAccountByChannelId(db, accountParam);
+    // different account must not suppress THIS account's own friend_add welcome.
+    // "This account" is whoever the referral push above would send through,
+    // which is resolved even when the request names no channel.
+    // `ignoredRouteSender` is set only when the route was dropped.
+    let ignoredRouteSender: { id: string | null } | undefined;
+    if (referralRouteForOverride?.scenario_id) {
       const routeAccountId = await getScenarioAccountId(db, referralRouteForOverride.scenario_id);
-      // No linked-identity exception here, unlike the follow webhook: this path
-      // runs the referral through pushImmediateFirstStep, which cannot send or
-      // enroll it from this channel, so the welcome must stay on.
-      if (overrideAccount && routeAccountId && routeAccountId !== overrideAccount.id) {
-        console.error(
-          `[liff] referral route override ignored: ref=${ref} belongs to account ` +
-            `${routeAccountId}, not ${overrideAccount.id}`,
+      if (routeAccountId) {
+        const channelAccount = accountParam
+          ? await getLineAccountByChannelId(db, accountParam)
+          : null;
+        const sender = await resolveSendAccount(
+          db,
+          accountParam || null,
+          (friend as { line_account_id?: string | null }).line_account_id,
+          channelAccount,
         );
-        referralRouteForOverride = null;
+        const senderId = sender?.id ?? null;
+        // No linked-identity exception here, unlike the follow webhook: this
+        // path runs the referral through pushImmediateFirstStep, which cannot
+        // send or enroll it from this channel, so the welcome must stay on.
+        if (!senderOwnsScenario(
+          senderId ? null : await getLineAccountById(db, routeAccountId),
+          routeAccountId,
+          senderId,
+          c.env.LINE_CHANNEL_ACCESS_TOKEN,
+        )) {
+          console.error(
+            `[liff] referral route override ignored: ref=${ref} belongs to account ` +
+              `${routeAccountId}, not ${senderId ?? 'default token'}`,
+          );
+          referralRouteForOverride = null;
+          ignoredRouteSender = { id: senderId };
+        }
       }
     }
 
@@ -983,6 +1004,21 @@ liffRoutes.get('/auth/callback', async (c) => {
       for (const scenario of scenarios) {
         const scenarioAccountMatch = !scenario.line_account_id || !matchedAccountId || scenario.line_account_id === matchedAccountId;
         if (scenario.trigger_type !== 'friend_add' || !scenario.is_active || !scenarioAccountMatch) {
+          continue;
+        }
+        // With no channel on the request the filter above lets every account
+        // through. A welcome restored by dropping a foreign route must still
+        // be only this sender's own.
+        if (
+          ignoredRouteSender &&
+          scenario.line_account_id &&
+          !senderOwnsScenario(
+            ignoredRouteSender.id ? null : await getLineAccountById(db, scenario.line_account_id),
+            scenario.line_account_id,
+            ignoredRouteSender.id,
+            c.env.LINE_CHANNEL_ACCESS_TOKEN,
+          )
+        ) {
           continue;
         }
         // Per-scenario isolation (matching the follow webhook's loop): one

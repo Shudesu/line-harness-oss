@@ -10,7 +10,6 @@ import {
   enrollFriendInScenario,
   getLineAccountByChannelId,
   getLineAccountById,
-  resolveDefaultLineAccount,
   addTagToFriend,
   jstNow,
   toJstString,
@@ -26,6 +25,7 @@ import {
 import { decorateForFriendPush } from './auto-track.js';
 import { fireEvent } from './event-bus.js';
 import { resolveTagEventAccount, type TagAutomationDispatch } from './tag-automation-context.js';
+import { resolveSendAccount, senderOwnsScenario, type SenderAccount } from './scenario-sender.js';
 
 export interface ImmediatePushContext {
   defaultAccessToken: string;
@@ -90,30 +90,6 @@ export interface ImmediatePushOptions {
    * cascade. Omitted = the event starts a fresh dispatch.
    */
   dispatch?: TagAutomationDispatch;
-}
-
-type SenderAccount = Awaited<ReturnType<typeof getLineAccountById>>;
-
-/**
- * 送信に使うアカウント。
- * friend 自身 → 呼び出し側が指定したチャネル → テナントに1本しか無ければその行。
- * ここで ID を取りこぼすと「正しいチャネルから送られたのに LIFF リンクだけ
- * 持ち主不明」になり、その友だちがグローバルの LIFF 同意画面へ飛ぶ
- * （Codex review round 1 の指摘）。トークンと装飾で同じ行を使うのが要点。
- */
-async function resolveSendAccount(
-  db: D1Database,
-  ctx: ImmediatePushContext,
-  friendAccountId: string | null | undefined,
-  ctxAccount: Awaited<ReturnType<typeof getLineAccountByChannelId>>,
-) {
-  const friendOwnAccount = friendAccountId
-    ? await getLineAccountById(db, friendAccountId)
-    : null;
-  return (
-    (ctx.accountChannelId ? ctxAccount : friendOwnAccount ?? ctxAccount) ??
-    (await resolveDefaultLineAccount(db))
-  );
 }
 
 /**
@@ -194,15 +170,10 @@ export async function pushImmediateFirstStep(
           getFriendById(db, friendId),
           ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
         ]);
-        resolved = await resolveSendAccount(db, ctx, friendRow?.line_account_id, ctxRow);
+        resolved = await resolveSendAccount(db, ctx.accountChannelId, friendRow?.line_account_id, ctxRow);
         senderId = resolved?.id ?? null;
       }
-      // No account means the default token is used: allow it only when that
-      // token is the scenario account's own.
-      const ownsSender = senderId
-        ? senderId === scenarioAccountId
-        : owner?.channel_access_token === ctx.defaultAccessToken;
-      if (!ownsSender) {
+      if (!senderOwnsScenario(owner, scenarioAccountId, senderId, ctx.defaultAccessToken)) {
         console.error(
           `[immediate-first-step] cross-account push blocked: scenario=${scenarioId} ` +
             `(account=${scenarioAccountId}) sender=${senderId ?? 'default token'} friend=${friendId}`,
@@ -433,16 +404,19 @@ export async function pushImmediateFirstStep(
     // Independent D1 reads — resolve concurrently; this sits in front of the
     // reply-token send where latency eats into the token validity window.
     // ctxAccount is the caller-resolved channel (LIFF/OAuth flows), used for
-    // both the push token and the tracked-link owner below.
+    // both the push token and the tracked-link owner below. A bound scenario
+    // already has its sender (boundSender), so it is not read again.
     const [resolvedMeta, resolved, ctxAccount] = await Promise.all([
       resolveMetadata(db, { user_id: friend.user_id, metadata: friend.metadata }),
       resolveStepContent(db, firstStep),
-      ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
+      !scenarioAccountId && ctx.accountChannelId
+        ? getLineAccountByChannelId(db, ctx.accountChannelId)
+        : null,
     ]);
     // 送信に使うアカウントを、変数展開・装飾より前に1回だけ決める（resolveSendAccount）。
     const sendAccount = scenarioAccountId
       ? boundSender
-      : await resolveSendAccount(db, ctx, friend.line_account_id, ctxAccount);
+      : await resolveSendAccount(db, ctx.accountChannelId, friend.line_account_id, ctxAccount);
 
     const expanded = expandVariables(
       resolved.messageContent,

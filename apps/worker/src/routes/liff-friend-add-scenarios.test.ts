@@ -32,6 +32,8 @@ const dbMocks = {
   getLineAccountByChannelId: vi.fn().mockResolvedValue(null),
   getLineAccountById: vi.fn().mockResolvedValue(null),
   getScenarios: vi.fn().mockResolvedValue([]),
+  getScenarioAccountId: vi.fn().mockResolvedValue(null),
+  resolveDefaultLineAccount: vi.fn().mockResolvedValue(null),
   enrollFriendInScenario: vi.fn().mockResolvedValue(null),
   getTrafficPoolBySlug: vi.fn().mockResolvedValue(null),
   getTrafficPoolById: vi.fn().mockResolvedValue(null),
@@ -188,6 +190,34 @@ describe('GET /auth/callback — friend_add auto-enroll delegates to pushImmedia
 
     expect(dbMocks.enrollFriendInScenario).not.toHaveBeenCalled();
     expect(pushImmediateFirstStep).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['the friend row account', 'acct-9', null],
+    ['the default account', null, { id: 'acct-9' }],
+  ])('without an account param, ignores a foreign referral override judged by %s', async (_label, friendAccount, defaultAccount) => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    dbMocks.upsertFriend.mockResolvedValue({
+      id: 'F-new', line_user_id: 'U-new-friend', line_account_id: friendAccount, user_id: null,
+    });
+    dbMocks.getLineAccountById.mockImplementation(async (_db: unknown, id: string) => ({ id }));
+    dbMocks.resolveDefaultLineAccount.mockResolvedValue(defaultAccount);
+    dbMocks.getEntryRouteByRefCode.mockResolvedValue({
+      id: 'er-1', run_account_friend_add_scenarios: 0, tag_id: null,
+      scenario_id: 'scn-foreign', tracked_link_id: null,
+    });
+    dbMocks.getScenarioAccountId.mockResolvedValue('acct-other');
+    dbMocks.getScenarios.mockResolvedValue([
+      { ...FRIEND_ADD_SCENARIO, id: 'scn-mine', line_account_id: 'acct-9' },
+      { ...FRIEND_ADD_SCENARIO, id: 'scn-other', line_account_id: 'acct-other' },
+    ]);
+
+    await callback({ ref: 'r-foreign' });
+
+    expect(dbMocks.enrollFriendInScenario).toHaveBeenCalledTimes(1);
+    expect(dbMocks.enrollFriendInScenario).toHaveBeenCalledWith(DB, 'F-new', 'scn-mine');
+    errorSpy.mockRestore();
+    dbMocks.getLineAccountById.mockResolvedValue(null);
   });
 
   it('account-scoped: enrolls only matching-account scenarios and forwards accountChannelId', async () => {
