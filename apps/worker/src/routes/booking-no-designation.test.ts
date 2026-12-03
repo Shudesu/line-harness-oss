@@ -155,6 +155,23 @@ describe('指名なし予約の割当', () => {
     expect((await book('s1')).status).toBe(201);
   });
 
+  test('メニューを外した・停止した指名なし枠の行に残る予約も、指名なしの時刻をふさぐ', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 'unoffered', 1);
+    addStaff(sqlite, 'stopped', 1);
+    addStaff(sqlite, 's1', 0);
+    addHours(sqlite, 's1');
+    sqlite.prepare("DELETE FROM staff_menus WHERE staff_id = 'unoffered'").run();
+    sqlite.prepare("UPDATE staff SET is_active = 0 WHERE id = 'stopped'").run();
+
+    for (const legacy of ['unoffered', 'stopped']) {
+      addLegacyBooking(legacy);
+      expect(await starts('any')).toEqual([['any', ['11:00']]]);
+      expect((await book('any')).status).toBe(422);
+      sqlite.prepare('DELETE FROM bookings').run();
+    }
+  });
+
   test('受付時間を持つ指名なし枠は、独立した 1 つの枠のまま', async () => {
     addStaff(sqlite, 'any', 1);
     addStaff(sqlite, 's1', 0);

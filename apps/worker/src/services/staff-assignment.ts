@@ -63,11 +63,9 @@ export async function getSalonAvailability(
   const real = offered.filter((s) => !s.is_designation_optional);
   const optional = requested.filter((s) => s.is_designation_optional);
   if (optional.length === 0 || real.length === 0) return getAvailability(db, params);
-  const pooledIds = await findPooledStaffIds(
-    db,
-    params,
-    offered.filter((s) => s.is_designation_optional).map((s) => s.id),
-  );
+  // このメニューを外した行や停止した行にも予約が残り得るので、アカウント全体から探す。
+  // 割当先になるのは real (このメニューを提供する実スタッフ) だけ。
+  const pooledIds = await findPooledStaffIds(db, params);
   if (!optional.some((s) => pooledIds.has(s.id))) return getAvailability(db, params);
 
   // スケジュール・予約・Google カレンダーは 1 回だけ読み、所要時間ごとの計算で使い回す。
@@ -128,18 +126,17 @@ export async function getSalonAvailability(
   return { by_staff, calendar_sync: calendarSync, ...(assignable ? { assignable } : {}) };
 }
 
-/** 受付時間も Google カレンダーも持たない行だけを返す。 */
+/** アカウントの指名なし枠のうち、受付時間も Google カレンダーも持たない行を返す。 */
 async function findPooledStaffIds(
   db: D1Database,
   params: GetAvailabilityParams,
-  staffIds: string[],
 ): Promise<Set<string>> {
   const todayJst = new Date(params.now.getTime() + 9 * 60 * 60_000).toISOString().slice(0, 10);
   const { results } = await db
     .prepare(
       `SELECT s.id
          FROM staff s
-        WHERE s.id IN (SELECT value FROM json_each(?))
+        WHERE s.line_account_id = ? AND s.is_designation_optional = 1
           AND NOT EXISTS (SELECT 1 FROM staff_availability_rules r
                            WHERE r.staff_id = s.id AND r.is_active = 1)
           AND NOT EXISTS (SELECT 1 FROM staff_shifts sh
@@ -147,7 +144,7 @@ async function findPooledStaffIds(
           AND NOT EXISTS (SELECT 1 FROM google_calendar_connections gc
                            WHERE gc.staff_id = s.id AND gc.is_active = 1)`,
     )
-    .bind(JSON.stringify(staffIds), todayJst)
+    .bind(params.lineAccountId, todayJst)
     .all<{ id: string }>();
   return new Set(results.map((r) => r.id));
 }

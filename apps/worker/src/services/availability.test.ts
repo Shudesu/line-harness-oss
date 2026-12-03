@@ -161,8 +161,8 @@ function stubDB(data: StubData): D1Database {
           // 指名なし枠のうち受付時間を持たない行を探すクエリ
           if (sql.includes('NOT EXISTS')) {
             const busy = new Set([...(data.shifts ?? []), ...(data.rules ?? [])].map((r) => r.staff_id));
-            const ids = JSON.parse(args[0] as string) as string[];
-            return { results: ids.filter((id) => !busy.has(id)).map((id) => ({ id })) };
+            const rows = (data.staff ?? []).filter((r) => r.is_designation_optional && !busy.has(r.id));
+            return { results: rows.map((r) => ({ id: r.id })) };
           }
           if (sql.includes('FROM staff') && sql.includes('staff_menus')) {
             const staff = (data.staff ?? []).map((r) => ({

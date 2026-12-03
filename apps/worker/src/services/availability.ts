@@ -288,13 +288,27 @@ export async function loadStaffSchedules(
     }
   }
 
+  // スタッフ x 日付で引けるようにしておく。人数 x 日数ぶん全予約を走査しないため。
+  const bookingsByStaffDate = new Map<string, Interval[]>();
+  for (const b of bookings.results) {
+    const key = staffDateKey(b.staff_id, jstDateStr(new Date(b.starts_at)));
+    const day = bookingsByStaffDate.get(key) ?? [];
+    day.push({ start: jstHHMM(new Date(b.starts_at)), end: jstHHMM(new Date(b.block_ends_at)) });
+    bookingsByStaffDate.set(key, day);
+  }
+
   return {
     shifts: shifts.results,
     rules: rules.results,
     bookings: bookings.results,
+    bookingsByStaffDate,
     googleBusyByStaff,
     calendarSync,
   };
+}
+
+function staffDateKey(staffId: string, date: string): string {
+  return JSON.stringify([staffId, date]);
 }
 
 export type StaffSchedules = Awaited<ReturnType<typeof loadStaffSchedules>>;
@@ -305,7 +319,7 @@ export function buildStaffAvailability(
   menuForCalc: ComputeSlotsInput['menu'],
   params: Pick<GetAvailabilityParams, 'from' | 'to' | 'now' | 'minLeadTimeMinutes'>,
 ): AvailabilityByStaff {
-  const { shifts, rules, bookings, googleBusyByStaff, calendarSync } = schedules;
+  const { shifts, rules, bookingsByStaffDate, googleBusyByStaff, calendarSync } = schedules;
   const minLeadAt = new Date(params.now.getTime() + params.minLeadTimeMinutes * 60_000);
   const slots: AvailabilityByStaff['slots'] = [];
   const hasWorkingHours =
@@ -323,13 +337,8 @@ export function buildStaffAvailability(
     const rule = rules.find((r) => r.staff_id === s.id && r.weekday === weekdayForDate(date));
     const working = shift ?? rule;
     if (!working) continue;
-    const dayBookings = bookings
-      .filter((b) => b.staff_id === s.id)
-      .filter((b) => jstDateStr(new Date(b.starts_at)) === date)
-      .map((b) => ({
-        start: jstHHMM(new Date(b.starts_at)),
-        end: jstHHMM(new Date(b.block_ends_at)),
-      }));
+    // 下で Google の予定を足すので、共有している配列は複製する。
+    const dayBookings = [...(bookingsByStaffDate.get(staffDateKey(s.id, date)) ?? [])];
     const googleBusy = googleBusyByStaff.get(s.id);
     if (googleBusy) dayBookings.push(...googleBusyForJstDate(googleBusy, date));
     const daySlots = computeSlots({
