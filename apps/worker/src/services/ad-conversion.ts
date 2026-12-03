@@ -7,70 +7,77 @@
 
 import {
   getActiveAdPlatforms,
-  getLatestRefTrackingPerClickId,
+  getRefTrackingWithClickIds,
   logAdConversion,
   type AdPlatformConfig,
   type RefTracking,
 } from '@line-crm/db';
-
-const PLATFORMS = {
-  meta: { clickIdType: 'fbclid', send: sendMetaConversion },
-  x: { clickIdType: 'twclid', send: sendXConversion },
-  google: { clickIdType: 'gclid', send: sendGoogleConversion },
-  tiktok: { clickIdType: 'ttclid', send: sendTikTokConversion },
-} as const;
-
-export interface AdConversionResult {
-  platform: string;
-  status: 'sent' | 'failed';
-}
 
 export async function sendAdConversions(
   db: D1Database,
   friendId: string,
   eventName: string,
   eventValue?: number,
-  /** Limit sending to one platform (used by the test endpoint). */
-  platformName?: string,
-): Promise<AdConversionResult[]> {
-  const results: AdConversionResult[] = [];
-  const touches = await getLatestRefTrackingPerClickId(db, friendId);
-  if (!touches.length) return results;
+): Promise<void> {
+  const ref = await getRefTrackingWithClickIds(db, friendId);
+  if (!ref) return;
 
   const platforms = await getActiveAdPlatforms(db);
 
   for (const platform of platforms) {
-    if (platformName && platform.name !== platformName) continue;
-    if (!Object.hasOwn(PLATFORMS, platform.name)) continue;
     const config: AdPlatformConfig = JSON.parse(platform.config);
-    const { clickIdType, send } = PLATFORMS[platform.name as keyof typeof PLATFORMS];
-    // Each platform uses the latest touch that carries its own click ID, so a
-    // later click from another platform does not hide it.
-    const ref = touches.find((t) => t[clickIdType]);
-    const clickId = ref?.[clickIdType];
-    if (!ref || !clickId) continue;
 
     try {
-      await send(config, ref, eventName, eventValue);
-      await logAdConversion(db, {
-        platformId: platform.id, friendId, eventName,
-        clickId, clickIdType, status: 'sent',
-      });
-      results.push({ platform: platform.name, status: 'sent' });
+      switch (platform.name) {
+        case 'meta':
+          if (ref.fbclid) {
+            await sendMetaConversion(config, ref, eventName, eventValue);
+            await logAdConversion(db, {
+              platformId: platform.id, friendId, eventName,
+              clickId: ref.fbclid, clickIdType: 'fbclid', status: 'sent',
+            });
+          }
+          break;
+        case 'x':
+          if (ref.twclid) {
+            await sendXConversion(config, ref, eventName, eventValue);
+            await logAdConversion(db, {
+              platformId: platform.id, friendId, eventName,
+              clickId: ref.twclid, clickIdType: 'twclid', status: 'sent',
+            });
+          }
+          break;
+        case 'google':
+          if (ref.gclid) {
+            await sendGoogleConversion(config, ref, eventName, eventValue);
+            await logAdConversion(db, {
+              platformId: platform.id, friendId, eventName,
+              clickId: ref.gclid, clickIdType: 'gclid', status: 'sent',
+            });
+          }
+          break;
+        case 'tiktok':
+          if (ref.ttclid) {
+            await sendTikTokConversion(config, ref, eventName, eventValue);
+            await logAdConversion(db, {
+              platformId: platform.id, friendId, eventName,
+              clickId: ref.ttclid, clickIdType: 'ttclid', status: 'sent',
+            });
+          }
+          break;
+      }
     } catch (error) {
       await logAdConversion(db, {
         platformId: platform.id,
         friendId,
         eventName,
-        clickId,
+        clickId: ref.fbclid || ref.twclid || ref.gclid || ref.ttclid || '',
         clickIdType: platform.name,
         status: 'failed',
         errorMessage: String(error),
       });
-      results.push({ platform: platform.name, status: 'failed' });
     }
   }
-  return results;
 }
 
 async function sendMetaConversion(

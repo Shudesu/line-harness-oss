@@ -294,38 +294,6 @@ export async function getRefTrackingWithClickIds(
     .first<RefTracking>();
 }
 
-/**
- * For each click ID type, the friend's latest touch carrying it (at most four
- * rows, newest first). One statement reads this friend's rows once through a
- * friend_id index, however many platforms are active.
- */
-export async function getLatestRefTrackingPerClickId(
-  db: D1Database,
-  friendId: string,
-): Promise<RefTracking[]> {
-  const result = await db
-    .prepare(
-      `WITH ranked AS (
-         SELECT *,
-           ROW_NUMBER() OVER (PARTITION BY COALESCE(fbclid, '') != '' ORDER BY created_at DESC) AS fb_rank,
-           ROW_NUMBER() OVER (PARTITION BY COALESCE(gclid, '') != '' ORDER BY created_at DESC) AS g_rank,
-           ROW_NUMBER() OVER (PARTITION BY COALESCE(twclid, '') != '' ORDER BY created_at DESC) AS tw_rank,
-           ROW_NUMBER() OVER (PARTITION BY COALESCE(ttclid, '') != '' ORDER BY created_at DESC) AS tt_rank
-         FROM ref_tracking
-         WHERE friend_id = ?
-       )
-       SELECT * FROM ranked
-       WHERE (COALESCE(fbclid, '') != '' AND fb_rank = 1)
-          OR (COALESCE(gclid, '') != '' AND g_rank = 1)
-          OR (COALESCE(twclid, '') != '' AND tw_rank = 1)
-          OR (COALESCE(ttclid, '') != '' AND tt_rank = 1)
-       ORDER BY created_at DESC`,
-    )
-    .bind(friendId)
-    .all<RefTracking>();
-  return result.results;
-}
-
 export async function getRefTrackingByFriend(
   db: D1Database,
   friendId: string,
