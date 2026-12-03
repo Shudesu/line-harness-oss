@@ -101,10 +101,6 @@ export interface GetAvailabilityParams {
   now: Date;
   minLeadTimeMinutes: number;
   googleCredentials?: GoogleCalendarCredentials;
-  /** Leave 「指名なし」 rows (is_designation_optional) out of the result. */
-  realStaffOnly?: boolean;
-  /** Staff whose duration override applies. Defaults to `staffId`. */
-  durationStaffId?: string;
 }
 
 export interface CalendarSyncState {
@@ -153,7 +149,7 @@ export async function getAvailability(
         WHERE m.id = ?1 AND m.line_account_id = ?3
           AND m.deleted_at IS NULL AND m.is_active = 1`,
     )
-    .bind(params.menuId, params.durationStaffId ?? params.staffId ?? '', params.lineAccountId)
+    .bind(params.menuId, params.staffId ?? '', params.lineAccountId)
     .first<{
       duration_minutes: number;
       buffer_after_minutes: number;
@@ -181,7 +177,6 @@ export async function getAvailability(
              FROM staff s
              INNER JOIN staff_menus sm ON sm.staff_id = s.id AND sm.menu_id = ?2 AND sm.is_offered = 1
             WHERE s.line_account_id = ?1 AND s.is_active = 1 AND s.deleted_at IS NULL
-              ${params.realStaffOnly ? 'AND s.is_designation_optional = 0' : ''}
             ORDER BY s.is_designation_optional DESC, s.sort_order ASC`,
         )
         .bind(params.lineAccountId, params.menuId);
@@ -192,27 +187,43 @@ export async function getAvailability(
   }>();
   if (!staffRows.results.length) return { by_staff: [], calendar_sync: [] };
 
-  const staffIds = staffRows.results.map((s) => s.id);
-  const dates = eachDate(params.from, params.to);
-  const placeholders = staffIds.map(() => '?').join(',');
+  const schedules = await loadStaffSchedules(db, params, staffRows.results);
+  const menuForCalc = {
+    duration_minutes: menu.override_duration ?? menu.duration_minutes,
+    buffer_after_minutes: menu.buffer_after_minutes,
+  };
+  return {
+    by_staff: staffRows.results.map((s) => buildStaffAvailability(s, schedules, menuForCalc, params)),
+    calendar_sync: schedules.calendarSync,
+  };
+}
+
+/** Working hours, bookings and Google busy times for a set of staff. */
+export async function loadStaffSchedules(
+  db: D1Database,
+  params: Pick<GetAvailabilityParams, 'lineAccountId' | 'from' | 'to' | 'googleCredentials'>,
+  staffRows: Array<{ id: string }>,
+) {
+  // 1 パラメータの JSON 配列で渡し、D1 の 1 文 100 バインド上限に人数が当たらないようにする。
+  const staffIdsJson = JSON.stringify(staffRows.map((s) => s.id));
 
   const shifts = await db
     .prepare(
       `SELECT staff_id, work_date, start_time, end_time
          FROM staff_shifts
-        WHERE staff_id IN (${placeholders})
+        WHERE staff_id IN (SELECT value FROM json_each(?))
           AND work_date BETWEEN ? AND ?`,
     )
-    .bind(...staffIds, params.from, params.to)
+    .bind(staffIdsJson, params.from, params.to)
     .all<{ staff_id: string; work_date: string; start_time: string; end_time: string }>();
 
   const rules = await db
     .prepare(
       `SELECT staff_id, weekday, start_time, end_time
          FROM staff_availability_rules
-        WHERE staff_id IN (${placeholders}) AND is_active = 1`,
+        WHERE staff_id IN (SELECT value FROM json_each(?)) AND is_active = 1`,
     )
-    .bind(...staffIds)
+    .bind(staffIdsJson)
     .all<{ staff_id: string; weekday: number; start_time: string; end_time: string }>();
 
   // Coarse range filter: from の前日 00:00 UTC 〜 to の翌日 00:00 UTC で十分な余裕
@@ -225,23 +236,17 @@ export async function getAvailability(
     .prepare(
       `SELECT staff_id, starts_at, block_ends_at
          FROM bookings
-        WHERE staff_id IN (${placeholders})
+        WHERE staff_id IN (SELECT value FROM json_each(?))
           AND status IN ('requested','confirmed')
           AND starts_at < ?
           AND block_ends_at > ?`,
     )
-    .bind(...staffIds, rangeEnd.toISOString(), rangeStart.toISOString())
+    .bind(staffIdsJson, rangeEnd.toISOString(), rangeStart.toISOString())
     .all<{ staff_id: string; starts_at: string; block_ends_at: string }>();
-
-  const menuForCalc = {
-    duration_minutes: menu.override_duration ?? menu.duration_minutes,
-    buffer_after_minutes: menu.buffer_after_minutes,
-  };
-  const minLeadAt = new Date(params.now.getTime() + params.minLeadTimeMinutes * 60_000);
 
   const googleBusyByStaff = new Map<string, Array<{ start: string; end: string }> | null>();
   const calendarSync: CalendarSyncState[] = [];
-  for (const staff of staffRows.results) {
+  for (const staff of staffRows) {
     try {
       const busy = await getStaffGoogleBusy(db, params.googleCredentials ?? {}, {
         lineAccountId: params.lineAccountId,
@@ -260,46 +265,61 @@ export async function getAvailability(
     }
   }
 
-  const by_staff: AvailabilityByStaff[] = [];
-  for (const s of staffRows.results) {
-    const slots: AvailabilityByStaff['slots'] = [];
-    const hasWorkingHours =
-      shifts.results.some((r) => r.staff_id === s.id) ||
-      rules.results.some((r) => r.staff_id === s.id);
-    const syncState = calendarSync.find((state) => state.staff_id === s.id);
-    if (syncState?.configured && !syncState.ok) {
-      by_staff.push({ staff_id: s.id, display_name: s.display_name, slots, has_working_hours: hasWorkingHours });
-      continue;
+  return {
+    shifts: shifts.results,
+    rules: rules.results,
+    bookings: bookings.results,
+    googleBusyByStaff,
+    calendarSync,
+  };
+}
+
+export type StaffSchedules = Awaited<ReturnType<typeof loadStaffSchedules>>;
+
+export function buildStaffAvailability(
+  s: { id: string; display_name: string },
+  schedules: StaffSchedules,
+  menuForCalc: ComputeSlotsInput['menu'],
+  params: Pick<GetAvailabilityParams, 'from' | 'to' | 'now' | 'minLeadTimeMinutes'>,
+): AvailabilityByStaff {
+  const { shifts, rules, bookings, googleBusyByStaff, calendarSync } = schedules;
+  const minLeadAt = new Date(params.now.getTime() + params.minLeadTimeMinutes * 60_000);
+  const slots: AvailabilityByStaff['slots'] = [];
+  const hasWorkingHours =
+    shifts.some((r) => r.staff_id === s.id) || rules.some((r) => r.staff_id === s.id);
+  const result = {
+    staff_id: s.id,
+    display_name: s.display_name,
+    slots,
+    has_working_hours: hasWorkingHours,
+  };
+  const syncState = calendarSync.find((state) => state.staff_id === s.id);
+  if (syncState?.configured && !syncState.ok) return result;
+  for (const date of eachDate(params.from, params.to)) {
+    const shift = shifts.find((r) => r.staff_id === s.id && r.work_date === date);
+    const rule = rules.find((r) => r.staff_id === s.id && r.weekday === weekdayForDate(date));
+    const working = shift ?? rule;
+    if (!working) continue;
+    const dayBookings = bookings
+      .filter((b) => b.staff_id === s.id)
+      .filter((b) => jstDateStr(new Date(b.starts_at)) === date)
+      .map((b) => ({
+        start: jstHHMM(new Date(b.starts_at)),
+        end: jstHHMM(new Date(b.block_ends_at)),
+      }));
+    const googleBusy = googleBusyByStaff.get(s.id);
+    if (googleBusy) dayBookings.push(...googleBusyForJstDate(googleBusy, date));
+    const daySlots = computeSlots({
+      working: [{ start: working.start_time, end: working.end_time }],
+      busy: dayBookings,
+      menu: menuForCalc,
+      granularityMinutes: SLOT_GRANULARITY_MINUTES,
+    });
+    for (const slot of daySlots) {
+      const slotStartUtc = new Date(`${date}T${slot.start}:00+09:00`);
+      if (slotStartUtc < minLeadAt) continue;
+      slots.push({ date, start: slot.start, end: slot.end });
     }
-    for (const date of dates) {
-      const shift = shifts.results.find((r) => r.staff_id === s.id && r.work_date === date);
-      const rule = rules.results.find(
-        (r) => r.staff_id === s.id && r.weekday === weekdayForDate(date),
-      );
-      const working = shift ?? rule;
-      if (!working) continue;
-      const dayBookings = bookings.results
-        .filter((b) => b.staff_id === s.id)
-        .filter((b) => jstDateStr(new Date(b.starts_at)) === date)
-        .map((b) => ({
-          start: jstHHMM(new Date(b.starts_at)),
-          end: jstHHMM(new Date(b.block_ends_at)),
-        }));
-      const googleBusy = googleBusyByStaff.get(s.id);
-      if (googleBusy) dayBookings.push(...googleBusyForJstDate(googleBusy, date));
-      const daySlots = computeSlots({
-        working: [{ start: working.start_time, end: working.end_time }],
-        busy: dayBookings,
-        menu: menuForCalc,
-        granularityMinutes: SLOT_GRANULARITY_MINUTES,
-      });
-      for (const slot of daySlots) {
-        const slotStartUtc = new Date(`${date}T${slot.start}:00+09:00`);
-        if (slotStartUtc < minLeadAt) continue;
-        slots.push({ date, start: slot.start, end: slot.end });
-      }
-    }
-    by_staff.push({ staff_id: s.id, display_name: s.display_name, slots, has_working_hours: hasWorkingHours });
   }
-  return { by_staff, calendar_sync: calendarSync };
+  return result;
 }

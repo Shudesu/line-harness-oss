@@ -5,6 +5,7 @@ import { Hono } from 'hono';
 import type Database from 'better-sqlite3';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import booking from './booking.js';
+import { poolCapacityGuard } from '../services/staff-assignment.js';
 
 // 「指名なし」枠の予約は、仮想スタッフではなく空いている実スタッフに入ること。
 
@@ -131,5 +132,69 @@ describe('指名なし予約の割当', () => {
     const res = await request(`/api/booking/admin/availability?menu_id=menu-1&from=${DATE}&to=${DATE}`);
     const body = (await res.json()) as { by_staff: Array<{ staff_id: string; slots: unknown[] }> };
     expect(body.by_staff.map((e) => [e.staff_id, e.slots.length])).toEqual([['any', 3], ['s1', 3]]);
+  });
+
+  const addLegacyBooking = (staffId: string) =>
+    sqlite
+      .prepare(
+        `INSERT INTO bookings(id,line_account_id,friend_id,staff_id,menu_id,starts_at,ends_at,block_ends_at,
+                              status,price_at_booking,requested_at)
+         VALUES(?,?,'friend-1',?,'menu-1',?,?,?,'confirmed',0,?)`,
+      )
+      .run(`legacy-${staffId}`, ACCOUNT, staffId, AT_10, '2030-01-05T02:00:00.000Z', '2030-01-05T02:00:00.000Z', AT_10);
+
+  test('指名なし枠の行に残っている予約は、実スタッフ 1 名分として数える', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 's1', 0);
+    addStaff(sqlite, 's2', 0);
+    addHours(sqlite, 's1');
+    addHours(sqlite, 's2');
+    addLegacyBooking('any');
+
+    expect((await book('any')).status).toBe(201);
+    expect((await book('any')).status).toBe(422);
+    expect(await starts('any')).toEqual([['any', ['11:00']]]);
+  });
+
+  test('確認後に他の予約が入ったら、残っている予約の分を超えて確保しない', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 's1', 0);
+    addStaff(sqlite, 's2', 0);
+    addLegacyBooking('any');
+    const guard = poolCapacityGuard(
+      { assignable: [], optionalStaffIds: ['any'] },
+      ['s1', 's2'],
+      new Date(AT_10),
+      new Date('2030-01-05T02:00:00.000Z'),
+    );
+    const claim = async () =>
+      (await db.prepare(`SELECT 1 AS ok WHERE 1 = 1${guard.sql}`).bind(...guard.params).first()) !== null;
+
+    expect(await claim()).toBe(true);
+    addLegacyBooking('s1');
+    expect(await claim()).toBe(false);
+  });
+
+  test('実スタッフが 100 人を超えても空き枠を返せる (バインドは 1 つ)', async () => {
+    addStaff(sqlite, 'any', 1);
+    for (let i = 0; i < 120; i++) addStaff(sqlite, `s${i}`, 0);
+    addHours(sqlite, 's119');
+    const bound: number[] = [];
+    const inner = db;
+    db = {
+      batch: (statements: D1PreparedStatement[]) => inner.batch(statements),
+      prepare(sql: string) {
+        const statement = inner.prepare(sql);
+        return {
+          bind(...args: unknown[]) {
+            bound.push(args.length);
+            return statement.bind(...args);
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    expect((await book('any')).status).toBe(201);
+    expect(Math.max(...bound)).toBeLessThanOrEqual(100);
   });
 });

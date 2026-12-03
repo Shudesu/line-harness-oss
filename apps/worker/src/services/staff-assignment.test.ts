@@ -68,7 +68,7 @@ describe('countBookingsByStaffForDate', () => {
       }),
     } as unknown as D1Database;
     await countBookingsByStaffForDate(db, ['s1'], '2026-05-09');
-    expect(bound).toEqual(['s1', '2026-05-08T15:00:00.000Z', '2026-05-09T15:00:00.000Z']);
+    expect(bound).toEqual(['["s1"]', '2026-05-08T15:00:00.000Z', '2026-05-09T15:00:00.000Z']);
   });
 
   test('枠を占有しないステータスは数えない', async () => {

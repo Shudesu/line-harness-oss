@@ -159,7 +159,11 @@ function stubDB(data: StubData): D1Database {
         },
         async all() {
           if (sql.includes('FROM staff') && sql.includes('staff_menus')) {
-            const staff = data.staff ?? [];
+            const staff = (data.staff ?? []).map((r) => ({
+              ...r,
+              duration_minutes: data.menu?.duration_minutes,
+              buffer_after_minutes: data.menu?.buffer_after_minutes,
+            }));
             return { results: sql.includes('s.id = ?3') ? staff.filter((r) => r.id === args[2]) : staff };
           }
           if (sql.includes('FROM staff_shifts')) {
