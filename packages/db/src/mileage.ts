@@ -340,9 +340,11 @@ function existingReferralMileageCounterpart(
     suffixValues = [suffix.slice(referredPrefix.length), referredUserId, referredUserId,
       referredFriendId, referredUserId, referredUserId];
   }
+  // Unary + keeps SQLite off the rule index: the lookup must stay bounded by
+  // this introducer's own ledger rows, not by every grant of the rule.
   return {
     sql: `FROM mileage_ledger legacy
-      WHERE legacy.program_id = ? AND legacy.mileage_rule_id = ?
+      WHERE legacy.program_id = ? AND +legacy.mileage_rule_id = ?
         AND legacy.beneficiary_friend_id IN (
           SELECT ? UNION SELECT linked.id FROM friends linked WHERE linked.user_id = ?
         )

@@ -922,6 +922,24 @@ describe('configurable mileage rules', () => {
     }
   });
 
+  it('looks up earlier referral grants through the introducer index', async () => {
+    seedReferrer(null);
+    const prepare = vi.spyOn(db, 'prepare');
+    await applyMileageRulesForEvent(db, {
+      eventType: 'booking_created', source: 'booking', sourceEventId: 'plan-booking',
+      friendId: 'friend-1', occurredAt: '2026-08-05T10:00:00.000+09:00',
+    });
+    await processPendingMileageEvents(db, { now: '2026-08-10T10:00:00.000+09:00' });
+    const lookups = prepare.mock.calls.map(([sql]) => sql).filter((sql) =>
+      sql.includes('INSERT OR IGNORE INTO mileage_ledger') && sql.includes("'$.beneficiaryType'"));
+    expect(lookups).toHaveLength(1);
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${lookups[0]}`)
+      .all(...Array(lookups[0].split('?').length - 1).fill(null)) as { detail: string }[];
+    expect(plan.map((row) => row.detail).filter((detail) => / legacy( |$)/.test(detail))).toEqual([
+      expect.stringContaining('idx_mileage_ledger_friend (program_id=? AND beneficiary_friend_id=?'),
+    ]);
+  });
+
   it('does not award quality miles for a self-referral', async () => {
     sqlite.prepare(
       `INSERT INTO affiliates (id, name, code, friend_id)
