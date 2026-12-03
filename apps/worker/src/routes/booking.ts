@@ -1,3 +1,7 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { timingSafeEqualString } from '@line-crm/shared';
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import { calendarCredentialsFromEnv, calendarBrokerAvailable, calendarBrokerRequest, isBrokerRefreshToken } from '../services/google-calendar-broker.js';
 // Booking feature HTTP routes.
 //
 // LIFF-facing endpoints live under /api/liff/booking/* (auth-bypassed by
@@ -27,6 +31,7 @@ import {
 } from '../services/booking-idempotency.js';
 import { sendBookingNotification } from '../services/booking-notifier.js';
 import { insertConfirmationReminders } from '../services/booking-confirm.js';
+import { cancelMeetConsultation } from '../services/meet-consultation-reminders.js';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
 import {
   DEFAULT_ACCOUNT_SETTINGS,
@@ -39,23 +44,18 @@ import {
   buildGoogleOAuthAuthorizationUrl,
   exchangeGoogleOAuthCode,
   googleOAuthConfigured,
+  directGoogleOAuthConfigured,
   revokeGoogleOAuthToken,
   signGoogleOAuthState,
   verifyGoogleOAuthState,
 } from '../services/google-oauth.js';
 
-const booking = new Hono<Env>();
+const booking = createAuthorizedRouter<Env>();
 const GOOGLE_OAUTH_CALLBACK_PATH = '/api/booking/google-calendar/oauth/callback';
 const GOOGLE_OAUTH_STATE_TTL_MS = 10 * 60_000;
 
-function googleCredentials(env: Env['Bindings']) {
-  return {
-    email: env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
-    privateKey: env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY,
-    oauthClientId: env.GOOGLE_OAUTH_CLIENT_ID,
-    oauthClientSecret: env.GOOGLE_OAUTH_CLIENT_SECRET,
-  };
-}
+const googleCredentials = calendarCredentialsFromEnv;
+const GOOGLE_BROKER_COOKIE = '__Host-google-calendar-state';
 
 function googleOAuthRedirectUri(requestUrl: string): string {
   return new URL(GOOGLE_OAUTH_CALLBACK_PATH, requestUrl).toString();
@@ -1213,7 +1213,14 @@ booking.post('/api/booking/admin/staff/:id/google-calendar/oauth/start', async (
   if (!googleOAuthConfigured(credentials)) {
     return c.json({ error: 'google_oauth_not_configured' }, 503);
   }
+  const broker = !directGoogleOAuthConfigured(credentials);
+  if (broker && !await calendarBrokerAvailable(credentials)) {
+    return c.json({ error: 'google_calendar_temporarily_unavailable' }, 503);
+  }
+  const browserNonce = broker ? crypto.randomUUID() : undefined;
   const state = await signGoogleOAuthState({
+    broker,
+    browserNonce,
     accountId,
     staffId,
     expiresAt: Date.now() + GOOGLE_OAUTH_STATE_TTL_MS,
@@ -1222,6 +1229,11 @@ booking.post('/api/booking/admin/staff/:id/google-calendar/oauth/start', async (
       return resolveCorsOrigin(c.env, origin, c.req.url) === origin ? origin : undefined;
     })(),
   }, c.env.API_KEY);
+  if (broker) {
+    const result = await calendarBrokerRequest<{ authorization_url: string }>(credentials, 'start', { state });
+    setCookie(c, GOOGLE_BROKER_COOKIE, browserNonce!, { httpOnly: true, secure: true, sameSite: 'Lax', path: '/', maxAge: 600 });
+    return c.json(result);
+  }
   const authorizationUrl = buildGoogleOAuthAuthorizationUrl({
     clientId: credentials.oauthClientId!,
     redirectUri: googleOAuthRedirectUri(c.req.url),
@@ -1233,12 +1245,20 @@ booking.post('/api/booking/admin/staff/:id/google-calendar/oauth/start', async (
 // Google redirects here without an admin Authorization header. authMiddleware has a narrow
 // GET-only exception for this exact path; signed state binds the callback to staff/account.
 booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  c.header('Referrer-Policy', 'no-referrer');
   let staffId: string | null = null;
   let adminOrigin: string | undefined;
   try {
     const state = c.req.query('state');
     if (!state) throw new Error('google_oauth_state_missing');
     const payload = await verifyGoogleOAuthState(state, c.env.API_KEY);
+    if (payload.broker) {
+      if (!payload.browserNonce || !await timingSafeEqualString(getCookie(c, GOOGLE_BROKER_COOKIE), payload.browserNonce)) {
+        throw new Error('google_oauth_browser_mismatch');
+      }
+      deleteCookie(c, GOOGLE_BROKER_COOKIE, { path: '/', secure: true });
+    }
     staffId = payload.staffId;
     adminOrigin = payload.adminOrigin;
     if (c.req.query('error')) {
@@ -1246,18 +1266,25 @@ booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
     }
     const code = c.req.query('code');
     const credentials = googleCredentials(c.env);
-    if (!code || !googleOAuthConfigured(credentials)) {
+    const ticket = c.req.query('broker_ticket');
+    if (!(payload.broker ? ticket : code) || !googleOAuthConfigured(credentials)) {
       throw new Error('google_oauth_callback_invalid');
     }
     if (!(await assertStaffInAccount(c.env.DB, payload.staffId, payload.accountId))) {
       throw new Error('google_oauth_staff_invalid');
     }
-    const token = await exchangeGoogleOAuthCode({
-      code,
+    const token = payload.broker
+      ? await calendarBrokerRequest<{ accessToken: string; refreshToken: string; expiresIn: number; state: string }>(credentials, 'token', { action: 'redeem', ticket: ticket! })
+      : await exchangeGoogleOAuthCode({
+      code: code!,
       clientId: credentials.oauthClientId!,
       clientSecret: credentials.oauthClientSecret!,
       redirectUri: googleOAuthRedirectUri(c.req.url),
     });
+
+    if (payload.broker && (!('state' in token) || typeof token.state !== 'string' || !await timingSafeEqualString(token.state, state) || !isBrokerRefreshToken(token.refreshToken))) {
+      throw new Error('google_oauth_handoff_mismatch');
+    }
 
     // Verify the granted account immediately before persisting the long-lived token.
     const client = new GoogleCalendarClient({ calendarId: 'primary', accessToken: token.accessToken });
@@ -1343,7 +1370,8 @@ booking.get('/api/booking/admin/staff/:id/google-calendar', async (c) => {
       email: c.env.GOOGLE_SERVICE_ACCOUNT_EMAIL ?? null,
     },
     oauth: {
-      configured: googleOAuthConfigured(googleCredentials(c.env)),
+      configured: directGoogleOAuthConfigured(googleCredentials(c.env)) || await calendarBrokerAvailable(googleCredentials(c.env)),
+      managed: Boolean(c.env.GOOGLE_CALENDAR_TENANT_ID),
     },
   });
 });
@@ -1431,8 +1459,16 @@ booking.delete('/api/booking/admin/staff/:id/google-calendar', async (c) => {
   if (connection?.auth_type === 'oauth') {
     const token = connection.refresh_token ?? connection.access_token;
     if (token) {
-      await revokeGoogleOAuthToken(token).catch((error) =>
-        console.error('Google OAuth revoke failed during disconnect:', error));
+      try {
+        if (isBrokerRefreshToken(token)) {
+          await calendarBrokerRequest(googleCredentials(c.env), 'token', { action: 'revoke', refreshToken: token });
+        } else {
+          await revokeGoogleOAuthToken(token);
+        }
+      } catch {
+        // Keep the credential so a failed revocation can be retried.
+        return c.json({ error: 'google_calendar_disconnect_failed' }, 502);
+      }
     }
   }
   await c.env.DB
@@ -1595,9 +1631,11 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const id = c.req.param('id');
   const b = await c.req.json<{ action: BookingAction }>();
   const row = await c.env.DB
-    .prepare(`SELECT id, status, starts_at FROM bookings WHERE id = ? AND line_account_id = ?`)
+    .prepare(
+      `SELECT id, status, starts_at, external_event_id FROM bookings WHERE id = ? AND line_account_id = ?`,
+    )
     .bind(id, accountId)
-    .first<{ id: string; status: BookingStatus; starts_at: string }>();
+    .first<{ id: string; status: BookingStatus; starts_at: string; external_event_id: string | null }>();
   if (!row) return c.json({ error: 'not_found' }, 404);
   if (!canTransition(row.status, b.action)) {
     return c.json({ error: 'invalid_transition' }, 409);
@@ -1646,6 +1684,17 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
       )
       .bind(id)
       .run();
+    // オートウェビナーの即時予約は、予約の Google Calendar 予定 (external_event_id)
+    // に Meet 個別相談とそのリマインドを紐づけている。予約だけ取り消すと相談が
+    // confirmed のまま残り、取り消した相談の Meet 参加リンクが送られ続けるため、
+    // 相談とリマインドも一緒に取り消す。
+    if (row.external_event_id) {
+      try {
+        await cancelMeetConsultation(c.env.DB, row.external_event_id);
+      } catch (error) {
+        console.error('Meet consultation cancel failed:', error);
+      }
+    }
     c.executionCtx.waitUntil(
       removeBookingFromGoogle(c.env.DB, googleCredentials(c.env), id).catch((error) =>
         console.error('Google Calendar delete failed:', error),

@@ -1,5 +1,7 @@
 'use client'
 
+import { MessagePreview } from '@/components/messages/message-composer'
+
 import { useEffect, useState } from 'react'
 import { api } from '@/lib/api'
 import { Banner } from '@cloudflare/kumo/components/banner'
@@ -52,7 +54,8 @@ export default function BulkPreviewModal({ open, scenarioId, onClose }: Props) {
 
   return (
     <Dialog.Root open={open} onOpenChange={(nextOpen) => { if (!nextOpen) onClose() }}>
-      <Dialog className="max-h-[80vh] w-full max-w-2xl overflow-y-auto p-6">
+      {/* 幅は Kumo の size で変える（PC は既定で 384px）。max-w-* はスマホで左右の余白を消す */}
+      <Dialog className="max-h-[80vh] overflow-y-auto p-6">
         <div className="flex items-center justify-between mb-4">
           <Dialog.Title className="text-lg font-semibold text-kumo-strong">一括プレビュー</Dialog.Title>
           <Button
@@ -96,9 +99,9 @@ export default function BulkPreviewModal({ open, scenarioId, onClose }: Props) {
                   <span className="text-xs text-blue-600">{s.messageType}</span>
                   <span className="text-gray-400 group-open:rotate-90 transition-transform">▶</span>
                 </summary>
-                <pre className="mt-2 text-xs text-gray-700 whitespace-pre-wrap break-words bg-gray-50 p-2 rounded max-h-48 overflow-y-auto">
-                  {s.messageContent}
-                </pre>
+                <div className="mt-2 text-xs text-gray-700 whitespace-pre-wrap break-words bg-gray-50 p-2 rounded max-h-48 overflow-y-auto">
+                  <MessagePreview messageType={s.messageType} messageContent={s.messageContent} />
+                </div>
               </details>
             ))}
           </div>

@@ -1,3 +1,7 @@
+import { timingSafeEqualString } from '@line-crm/shared';
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { staffRouteAllowed } from '../middleware/staff-policy.js';
+import { requireAccess } from '../middleware/auth.js';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { LineClient } from '@line-crm/line-sdk';
@@ -55,7 +59,7 @@ import {
  *   特定できないため転送のみ (reply token は webhook 受信者=worker しか持たない
  *   ので実運用では到達しない)。narrowcast は宛先が確定しないため転送のみ。
  */
-const lineProxy = new Hono<Env>();
+const lineProxy = createAuthorizedRouter<Env>();
 
 // LINE message payloads are small (multicast: 500 recipients + 5 messages).
 // 1 MiB matches the webhook body cap and bounds memory before upstream fetch.
@@ -151,10 +155,12 @@ function asMessages(value: unknown): Message[] {
  * or the env default token. Returns a Response on auth/validation failure.
  */
 async function resolveCaller(c: Context<Env>, token: string): Promise<ResolvedCaller | Response> {
+  const denied = await requireAccess(c); if (denied) return denied;
   const accounts = await getLineAccounts(c.env.DB);
   const active = accounts.filter((a) => a.is_active);
 
-  const byChannelToken = active.find((a) => a.channel_access_token === token);
+  const matches = await Promise.all(active.map(a => timingSafeEqualString(a.channel_access_token, token)));
+  const byChannelToken = active.find((_, index) => matches[index]);
   if (byChannelToken) {
     return {
       upstreamToken: token,
@@ -163,7 +169,7 @@ async function resolveCaller(c: Context<Env>, token: string): Promise<ResolvedCa
       accountCount: active.length,
     };
   }
-  if (token === c.env.LINE_CHANNEL_ACCESS_TOKEN) {
+  if (await timingSafeEqualString(token, c.env.LINE_CHANNEL_ACCESS_TOKEN)) {
     return {
       upstreamToken: token,
       lineAccountId: null,
@@ -175,6 +181,11 @@ async function resolveCaller(c: Context<Env>, token: string): Promise<ResolvedCa
   // harness API キー経路 — worker 側でチャネルトークンを解決する。
   const staff = await authenticateApiToken(c, token);
   if (!staff) return c.json(AUTH_FAILED, 401);
+  if (!staffRouteAllowed(staff, c.req.method.toUpperCase(), new URL(c.req.url).pathname, c.env)) {
+    return c.json({ message: 'この操作には管理者以上の権限が必要です' }, 403);
+  }
+  // Raw LINE proxy exposes a wider API than the message-scope allowlist.
+  if (staff.apiScopes != null) return c.json({message:'Scoped keys cannot use the LINE proxy'},403);
 
   const requestedId = c.req.header('X-Line-Account-Id');
   let account: LineAccount | undefined;
@@ -272,22 +283,16 @@ async function createFriendForRecipient(
       console.error('[line-proxy] getProfile failed for', userId, err);
     }
 
-    const friend = await upsertFriend(db, {
+    // 'fill': written atomically with the new row, but never rebinds a row
+    // that already has an account (an outgoing push is not a follow).
+    return await upsertFriend(db, {
       lineUserId: userId,
       displayName: profile?.displayName ?? null,
       pictureUrl: profile?.pictureUrl ?? null,
       statusMessage: profile?.statusMessage ?? null,
+      lineAccountId,
+      accountMode: 'fill',
     });
-
-    if (lineAccountId) {
-      await db
-        .prepare(
-          'UPDATE friends SET line_account_id = ? WHERE id = ? AND line_account_id IS NULL',
-        )
-        .bind(lineAccountId, friend.id)
-        .run();
-    }
-    return friend;
   } catch (err) {
     console.error('[line-proxy] friend creation failed for', userId, err);
     return null;
