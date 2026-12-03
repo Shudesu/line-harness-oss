@@ -66,7 +66,7 @@ function setup() {
       lineAccountId,
       'https://worker.example',
     );
-  return { ...s, link, follow };
+  return { ...s, env, link, follow };
 }
 
 test('ref + tag from a referral link opened before the friend add are recorded on follow', async () => {
@@ -139,5 +139,20 @@ test('race: follow finished before the pending click was saved → re-link after
   const friend = s.sqlite.prepare(`SELECT id FROM friends WHERE line_user_id = 'U-new-user'`).get() as { id: string };
   await applyPendingReferral(s.db, { lineUserId: 'U-new-user', lineAccountId: null, friendId: friend.id, defaultAccessToken: 'token', workerUrl: 'https://worker.example' });
   expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = ?`).get(friend.id)).toEqual({ ref_code: 'campaign-a' });
+  expect(s.sqlite.prepare(`SELECT tag_id FROM friend_tags WHERE friend_id = ?`).all(friend.id)).toEqual([{ tag_id: 'TAG-ref' }]);
+}, 10_000);
+
+test('main bot registered without login_channel_id: LIFF parks under the same account the follow webhook uses', async () => {
+  const s = setup();
+  s.env.LINE_CHANNEL_SECRET = 'env-secret';
+  s.sqlite
+    .prepare(`INSERT INTO line_accounts (id, channel_id, name, channel_access_token, channel_secret) VALUES ('ACC-main', 'c-main', 'main', 't', 'env-secret')`)
+    .run();
+
+  expect((await s.link('campaign-a')).status).toBe(404);
+  await s.follow('ACC-main');
+
+  const friend = s.sqlite.prepare(`SELECT id, ref_code FROM friends WHERE line_user_id = 'U-new-user'`).get() as { id: string; ref_code: string | null };
+  expect(friend.ref_code).toBe('campaign-a');
   expect(s.sqlite.prepare(`SELECT tag_id FROM friend_tags WHERE friend_id = ?`).all(friend.id)).toEqual([{ tag_id: 'TAG-ref' }]);
 }, 10_000);
