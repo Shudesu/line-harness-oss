@@ -156,3 +156,19 @@ test('main bot registered without login_channel_id: LIFF parks under the same ac
   expect(friend.ref_code).toBe('campaign-a');
   expect(s.sqlite.prepare(`SELECT tag_id FROM friend_tags WHERE friend_id = ?`).all(friend.id)).toEqual([{ tag_id: 'TAG-ref' }]);
 }, 10_000);
+
+test('a sibling account friend appearing during the late re-check is not given the referral', async () => {
+  const s = setup();
+  s.sqlite.exec(`
+    INSERT INTO line_accounts (id, channel_id, name, channel_access_token, channel_secret) VALUES ('ACC-sibling', 'c-sib', 'sibling', 't', 's');
+    CREATE TRIGGER sibling_follow AFTER INSERT ON ref_tracking BEGIN
+      INSERT INTO friends (id, line_user_id, line_account_id) VALUES ('F-sib', 'U-new-user', 'ACC-sibling');
+    END;
+  `);
+
+  expect((await s.link('campaign-a')).status).toBe(404);
+
+  expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'F-sib'`).get()).toEqual({ ref_code: null });
+  expect(s.sqlite.prepare(`SELECT count(*) n FROM friend_tags WHERE friend_id = 'F-sib'`).get()).toEqual({ n: 0 });
+  expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking`).get()).toEqual({ friend_id: null });
+}, 10_000);

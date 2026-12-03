@@ -1292,7 +1292,8 @@ liffRoutes.post('/api/liff/link', async (c) => {
           // 競合対策: 保存前に follow が友だちを作り終えていると follow 側は保留行を
           // 見つけられない。保存後にもう一度友だちを探し、いれば結び直す。
           const late = await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId);
-          if (late) {
+          // この関数は該当アカウントに行が無いと兄弟アカウントの行を返すため、完全一致だけ結ぶ。
+          if (late && (late.line_account_id ?? null) === pendingAccountId) {
             await applyPendingReferral(db, {
               lineUserId,
               lineAccountId: pendingAccountId,
