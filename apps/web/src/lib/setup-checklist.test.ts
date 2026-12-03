@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, nextSetupStep, setupSteps, setupChecklistKey, shouldShowSetupChecklist,
+  completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, claimConnectRedirect, nextSetupStep, setupSteps, setupChecklistKey, shouldShowSetupChecklist,
   type SetupEvidence,
 } from './setup-checklist'
 
@@ -80,5 +80,13 @@ describe('setup checklist', () => {
     const a = setupChecklistKey('lh_setup_checklist_done', 'https://a.example.workers.dev')
     const b = setupChecklistKey('lh_setup_checklist_done', 'https://b.example.workers.dev')
     expect(a).not.toBe(b)
+  })
+
+  it('接続画面への自動移動は1回だけ。記録できないときは移動しない', () => {
+    const saved = new Map<string, string>()
+    const storage = () => ({ getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => void saved.set(k, v) })
+    expect(claimConnectRedirect(storage, 'k')).toBe(true)
+    expect(claimConnectRedirect(storage, 'k')).toBe(false)
+    expect(claimConnectRedirect(() => { throw new Error('blocked') }, 'k')).toBe(false)
   })
 })
