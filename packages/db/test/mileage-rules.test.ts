@@ -910,7 +910,7 @@ describe('configurable mileage rules', () => {
     const current = await postMileageEntry(db, {
       ...shared, beneficiaryUserId: null, sourceEventId: 'new-subject-event',
       idempotencyKey: 'rule:builtin-referral-booking-created:identity:friend:friend-referrer:subject:shared-subject',
-      metadata: { ruleId: shared.mileageRuleId, beneficiaryType: 'referrer', referredUserId: 'a-different-actor' },
+      metadata: { ruleId: shared.mileageRuleId, beneficiaryType: 'referrer', referredUserId: 'user-1' },
     });
     if (legacyMetadata === 'referrer') {
       expect(current).toEqual(legacy);
@@ -922,7 +922,7 @@ describe('configurable mileage rules', () => {
     }
   });
 
-  it('looks up earlier referral grants through the introducer index', async () => {
+  it('looks up earlier referral grants by exact idempotency key', async () => {
     seedReferrer(null);
     const prepare = vi.spyOn(db, 'prepare');
     await applyMileageRulesForEvent(db, {
@@ -936,8 +936,24 @@ describe('configurable mileage rules', () => {
     const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${lookups[0]}`)
       .all(...Array(lookups[0].split('?').length - 1).fill(null)) as { detail: string }[];
     expect(plan.map((row) => row.detail).filter((detail) => / legacy( |$)/.test(detail))).toEqual([
-      expect.stringContaining('idx_mileage_ledger_friend (program_id=? AND beneficiary_friend_id=?'),
+      expect.stringContaining('(program_id=? AND idempotency_key=?)'),
     ]);
+  });
+
+  it('rewards the referred friend again after they move to a different UUID', async () => {
+    seedReferrer(null);
+    for (const userId of ['user-1', 'user-other']) {
+      if (userId === 'user-other') {
+        sqlite.prepare(`INSERT INTO users (id, display_name) VALUES ('user-other', '別の人')`).run();
+        sqlite.prepare(`UPDATE friends SET user_id = 'user-other' WHERE id = 'friend-1'`).run();
+      }
+      await applyMileageRulesForEvent(db, {
+        eventType: 'booking_created', source: 'booking', sourceEventId: `reassigned-${userId}`,
+        friendId: 'friend-1', occurredAt: '2026-08-05T10:00:00.000+09:00',
+      });
+      await processPendingMileageEvents(db, { now: '2026-08-10T10:00:00.000+09:00' });
+    }
+    expect((await getMileageSummaryForFriend(db, 'friend-referrer')).available).toBe(100);
   });
 
   it('does not award quality miles for a self-referral', async () => {

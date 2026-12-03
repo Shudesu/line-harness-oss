@@ -294,7 +294,12 @@ function legacyMileageCounterpart(
   };
 }
 
-/** Reuse an immutable referral grant even after either person links a UUID. */
+/**
+ * Reuse an immutable referral grant even after either person links a UUID.
+ * Candidate keys come only from today's explicit identities, so a friend moved
+ * to a different UUID is a different person. Each candidate is an exact lookup
+ * on the unique key index; cost does not grow with the introducer's history.
+ */
 function existingReferralMileageCounterpart(
   input: PostMileageEntryInput,
   programId: string,
@@ -315,49 +320,46 @@ function existingReferralMileageCounterpart(
   ));
   if (!scope) return null;
   const suffix = input.idempotencyKey.slice(`${rulePrefix}${scope}:${identity}:`.length);
-  const metadataValue = (key: string) =>
-    `json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.${key}')`;
+  const beneficiaryUserId = input.beneficiaryUserId ?? null;
   const referredFriendId = typeof input.metadata.referredFriendId === 'string'
     ? input.metadata.referredFriendId : null;
   const referredUserId = typeof input.metadata.referredUserId === 'string'
     ? input.metadata.referredUserId : null;
-  const referredIdentity = referredUserId ? `user:${referredUserId}` : `friend:${referredFriendId}`;
-  const referredPrefix = `referred:${referredIdentity}`;
-  let suffixSql = '?';
-  let referredSql = '';
+  const referredPrefix = `referred:${referredUserId ? `user:${referredUserId}` : `friend:${referredFriendId}`}`;
+  let suffixSql = 'SELECT ? AS value';
   let suffixValues: (string | null)[] = [suffix];
   if (scope === 'referrer' && referredFriendId
       && (suffix === referredPrefix || suffix.startsWith(`${referredPrefix}:subject:`))) {
-    // Reconstruct the old key from the identities recorded at grant time,
-    // then compare the actual people using today's explicit UUID links.
-    suffixSql = `('referred:' || CASE WHEN ${metadataValue('referredUserId')} IS NOT NULL
-      THEN 'user:' || ${metadataValue('referredUserId')}
-      ELSE 'friend:' || ${metadataValue('referredFriendId')} END || ?)`;
-    referredSql = `AND ((? IS NOT NULL AND ${metadataValue('referredUserId')} = ?)
-      OR EXISTS (SELECT 1 FROM friends referred
-        WHERE referred.id = ${metadataValue('referredFriendId')}
-          AND (referred.id = ? OR (? IS NOT NULL AND referred.user_id = ?))))`;
-    suffixValues = [suffix.slice(referredPrefix.length), referredUserId, referredUserId,
-      referredFriendId, referredUserId, referredUserId];
+    // The referred person may have been keyed by UUID or by any of their
+    // currently linked friend rows. 'x' || NULL is NULL and never matches.
+    const tail = suffix.slice(referredPrefix.length);
+    suffixSql = `SELECT 'referred:user:' || ? || ? AS value
+      UNION SELECT 'referred:friend:' || ? || ?
+      UNION SELECT 'referred:friend:' || id || ? FROM friends WHERE user_id = ?`;
+    suffixValues = [referredUserId, tail, referredFriendId, tail, tail, referredUserId];
   }
-  // Unary + keeps SQLite off the rule index: the lookup must stay bounded by
-  // this introducer's own ledger rows, not by every grant of the rule.
+  // The referred UUID is also an introducer candidate: older code stamped it on
+  // an unlinked introducer. The friend filter keeps it in the introducer's wallet.
   return {
     sql: `FROM mileage_ledger legacy
-      WHERE legacy.program_id = ? AND +legacy.mileage_rule_id = ?
-        AND legacy.beneficiary_friend_id IN (
-          SELECT ? UNION SELECT linked.id FROM friends linked WHERE linked.user_id = ?
+      WHERE legacy.program_id = ? AND legacy.idempotency_key IN (
+          SELECT ? || introducer.value || ':' || suffix.value
+            FROM (SELECT 'user:' || ? AS value
+                  UNION SELECT 'user:' || ?
+                  UNION SELECT 'friend:' || ?
+                  UNION SELECT 'friend:' || id FROM friends WHERE user_id = ?) introducer
+           CROSS JOIN (${suffixSql}) suffix
+        )
+        AND +legacy.mileage_rule_id = ?
+        AND +legacy.beneficiary_friend_id IN (
+          SELECT ? UNION SELECT id FROM friends WHERE user_id = ?
         )
         AND legacy.entry_type = 'grant'
-        AND ${metadataValue('beneficiaryType')} = 'referrer'
-        AND ${metadataValue('ruleId')} = legacy.mileage_rule_id
-        AND legacy.idempotency_key = ? || CASE WHEN legacy.beneficiary_user_id IS NOT NULL
-          THEN 'user:' || legacy.beneficiary_user_id
-          ELSE 'friend:' || legacy.beneficiary_friend_id END || ':' || ${suffixSql}
-        ${referredSql}`,
-    values: [programId, input.mileageRuleId, input.beneficiaryFriendId,
-      input.beneficiaryUserId ?? null,
-      `${rulePrefix}${scope}:`, ...suffixValues],
+        AND json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.beneficiaryType') = 'referrer'
+        AND json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.ruleId') = legacy.mileage_rule_id`,
+    values: [programId, `${rulePrefix}${scope}:`, beneficiaryUserId, referredUserId,
+      input.beneficiaryFriendId, beneficiaryUserId, ...suffixValues,
+      input.mileageRuleId, input.beneficiaryFriendId, beneficiaryUserId],
   };
 }
 
