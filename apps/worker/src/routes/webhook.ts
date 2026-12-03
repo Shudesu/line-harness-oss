@@ -1,3 +1,6 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { timingSafeEqualString } from '@line-crm/shared';
+import { handleXGateWebhook } from '../services/x-gate-webhook.js';
 import { Hono } from 'hono';
 import { verifySignature, LineClient } from '@line-crm/line-sdk';
 import type { WebhookRequestBody, WebhookEvent, TextEventMessage } from '@line-crm/line-sdk';
@@ -13,21 +16,71 @@ import {
   jstNow,
   getEntryRouteByRefCode,
   getMessageTemplateById,
+  recordSignatureFailure,
+  recordSignatureSuccess,
+  UNATTRIBUTED_ACCOUNT_ID,
 } from '@line-crm/db';
-import type { EntryRoute, Friend } from '@line-crm/db';
+import type { EntryRoute, Friend, LineAccount } from '@line-crm/db';
 import { fireEvent } from '../services/event-bus.js';
 import { matchAndReply } from '../services/auto-reply.js';
 import { buildMessage } from '../services/step-delivery.js';
 import { pushImmediateFirstStep } from '../services/immediate-first-step.js';
 import type { Env } from '../index.js';
+import { awardActivityMileage } from '../services/activity-mileage.js';
+import { replyViaHarnessProxy } from '../services/line-proxy-send.js';
+import type { HarnessProxyDispatch } from '../services/line-proxy-send.js';
+import { dispatchLineProxyLocally } from '../services/local-line-proxy.js';
+import { ensureSchedulerArmed } from '../durable-objects/tenant-scheduler.js';
 
-const webhook = new Hono<Env>();
+const webhook = createAuthorizedRouter<Env>();
 
 // LINE webhook bodies are small (events array). Cap defends against unauthenticated
 // large-payload DoS before signature verification (#104). 1 MiB leaves room for
 // bursty batched deliveries (~100 events × ~5 KB) while still well below the
 // 128 MB Cloudflare Workers memory ceiling.
 const MAX_WEBHOOK_BODY_SIZE = 1024 * 1024; // 1 MiB
+
+// ── Signature-verification failure/success recording (B-05) ─────────────────
+//
+// The endpoint must keep answering 200 (LINE retries / treats non-2xx as
+// delivery failure), but a wrong or missing Channel secret silently discards
+// every event — previously only console.error. We now persist counts and
+// timestamps in the account_settings KVS (`health:sig_fail` / `health:sig_ok`)
+// for the connection-health endpoint. Logged text never contains the request
+// body or any secret.
+
+// In-isolate throttles. Every failure path (missing/malformed signature and
+// well-formed-but-wrong signature alike) records at most once per 10s per
+// isolate, so an unauthenticated flood cannot turn the pre-reject into a D1
+// read+write amplifier — real LINE redeliveries / misconfigurations still
+// surface in connection health (count becomes approximate, presence and
+// lastAt stay exact). The unsigned-junk fast path additionally avoids all D1
+// work; the verified path records successes at most once per 5 minutes.
+const FAILURE_RECORD_MIN_INTERVAL_MS = 10_000;
+const SUCCESS_RECORD_MIN_INTERVAL_MS = 5 * 60_000;
+const lastRecordedMs = new Map<string, number>();
+
+function shouldRecord(key: string, minIntervalMs: number): boolean {
+  const now = Date.now();
+  if (now - (lastRecordedMs.get(key) ?? 0) < minIntervalMs) return false;
+  lastRecordedMs.set(key, now);
+  return true;
+}
+
+/**
+ * Best-effort account attribution. When exactly one active account is
+ * registered, LINE can only be delivering events for that channel, so
+ * signature failures (wrong secret) belong to it. Multi-account installs with
+ * no match record under the unattributed sentinel.
+ */
+function resolveHealthAccountId(
+  matchedAccountId: string | null,
+  accounts: LineAccount[],
+): string | null {
+  if (matchedAccountId) return matchedAccountId;
+  const active = accounts.filter((a) => a.is_active);
+  return active.length === 1 ? active[0].id : null;
+}
 
 async function ensureFriendFromWebhookUser(
   db: D1Database,
@@ -53,6 +106,8 @@ async function ensureFriendFromWebhookUser(
       displayName: profile?.displayName ?? null,
       pictureUrl: profile?.pictureUrl ?? null,
       statusMessage: profile?.statusMessage ?? null,
+      lineAccountId,
+      accountMode: 'rebind',
     });
     console.log(`[webhook] auto-registered existing friend userId=${userId} friendId=${friend.id}`);
   }
@@ -98,6 +153,25 @@ webhook.post('/webhook', async (c) => {
   const LINE_SIGNATURE_LENGTH = 44;
   if (signature.length !== LINE_SIGNATURE_LENGTH) {
     console.error('Missing or malformed LINE signature');
+    // B-05: keep the fast pre-reject free of awaited D1 work, but still record
+    // the condition (throttled per isolate) so a stripped/missing signature is
+    // visible in connection health instead of vanishing into the console.
+    if (shouldRecord(`missing:${signature.length}`, FAILURE_RECORD_MIN_INTERVAL_MS)) {
+      c.executionCtx.waitUntil(
+        (async () => {
+          try {
+            const accounts = await getLineAccounts(db);
+            await recordSignatureFailure(
+              db,
+              resolveHealthAccountId(null, accounts),
+              'missing_signature',
+            );
+          } catch (err) {
+            console.error('Failed to record missing-signature webhook:', err);
+          }
+        })(),
+      );
+    }
     return c.json({ status: 'ok' }, 200);
   }
 
@@ -116,9 +190,8 @@ webhook.post('/webhook', async (c) => {
     valid = await verifySignature(envSecret, rawBody, signature);
     if (valid) {
       const accounts = await getLineAccounts(db);
-      const main = accounts.find(
-        (a) => a.is_active && a.channel_secret === envSecret,
-      );
+      const matches = await Promise.all(accounts.map(a => timingSafeEqualString(a.channel_secret, envSecret)));
+      const main = accounts.find((a, i) => a.is_active && matches[i]);
       if (main) {
         channelAccessToken = main.channel_access_token;
         matchedAccountId = main.id;
@@ -130,7 +203,7 @@ webhook.post('/webhook', async (c) => {
     const accounts = await getLineAccounts(db);
     for (const account of accounts) {
       if (!account.is_active) continue;
-      if (envSecret && account.channel_secret === envSecret) continue; // already tried via fast path
+      if (envSecret && await timingSafeEqualString(account.channel_secret, envSecret)) continue; // already tried via fast path
       const isValid = await verifySignature(account.channel_secret, rawBody, signature);
       if (isValid) {
         channelAccessToken = account.channel_access_token;
@@ -143,7 +216,44 @@ webhook.post('/webhook', async (c) => {
 
   if (!valid) {
     console.error('Invalid LINE signature');
+    // B-05: the request carried a well-formed signature that matched no
+    // registered secret — every event in it is silently discarded. Record the
+    // count + time (attributed to the single active account when there is one)
+    // so connection health can say "rejecting everything" instead of nothing.
+    // Throttled per isolate like the missing-signature fast path: an
+    // unauthenticated attacker sending well-formed 44-char junk must not turn
+    // the failure recording (read + write per request) into a D1 amplifier.
+    // The failure count is advisory; presence is what connection health needs.
+    if (shouldRecord('unverified', FAILURE_RECORD_MIN_INTERVAL_MS)) {
+      c.executionCtx.waitUntil(
+        (async () => {
+          try {
+            const accounts = await getLineAccounts(db);
+            await recordSignatureFailure(
+              db,
+              resolveHealthAccountId(matchedAccountId, accounts),
+              'unverified',
+            );
+          } catch (err) {
+            console.error('Failed to record invalid-signature webhook:', err);
+          }
+        })(),
+      );
+    }
     return c.json({ status: 'ok' }, 200);
+  }
+
+  // B-05: record last verified-receive time (throttled — at most one KVS write
+  // per 5 minutes per account per isolate) so the signature check can tell
+  // "rejecting everything" apart from "also seeing some bad traffic".
+  try {
+    const accounts = await getLineAccounts(db);
+    const healthAccountId = resolveHealthAccountId(matchedAccountId, accounts);
+    if (healthAccountId && shouldRecord(`ok:${healthAccountId}`, SUCCESS_RECORD_MIN_INTERVAL_MS)) {
+      await recordSignatureSuccess(db, healthAccountId);
+    }
+  } catch (err) {
+    console.error('Failed to record verified webhook:', err);
   }
 
   let body: WebhookRequestBody;
@@ -158,9 +268,22 @@ webhook.post('/webhook', async (c) => {
 
   // 非同期処理 — LINE は ~1s 以内のレスポンスを要求
   const processingPromise = (async () => {
+    const proxyDispatch: HarnessProxyDispatch = (request) =>
+      dispatchLineProxyLocally(request, c.env, c.executionCtx);
     for (const event of body.events) {
       try {
-        await handleEvent(db, lineClient, event, channelAccessToken, matchedAccountId, c.env.WORKER_URL || new URL(c.req.url).origin, c.env.LIFF_URL, c.env.IMAGES);
+        await handleEvent(
+          db,
+          lineClient,
+          event,
+          channelAccessToken,
+          matchedAccountId,
+          c.env.WORKER_URL || new URL(c.req.url).origin,
+          c.env.LIFF_URL,
+          c.env.IMAGES,
+          proxyDispatch,
+          c.env,
+        );
       } catch (err) {
         console.error('Error handling webhook event:', err);
       }
@@ -168,6 +291,12 @@ webhook.post('/webhook', async (c) => {
   })();
 
   c.executionCtx.waitUntil(processingPromise);
+
+  // 定期ジョブ用 DO の自己修復チェック。何らかの理由で alarm チェーンが
+  // 切れていても、次に届いた webhook がここで直す。getAlarm() 1回で済む
+  // 軽さなので毎リクエストで呼んでよい。応答を遅らせないよう waitUntil に
+  // 逃がし、失敗しても webhook 応答（LINE 側の ~1s タイムアウト）には影響しない。
+  c.executionCtx.waitUntil(ensureSchedulerArmed(c.env));
 
   return c.json({ status: 'ok' }, 200);
 });
@@ -181,6 +310,8 @@ async function handleEvent(
   workerUrl?: string,
   liffUrl?: string,
   r2?: R2Bucket,
+  proxyDispatch?: HarnessProxyDispatch,
+  gateEnv?: Env['Bindings'],
 ): Promise<void> {
   if (event.type === 'follow') {
     const userId =
@@ -189,7 +320,21 @@ async function handleEvent(
 
     console.log(`[follow] userId=${userId} lineAccountId=${lineAccountId}`);
 
-    // プロフィール取得 & 友だち登録/更新
+    // Create/update the friend and attribute its LINE account in the very
+    // first write. During a follow burst the handler can be cut off right after
+    // this write (the isolate stops mid-waitUntil); a separate
+    // `UPDATE ... line_account_id` afterwards left friends — including rows
+    // /auth/callback created first — with line_account_id NULL, so they fell
+    // out of per-account broadcasts and automations. The profile lookup (an
+    // external API call) therefore runs after the account is attributed.
+    let friend = await upsertFriend(db, {
+      lineUserId: userId,
+      lineAccountId,
+      accountMode: 'rebind',
+    });
+
+    console.log(`[follow] friend.id=${friend.id} friend.line_account_id=${friend.line_account_id}`);
+
     let profile;
     try {
       profile = await lineClient.getProfile(userId);
@@ -199,21 +344,32 @@ async function handleEvent(
 
     console.log(`[follow] profile=${profile?.displayName ?? 'null'}`);
 
-    const friend = await upsertFriend(db, {
-      lineUserId: userId,
-      displayName: profile?.displayName ?? null,
-      pictureUrl: profile?.pictureUrl ?? null,
-      statusMessage: profile?.statusMessage ?? null,
+    if (profile) {
+      const displayName = profile.displayName ?? null;
+      const pictureUrl = profile.pictureUrl ?? null;
+      const statusMessage = profile.statusMessage ?? null;
+      const now = jstNow();
+      await db
+        .prepare('UPDATE friends SET display_name = ?, picture_url = ?, status_message = ?, updated_at = ? WHERE id = ?')
+        .bind(displayName, pictureUrl, statusMessage, now, friend.id)
+        .run();
+      friend = { ...friend, display_name: displayName, picture_url: pictureUrl, status_message: statusMessage, updated_at: now };
+    }
+
+    // 新規・再フォローのどちらでも、最初の友だち登録マイルを同じキーで非同期投入する。
+    // first_followed_at を使うため再フォローやWebhook再送では二重加算されない。
+    const firstFollowedAt = friend.first_followed_at ?? friend.created_at;
+    await awardActivityMileage(db, {
+      eventType: 'friend_registered',
+      source: 'line_relationship',
+      sourceEventId: `${friend.id}:friend_registered:${firstFollowedAt}`,
+      friendId: friend.id,
+      subjectKey: friend.id,
+      metadata: { lineAccountId },
+      occurredAt: firstFollowedAt,
     });
 
-    console.log(`[follow] friend.id=${friend.id} friend.line_account_id=${(friend as any).line_account_id}`);
-
-    // Set line_account_id for multi-account tracking (always update on follow)
-    if (lineAccountId) {
-      await db.prepare('UPDATE friends SET line_account_id = ?, updated_at = ? WHERE id = ?')
-        .bind(lineAccountId, jstNow(), friend.id).run();
-      console.log(`[follow] line_account_id set to ${lineAccountId} for friend ${friend.id}`);
-    }
+    if(gateEnv && await handleXGateWebhook(gateEnv,{proxyDispatch,type:'follow',friendId:friend.id,lineAccountId,lineUserId:userId,replyToken:event.replyToken,sourceId:(event as any).webhookEventId ?? 'follow:'+userId+':'+event.timestamp}))return;
 
     // Resolve referral link (entry_route) for this friend.
     // /auth/callback (OAuth path) writes friends.ref_code in parallel with
@@ -330,6 +486,7 @@ async function handleEvent(
       event.source.type === 'user' ? event.source.userId : undefined;
     if (!userId) return;
 
+    if(gateEnv?.X_HARNESS_GATE_SECRET&&lineAccountId)await db.prepare('UPDATE x_gate_entries SET following=0 WHERE line_user_id=? AND line_account_id=?').bind(userId,lineAccountId).run();
     await updateFriendFollowStatus(db, userId, false);
     return;
   }
@@ -361,13 +518,26 @@ async function handleEvent(
       console.error('Failed to log incoming postback', err);
     }
 
+    if(gateEnv && await handleXGateWebhook(gateEnv,{proxyDispatch,type:'postback',friendId:friend.id,lineAccountId,lineUserId:userId,replyToken:event.replyToken,sourceId:(event as any).webhookEventId ?? 'postback:'+event.replyToken,data:postbackData}))return;
+
     // postback data を auto_replies にマッチさせて返信 (テキスト経路と共通)。
     // silent + automation で「返信なしでタグだけ付ける」構成もここで成立する。
     const { matched: postbackMatched, replyTokenConsumed: postbackReplyTokenConsumed } =
       await matchAndReply(db, lineClient, friend, postbackData, event.replyToken, {
+        inputKind: 'postback',
         lineAccountId,
         workerUrl,
+        liffUrl,
         logContext: 'postback',
+        replyMessage: workerUrl
+          ? (token, messages) => replyViaHarnessProxy(
+              workerUrl,
+              lineAccessToken,
+              token,
+              messages,
+              proxyDispatch,
+            )
+          : undefined,
       });
 
     // イベントバス発火: 専用イベント postback_received。
@@ -442,13 +612,21 @@ async function handleEvent(
       }
     }
 
+    const logId = crypto.randomUUID();
     await db
       .prepare(
         `INSERT INTO messages_log (id, friend_id, direction, message_type, content, broadcast_id, scenario_step_id, source, created_at)
          VALUES (?, ?, 'incoming', ?, ?, NULL, NULL, 'user', ?)`,
       )
-      .bind(crypto.randomUUID(), friend.id, msg.type, finalContent, jstNow())
+      .bind(logId, friend.id, msg.type, finalContent, jstNow())
       .run();
+    await awardActivityMileage(db, {
+      eventType: 'message_received',
+      source: 'line',
+      sourceEventId: logId,
+      friendId: friend.id,
+      metadata: { messageType: msg.type },
+    });
     // text と同様、非 text の自発メッセージ (画像/スタンプ等) でも chat を unread に戻す。
     // これが無いと resolved 除外 (unanswered-inbox CANDIDATES_SQL) が「解決済み後に
     // 画像だけ送ってきた友だち」をバッジ・未対応一覧から永久に落としてしまう。
@@ -473,11 +651,22 @@ async function handleEvent(
     // 受信メッセージをログに記録
     await db
       .prepare(
-        `INSERT INTO messages_log (id, friend_id, direction, message_type, content, broadcast_id, scenario_step_id, source, created_at)
-         VALUES (?, ?, 'incoming', 'text', ?, NULL, NULL, 'user', ?)`,
+        `INSERT INTO messages_log (id, friend_id, direction, message_type, content, broadcast_id, scenario_step_id, source, line_account_id, created_at)
+         VALUES (?, ?, 'incoming', 'text', ?, NULL, NULL, 'user', ?, ?)`,
       )
-      .bind(logId, friend.id, incomingText, now)
+      .bind(logId, friend.id, incomingText, lineAccountId, now)
       .run();
+
+    await awardActivityMileage(db, {
+      eventType: 'message_received',
+      source: 'line',
+      sourceEventId: logId,
+      friendId: friend.id,
+      metadata: { messageType: 'text' },
+      occurredAt: now,
+    });
+
+    if(gateEnv && await handleXGateWebhook(gateEnv,{proxyDispatch,type:'message',friendId:friend.id,lineAccountId,lineUserId:userId,replyToken:event.replyToken,sourceId:textMessage.id,data:incomingText}))return;
 
     // Cross-account trigger: send message from another account via UUID
     if (incomingText === '体験を完了する' && lineAccountId) {
@@ -538,7 +727,21 @@ async function handleEvent(
       friend,
       incomingText,
       event.replyToken,
-      { lineAccountId, workerUrl },
+      {
+        inputKind: 'text',
+        lineAccountId,
+        workerUrl,
+        liffUrl,
+        replyMessage: workerUrl
+          ? (token, messages) => replyViaHarnessProxy(
+              workerUrl,
+              lineAccessToken,
+              token,
+              messages,
+              proxyDispatch,
+            )
+          : undefined,
+      },
     );
 
     // auto_replies にマッチしなかった = 自発メッセージ → unread にする
@@ -559,3 +762,6 @@ async function handleEvent(
 }
 
 export { webhook };
+
+// Exported for the follow-burst regression test (webhook-follow-account.test.ts).
+export { handleEvent as handleWebhookEventForTest };

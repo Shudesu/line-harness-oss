@@ -1,4 +1,5 @@
-import { describe, expect, test, vi } from 'vitest';
+import { createAuthTestDb } from '../test-support/auth-db.js';
+import { afterAll, beforeEach, describe, expect, test, vi } from 'vitest';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { authMiddleware } from './auth.js';
@@ -6,21 +7,20 @@ import { resolveCorsOrigin } from './admin-auth-config.js';
 import { adminAuth } from '../routes/admin-auth.js';
 import type { Env } from '../index.js';
 
-vi.mock('@line-crm/db', () => ({
-  getStaffByApiKey: vi.fn(async (_db: unknown, token: string) => {
-    if (token !== 'staff-key') return null;
-    return { id: 'staff-1', name: 'Staff One', role: 'admin' };
-  }),
-}));
+const authDb = createAuthTestDb();
+beforeEach(() => authDb.reset());
+afterAll(() => authDb.close());
+
 
 const PAGES = 'https://your-admin.pages.dev';
 const WORKERS = 'https://your-worker.your-subdomain.workers.dev';
 
 function env(overrides: Partial<Env['Bindings']> = {}): Env['Bindings'] {
   return {
-    DB: {} as D1Database,
+    DB: authDb.db,
     IMAGES: {} as R2Bucket,
     ASSETS: {} as Fetcher,
+    TENANT_SCHEDULER: {} as Env['Bindings']['TENANT_SCHEDULER'],
     LINE_CHANNEL_SECRET: 'secret',
     LINE_CHANNEL_ACCESS_TOKEN: 'line-token',
     API_KEY: 'env-key',
@@ -54,6 +54,8 @@ function app() {
   a.post('/api/forms/:id/submit', (c) => c.json({ success: true }));
   a.post('/api/forms/:id/partial', (c) => c.json({ success: true }));
   a.post('/api/forms/:id/opened', (c) => c.json({ success: true }));
+  a.get('/api/booking/google-calendar/oauth/callback', (c) => c.text('oauth-callback'));
+  a.post('/api/booking/google-calendar/oauth/callback', (c) => c.text('wrong-method'));
   return a;
 }
 
@@ -82,7 +84,8 @@ describe('admin login cookie attributes', () => {
     expect(body.csrfToken).toBeTruthy();
 
     const session = cookieFor(res, 'lh_admin_session') ?? '';
-    expect(session).toContain('lh_admin_session=staff-key');
+    expect(session).toMatch(/^lh_admin_session=lhs_[A-Za-z0-9_-]{43};/);
+    expect(session).not.toContain('staff-key');
     expect(session).toContain('HttpOnly');
     expect(session).toContain('Secure');
     expect(session).toContain('SameSite=None');
@@ -200,6 +203,23 @@ describe('public form method boundaries', () => {
       method: 'DELETE',
     }, crossSiteEnv());
     expect(res.status).toBe(401);
+  });
+});
+
+describe('Google OAuth callback boundary', () => {
+  test('allows only unauthenticated GET callback through to signed-state validation', async () => {
+    const get = await app().request(
+      '/api/booking/google-calendar/oauth/callback?state=signed&code=code',
+      {},
+      crossSiteEnv(),
+    );
+    expect(get.status).toBe(200);
+    expect(await get.text()).toBe('oauth-callback');
+
+    const post = await app().request('/api/booking/google-calendar/oauth/callback', {
+      method: 'POST',
+    }, crossSiteEnv());
+    expect(post.status).toBe(401);
   });
 });
 

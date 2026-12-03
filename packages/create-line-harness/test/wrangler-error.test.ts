@@ -1,9 +1,13 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { execa } from 'execa';
 import {
   WranglerError,
   setAccountId,
   workersOnboardingUrl,
+  wrangler,
 } from '../src/lib/wrangler.js';
+
+vi.mock('execa', () => ({ execa: vi.fn() }));
 
 const ACCOUNT_ID = 'a'.repeat(32);
 const SUBDOMAIN_ERROR =
@@ -85,5 +89,29 @@ describe('WranglerError.getHelp — workers.dev subdomain registration', () => {
       '',
     ).getHelp();
     expect(help).toBeNull();
+  });
+});
+
+describe('WranglerError.getHelp — cron trigger quota', () => {
+  it.each([
+    ['wrangler deploy failed [code: 10072]', ''],
+    ['wrangler deploy failed', 'This account has reached the Workers Free limit of 5 cron triggers per account.'],
+  ])('explains how to check the account quota and resume (%s)', (message, stderr) => {
+    const help = new WranglerError(message, stderr).getHelp();
+    expect(help).toContain('Cron トリガーの上限');
+    expect(help).toContain('同じコマンドを再実行');
+  });
+
+  it('keeps cron guidance available after an interactive deploy retry', async () => {
+    vi.mocked(execa).mockRejectedValueOnce({
+      shortMessage: 'exit code 1',
+      stderr: 'This account has reached the Workers Free limit of 5 cron triggers per account. [code: 10072]',
+    });
+
+    await expect(wrangler(['deploy'], { tty: true }).catch((error: WranglerError) => error.getHelp()))
+      .resolves.toContain('Cron トリガーの上限');
+    expect(execa).toHaveBeenCalledWith('npx', ['wrangler', 'deploy'], expect.objectContaining({
+      stdio: ['inherit', 'inherit', ['pipe', 'inherit']],
+    }));
   });
 });

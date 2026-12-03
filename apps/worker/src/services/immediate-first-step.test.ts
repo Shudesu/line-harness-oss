@@ -27,6 +27,10 @@ const dbMocks = vi.hoisted(() => ({
   enrollFriendInScenario: vi.fn(),
   getLineAccountByChannelId: vi.fn(),
   getLineAccountById: vi.fn(),
+  // 既定は env をそのまま返す（＝従来挙動）。テナントに有効なアカウントが1本
+  // しか無いときだけ line_accounts を正とする実装の、単体テスト側のスタブ。
+  // 既定は「1本に決まらない」= null（＝従来どおり env / 既存の解決に委ねる）。
+  resolveDefaultLineAccount: vi.fn(async (): Promise<Record<string, unknown> | null> => null),
   addTagToFriend: vi.fn(),
   jstNow: vi.fn(),
   toJstString: vi.fn(),
@@ -41,6 +45,9 @@ vi.mock('@line-crm/line-sdk', () => ({
   LineClient: vi.fn().mockImplementation(() => lineClientMock),
 }));
 
+const stepDeliveryMocks = vi.hoisted(() => ({
+  evaluateCondition: vi.fn(async (_db: unknown, _friendId: string, _step: { id: string }) => true),
+}));
 vi.mock('./step-delivery.js', () => ({
   buildMessage: vi.fn((type: string, content: string) => ({ type, text: content })),
   expandVariables: vi.fn((content: string) => content),
@@ -49,6 +56,7 @@ vi.mock('./step-delivery.js', () => ({
     messageType: msg.type,
     content: msg.text,
   })),
+  evaluateCondition: stepDeliveryMocks.evaluateCondition,
 }));
 
 // Cron-parity decoration (shared decorateForFriendPush pipeline).
@@ -58,7 +66,14 @@ const autoTrackMocks = vi.hoisted(() => ({
 }));
 vi.mock('./auto-track.js', () => autoTrackMocks);
 
+// tag_change の発火だけを見る。実物は Webhook / スコアリング / automation まで走る。
+const eventBusMocks = vi.hoisted(() => ({
+  fireEvent: vi.fn(async (..._args: unknown[]) => undefined),
+}));
+vi.mock('./event-bus.js', () => eventBusMocks);
+
 import { pushImmediateFirstStep } from './immediate-first-step.js';
+import { createTagAutomationDispatch } from './tag-automation-context.js';
 
 const STEP1 = { id: 'step-1', step_order: 1, delay_minutes: 0, on_reach_tag_id: null };
 const STEP2 = { id: 'step-2', step_order: 2, delay_minutes: 60 };
@@ -73,10 +88,11 @@ interface DbCall {
  * `cooldownHit` backs the messages_log probe; `enrollmentLookup` backs the
  * friend_scenarios fallback lookup.
  */
-function makeDb(opts: { cooldownHit?: boolean; enrollmentLookup?: { id: string; current_step_order: number } | null } = {}) {
+function makeDb(opts: { registered?: boolean; cooldownHit?: boolean; enrollmentLookup?: { id: string; current_step_order: number } | null } = {}) {
   const calls: DbCall[] = [];
   const db = {
     prepare: (sql: string) => ({
+      first: async () => { calls.push({ sql, args: [] }); return sql.includes('FROM line_accounts') && opts.registered ? { id: 'registered' } : null; },
       bind: (...args: unknown[]) => {
         calls.push({ sql, args });
         return {
@@ -105,6 +121,9 @@ function claimReleased(calls: DbCall[]): boolean {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  dbMocks.getLineAccountById.mockResolvedValue(null);
+  dbMocks.getLineAccountByChannelId.mockResolvedValue(null);
+  dbMocks.resolveDefaultLineAccount.mockResolvedValue(null);
   dbMocks.jstNow.mockReturnValue('2026-07-19T12:00:00.000+09:00');
   dbMocks.toJstString.mockImplementation((d: Date) => d.toISOString());
   // delay-0 steps schedule at "now"; later steps at now + delay.
@@ -224,6 +243,7 @@ describe("mode 'once' (default) — claim protocol with the cron", () => {
     const calls: Array<{ sql: string }> = [];
     const db = {
       prepare: (sql: string) => ({
+        first: async () => null,
         bind: () => {
           calls.push({ sql });
           return {
@@ -358,7 +378,7 @@ describe("mode 'every-click' — click-campaign re-delivery", () => {
   });
 
   it('resolves the account token from accountChannelId before friend.line_account_id', async () => {
-    dbMocks.getLineAccountByChannelId.mockResolvedValue({ channel_access_token: 'acct-token' });
+    dbMocks.getLineAccountByChannelId.mockResolvedValue({ id: 'ctx-account', is_active: 1, channel_access_token: 'acct-token' });
     const { LineClient } = await import('@line-crm/line-sdk');
     const { db } = makeDb();
     await pushImmediateFirstStep(
@@ -445,6 +465,7 @@ describe('decoration — cron parity via the shared decorateForFriendPush pipeli
       user_id: null,
       metadata: '{}',
     });
+    dbMocks.getLineAccountById.mockResolvedValue({ id: 'acct-7', is_active: 1, channel_access_token: 'token-7' });
     const { db } = makeDb();
     await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
@@ -461,6 +482,7 @@ describe('decoration — cron parity via the shared decorateForFriendPush pipeli
   it('falls back to the caller-resolved account as link owner when friend.line_account_id is not yet wired (LIFF-before-webhook)', async () => {
     dbMocks.getLineAccountByChannelId.mockResolvedValue({
       id: 'acct-9',
+      is_active: 1,
       channel_access_token: 'tok-9',
     });
     const { db } = makeDb();
@@ -520,17 +542,276 @@ describe('decoration — cron parity via the shared decorateForFriendPush pipeli
 });
 
 describe('on_reach_tag', () => {
-  it('attaches the reach tag after advancing', async () => {
+  const TAGGED = { ...STEP1, on_reach_tag_id: 'tag-9' };
+  const TAG_EVENT = { friendId: 'friend-1', eventData: { tagId: 'tag-9', action: 'add' } };
+  const tagChangeCalls = () =>
+    eventBusMocks.fireEvent.mock.calls.filter((call) => call[1] === 'tag_change');
+
+  beforeEach(() => {
     dbMocks.getScenarioById.mockResolvedValue({
       id: 'scn-1',
       is_active: 1,
       delivery_mode: 'relative',
-      steps: [{ ...STEP1, on_reach_tag_id: 'tag-9' }, STEP2],
+      steps: [TAGGED, STEP2],
     });
+    // addTagToFriend reports whether the INSERT OR IGNORE added a row.
+    dbMocks.addTagToFriend.mockResolvedValue(true);
+  });
+
+  it('attaches the reach tag after advancing', async () => {
     const { db } = makeDb();
     await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
     expect(dbMocks.addTagToFriend).toHaveBeenCalledWith(db, 'friend-1', 'tag-9');
+    expect(dbMocks.advanceFriendScenario.mock.invocationCallOrder[0]).toBeLessThan(
+      dbMocks.addTagToFriend.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('fires tag_change exactly once, in the manual-route shape, when the tag is newly attached', async () => {
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(true);
+    expect(tagChangeCalls()).toHaveLength(1);
+    const [calledDb, eventType, payload, token, accountId] = tagChangeCalls()[0];
+    expect(calledDb).toBe(db);
+    expect(eventType).toBe('tag_change');
+    expect(payload).toEqual(TAG_EVENT);
+    // No token / account forced: the event bus resolves both from the friend.
+    expect(token).toBeUndefined();
+    expect(accountId).toBeUndefined();
+  });
+
+  it('does NOT fire tag_change when the friend already had the tag (attach is a no-op)', async () => {
+    dbMocks.addTagToFriend.mockResolvedValue(false);
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(true);
+    expect(dbMocks.addTagToFriend).toHaveBeenCalledTimes(1);
+    expect(eventBusMocks.fireEvent).not.toHaveBeenCalled();
+  });
+
+  it('does not fire tag_change when the step has no on_reach_tag_id', async () => {
+    dbMocks.getScenarioById.mockResolvedValue({
+      id: 'scn-1',
+      is_active: 1,
+      delivery_mode: 'relative',
+      steps: [STEP1, STEP2],
+    });
+    const { db } = makeDb();
+    await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(dbMocks.addTagToFriend).not.toHaveBeenCalled();
+    expect(eventBusMocks.fireEvent).not.toHaveBeenCalled();
+  });
+
+  it('cooldown hit (racer delivered the step): the event fires once across both callers', async () => {
+    // The racer that actually sent the step attaches first and sees `added`;
+    // this cooldown-branch caller then gets a no-op attach.
+    dbMocks.addTagToFriend.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    const racer = makeDb();
+    await pushImmediateFirstStep(racer.db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    const late = makeDb({ cooldownHit: true });
+    const sent = await pushImmediateFirstStep(late.db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-2', current_step_order: 0 },
+    });
+    expect(sent).toBe(false);
+    expect(dbMocks.addTagToFriend).toHaveBeenCalledTimes(2);
+    expect(tagChangeCalls()).toHaveLength(1);
+  });
+
+  it('cooldown hit still fires when this caller is the one that newly attaches the tag', async () => {
+    const { db } = makeDb({ cooldownHit: true });
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(false);
+    expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
+    expect(tagChangeCalls()).toHaveLength(1);
+    expect(tagChangeCalls()[0][2]).toEqual(TAG_EVENT);
+  });
+
+  it('every-click re-delivery on an already-advanced row neither re-attaches nor re-fires', async () => {
+    dbMocks.enrollFriendInScenario.mockResolvedValue(null);
+    const { db } = makeDb({ enrollmentLookup: { id: 'fs-1', current_step_order: 1 } });
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, { mode: 'every-click' });
+    expect(sent).toBe(true); // the click still gets the message
+    expect(dbMocks.addTagToFriend).not.toHaveBeenCalled();
+    expect(eventBusMocks.fireEvent).not.toHaveBeenCalled();
+  });
+
+  it('a tag_change failure is logged and never undoes the delivery', async () => {
+    eventBusMocks.fireEvent.mockRejectedValueOnce(new Error('automation exploded'));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { db, calls } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(true);
+    expect(dbMocks.advanceFriendScenario).toHaveBeenCalledTimes(1);
+    expect(claimReleased(calls)).toBe(false);
+    expect(errorSpy).toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+
+  it('uses the caller-verified channel as the event account while the friend is not yet assigned', async () => {
+    dbMocks.getLineAccountByChannelId.mockResolvedValue({
+      id: 'acct-7',
+      channel_id: 'chan-7',
+      channel_access_token: 'tok-7',
+      is_active: 1,
+    });
+    const { db } = makeDb();
+    await pushImmediateFirstStep(
+      db,
+      'friend-1',
+      'scn-1',
+      { ...ctx, accountChannelId: 'chan-7' },
+      { mode: 'every-click', targetLineUserId: 'U-1' },
+    );
+    expect(tagChangeCalls()).toHaveLength(1);
+    expect(tagChangeCalls()[0][4]).toBe('acct-7');
+  });
+
+  it('still fires (friend-default account) when the caller channel has no line_accounts row', async () => {
+    dbMocks.getLineAccountByChannelId.mockResolvedValue(null);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { db } = makeDb();
+    await pushImmediateFirstStep(
+      db,
+      'friend-1',
+      'scn-1',
+      { ...ctx, accountChannelId: 'chan-unknown' },
+      { mode: 'every-click', targetLineUserId: 'U-1' },
+    );
+    expect(tagChangeCalls()).toHaveLength(1);
+    expect(tagChangeCalls()[0][2]).toEqual(TAG_EVENT);
+    expect(tagChangeCalls()[0][4]).toBeUndefined();
+    warnSpy.mockRestore();
+  });
+
+  it("joins the caller's tag-automation dispatch so the cascade guard covers the reach tag", async () => {
+    const dispatch = createTagAutomationDispatch();
+    const { db } = makeDb();
+    await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+      dispatch,
+    });
+    expect(tagChangeCalls()).toHaveLength(1);
+    expect(tagChangeCalls()[0][5]).toBe(dispatch);
+  });
+});
+
+describe('step conditions — cron parity on the instant path', () => {
+  const COND_STEP1 = {
+    id: 'step-1',
+    step_order: 1,
+    delay_minutes: 0,
+    on_reach_tag_id: null,
+    condition_type: 'tag_exists',
+    condition_value: 'tag-answered',
+  };
+  const COND_STEP2 = {
+    id: 'step-2',
+    step_order: 2,
+    delay_minutes: 0,
+    on_reach_tag_id: null,
+    condition_type: 'tag_not_exists',
+    condition_value: 'tag-answered',
+  };
+
+  beforeEach(() => {
+    dbMocks.getScenarioById.mockResolvedValue({
+      id: 'scn-1',
+      is_active: 1,
+      delivery_mode: 'relative',
+      steps: [COND_STEP1, COND_STEP2],
+    });
+  });
+
+  it("delivers step 1 when its condition passes (evaluated via the cron's evaluateCondition)", async () => {
+    stepDeliveryMocks.evaluateCondition.mockImplementation(
+      async (_db: unknown, _friendId: string, step: { id: string }) => step.id === 'step-1',
+    );
+    dbMocks.resolveStepContent.mockResolvedValue({
+      messageType: 'text',
+      messageContent: 'reward!',
+      templateIdAtSend: null,
+    });
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(true);
+    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [{ type: 'text', text: 'reward!' }]);
+    // advanced to step 1's order, next scheduled from step 2
+    expect(dbMocks.advanceFriendScenario).toHaveBeenCalledWith(db, 'fs-1', 1, expect.any(String));
+  });
+
+  it('skips a failing step 1 and instantly delivers the next immediate step whose condition passes', async () => {
+    stepDeliveryMocks.evaluateCondition.mockImplementation(
+      async (_db: unknown, _friendId: string, step: { id: string }) => step.id === 'step-2',
+    );
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(true);
+    // delivered step 2 and completed (no step after it)
+    expect(dbMocks.completeFriendScenario).toHaveBeenCalledWith(db, 'fs-1');
+  });
+
+  it('does not walk past a non-immediate step: a failing delay-0 step 1 followed by a delayed step leaves the row to the cron', async () => {
+    dbMocks.getScenarioById.mockResolvedValue({
+      id: 'scn-1',
+      is_active: 1,
+      delivery_mode: 'relative',
+      steps: [COND_STEP1, { ...STEP2, condition_type: null, condition_value: null }],
+    });
+    stepDeliveryMocks.evaluateCondition.mockResolvedValue(false);
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(false);
+    expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
+    // untouched: no claim, no advance — the cron owns the skip
+    expect(dbMocks.claimFriendScenarioForDelivery).not.toHaveBeenCalled();
+    expect(dbMocks.advanceFriendScenario).not.toHaveBeenCalled();
+  });
+
+  it('sends nothing and touches nothing when every immediate step fails its condition', async () => {
+    stepDeliveryMocks.evaluateCondition.mockResolvedValue(false);
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(false);
+    expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
+    expect(dbMocks.claimFriendScenarioForDelivery).not.toHaveBeenCalled();
+  });
+});
+
+
+describe('immediate sender resolution fails closed', () => {
+  it('does not use env when the selected channel is missing from a populated registry', async () => {
+    const {db}=makeDb({registered:true});
+    dbMocks.resolveDefaultLineAccount.mockResolvedValue({id:'other',is_active:1,channel_access_token:'other-token'});
+    const sent=await pushImmediateFirstStep(db,'friend-1','scn-1',{...ctx,accountChannelId:'missing'}, {enrollment:{id:'fs-1',current_step_order:0}});
+    expect(sent).toBe(false);expect(lineClientMock.pushMessage).not.toHaveBeenCalled();expect(dbMocks.resolveDefaultLineAccount).not.toHaveBeenCalled();
+  });
+  it('does not fall back from a deleted friend account to another active account', async () => {
+    dbMocks.getFriendById.mockResolvedValue({id:'friend-1',line_user_id:'U-1',line_account_id:'deleted',metadata:'{}',user_id:null});
+    dbMocks.resolveDefaultLineAccount.mockResolvedValue({id:'other',is_active:1,channel_access_token:'other-token'});
+    const {db}=makeDb();const sent=await pushImmediateFirstStep(db,'friend-1','scn-1',ctx,{enrollment:{id:'fs-1',current_step_order:0}});
+    expect(sent).toBe(false);expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
   });
 });

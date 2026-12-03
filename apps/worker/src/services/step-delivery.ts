@@ -1,3 +1,5 @@
+import { parseMessageGroup, packMessageItems } from '@line-crm/shared';
+import { buildMessages, messagesToLogPayload } from './message-group.js';
 import { extractFlexAltText } from '../utils/flex-alt-text.js';
 import {
   getFriendScenariosDueForDelivery,
@@ -8,6 +10,8 @@ import {
   recoverStuckDeliveries,
   pauseFriendScenarioDelivery,
   getFriendById,
+  getLineAccountById,
+  resolveDefaultLineAccount,
   jstNow,
   computeNextDeliveryAt,
   resolveStepContent,
@@ -18,6 +22,8 @@ import {
 import type { LineClient } from '@line-crm/line-sdk';
 import type { Message } from '@line-crm/line-sdk';
 import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
+import { getQuotaUsage, quotaEnabled, type QuotaEnv } from './quota.js';
+import { fireEvent } from './event-bus.js';
 
 /**
  * Replace template variables in message content.
@@ -27,6 +33,7 @@ import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
  * - {{uid}}                 → friend's user UUID
  * - {{friend_id}}           → friend's internal ID
  * - {{auth_url:CHANNEL_ID}} → full /auth/line URL with uid for cross-account linking
+ * - {{form_url:FORM_ID}}   → フォームの公開 URL（LIFF）。`liffId` を渡したときだけ展開する
  * - {{metadata.KEY}}       → friend's metadata value (from form responses etc.)
  */
 export function expandVariables(
@@ -34,12 +41,17 @@ export function expandVariables(
   friend: { id: string; display_name: string | null; user_id: string | null; ref_code?: string | null; metadata?: Record<string, unknown> | string | null },
   apiOrigin?: string,
   messageType?: string,
+  liffId?: string | null,
 ): string {
+  const group = parseMessageGroup(content);
+  if (group) return packMessageItems(group.map(item => ({ ...item, messageContent: expandVariables(item.messageContent, friend, apiOrigin, item.messageType, liffId) }))).messageContent;
+  // Substitutions inside JSON strings must keep quotes, slashes and newlines escaped.
+  const encode = (value: string) => messageType === 'flex' || messageType === 'image' ? JSON.stringify(value).slice(1, -1) : value;
   let result = content;
-  result = result.replace(/\{\{name\}\}/g, friend.display_name || '');
-  result = result.replace(/\{\{uid\}\}/g, friend.user_id || '');
-  result = result.replace(/\{\{friend_id\}\}/g, friend.id);
-  result = result.replace(/\{\{ref\}\}/g, friend.ref_code || '');
+  result = result.replace(/\{\{name\}\}/g, () => encode(friend.display_name || ''));
+  result = result.replace(/\{\{uid\}\}/g, () => encode(friend.user_id || ''));
+  result = result.replace(/\{\{friend_id\}\}/g, () => encode(friend.id));
+  result = result.replace(/\{\{ref\}\}/g, () => encode(friend.ref_code || ''));
   // Conditional block: {{#if_ref}}...{{/if_ref}} — only shown if ref_code exists
   if (friend.ref_code) {
     result = result.replace(/\{\{#if_ref\}\}([\s\S]*?)\{\{\/if_ref\}\}/g, '$1');
@@ -68,13 +80,25 @@ export function expandVariables(
   result = result.replace(/\{\{metadata\.([^}]+)\}\}/g, (_match, key) => {
     const val = meta[key];
     if (val == null) return '';
-    return Array.isArray(val) ? val.join(', ') : String(val);
+    return encode(Array.isArray(val) ? val.join(', ') : String(val));
   });
+  // {{form_url:FORM_ID}} → フォームの公開 URL。
+  //
+  // ホスト直下（`<worker>/?page=form&id=...`）では liff.init が完了せず
+  // 「永遠に読み込み中」になるので、必ず liff.line.me 経由にする。
+  // liffId が無い（LIFF 未設定）ときは **置換しない** — {{auth_url:}} が
+  // apiOrigin 無しのとき置換しないのと同じ規約。空文字にすると
+  // 「リンクが消えたメッセージ」が本人に届いてしまい、気づけない。
+  if (liffId) {
+    result = result.replace(/\{\{form_url:([^}]+)\}\}/g, (_match, formId) => {
+      return encode(`https://liff.line.me/${liffId}?page=form&id=${String(formId).trim()}`);
+    });
+  }
   if (apiOrigin) {
     result = result.replace(/\{\{auth_url:([^}]+)\}\}/g, (_match, channelId) => {
       const params = new URLSearchParams({ account: channelId, ref: 'cross-link' });
       if (friend.user_id) params.set('uid', friend.user_id);
-      return `${apiOrigin}/auth/line?${params.toString()}`;
+      return encode(`${apiOrigin}/auth/line?${params.toString()}`);
     });
   }
   return result;
@@ -118,6 +142,7 @@ export async function processStepDeliveries(
   db: D1Database,
   lineClient: LineClient,
   workerUrl?: string,
+  quotaEnv?: QuotaEnv,
 ): Promise<void> {
   // Crash recovery: a claim (active→delivering) that never got released means
   // the worker died mid-delivery — without this, the enrollment is stranded
@@ -129,13 +154,29 @@ export async function processStepDeliveries(
     console.warn(`[step-delivery] recovered ${recovered} stuck 'delivering' enrollment(s)`);
   }
 
+  // Enrollments stay untouched; the next tick re-evaluates once under quota.
+  // While a monthly limit is configured, this tick's sends are additionally
+  // capped to the remaining budget (max - used), computed once up front — no
+  // per-send re-query. Without that cap a tick could overshoot the limit by
+  // up to MAX_SENDS_PER_CRON deliveries. A friends-only limit keeps the
+  // previous behavior (block when exceeded, otherwise the full batch size).
+  let sendBudget = MAX_SENDS_PER_CRON;
+  if (quotaEnv && quotaEnabled(quotaEnv)) {
+    const usage = await getQuotaUsage(db, quotaEnv);
+    if (usage.exceeded) return;
+    if (usage.monthlyMessages.max > 0) {
+      sendBudget = Math.min(sendBudget, usage.monthlyMessages.max - usage.monthlyMessages.used);
+      if (sendBudget <= 0) return;
+    }
+  }
+
   const now = jstNow();
   const dueFriendScenarios = await getFriendScenariosDueForDelivery(db, now);
 
   let sendCount = 0;
   let attemptCount = 0;
   for (let i = 0; i < dueFriendScenarios.length; i++) {
-    if (sendCount >= MAX_SENDS_PER_CRON || attemptCount >= MAX_ATTEMPTS_PER_CRON) break;
+    if (sendCount >= sendBudget || attemptCount >= MAX_ATTEMPTS_PER_CRON) break;
     const fs = dueFriendScenarios[i];
     attemptCount++;
     try {
@@ -314,7 +355,29 @@ async function processSingleDelivery(
   // Expand template variables ({{name}}, {{uid}}, {{auth_url:CHANNEL_ID}}, {{metadata.KEY}}, etc.)
   const resolvedMeta = await resolveMetadata(db, { user_id: (friend as unknown as Record<string, string | null>).user_id, metadata: (friend as unknown as Record<string, string | null>).metadata });
   const friendWithMeta = { ...friend, metadata: resolvedMeta } as Parameters<typeof expandVariables>[1];
-  const expandedContent = expandVariables(resolved.messageContent, friendWithMeta, workerUrl, resolved.messageType);
+  // {{form_url:ID}} の展開には liffId が要る。実際に配信するアカウントのものを使う
+  // （別アカウントの liffId で組み立てると、その友だちが開けない URL になる）。
+  //
+  // 本文に含まれていないときは引かない — 全配信に DB 参照を1回足さないため。
+  // 失敗しても配信は止めない（liffId 無しなら {{form_url:}} を置換しないだけ）。
+  let liffIdForExpand: string | null = null;
+  if (resolved.messageContent.includes('{{form_url:')) {
+    try {
+      const acctId = scenarioRow.line_account_id ?? friend.line_account_id ?? null;
+      liffIdForExpand = acctId
+        ? (await getLineAccountById(db, acctId))?.liff_id ?? null
+        : (await resolveDefaultLineAccount(db))?.liff_id ?? null;
+    } catch {
+      liffIdForExpand = null;
+    }
+  }
+  const expandedContent = expandVariables(
+    resolved.messageContent,
+    friendWithMeta,
+    workerUrl,
+    resolved.messageType,
+    liffIdForExpand,
+  );
   // Auto-wrap URLs with tracking links + bake f=<friendId> into /t links —
   // shared pipeline with the instant first-step push (immediate-first-step.ts).
   // リンクの所有アカウントは実際に配信するアカウント (= friend の account) に合わせる
@@ -325,7 +388,7 @@ async function processSingleDelivery(
     lineAccountId: deliveryAccountId ?? null,
     friendId: friend.id,
   });
-  const message = buildMessage(tracked.messageType, tracked.content);
+  const messages = buildMessages(tracked.messageType, tracked.content, buildMessage);
   // Resolve the correct LINE client for this friend's account
   let deliveryClient = lineClient;
   if (deliveryAccountId) {
@@ -341,13 +404,13 @@ async function processSingleDelivery(
     const { LineClient: LC } = await import('@line-crm/line-sdk');
     deliveryClient = new LC(account.channel_access_token);
   }
-  await deliveryClient.pushMessage(friend.line_user_id, [message]);
+  await deliveryClient.pushMessage(friend.line_user_id, messages);
 
   // Log what we actually pushed: variables expanded, URLs auto-tracked, AND
   // any cleanEmptyNodes() mutation or parse-failure text fallback applied by
   // buildMessage(). Use scenario_step_id to recover the original template.
   const logId = crypto.randomUUID();
-  const logPayload = messageToLogPayload(message);
+  const logPayload = messagesToLogPayload(messages, messageToLogPayload);
   await db
     .prepare(
       `INSERT INTO messages_log (id, friend_id, direction, message_type, content, broadcast_id, scenario_step_id, source, template_id_at_send, line_account_id, created_at)
@@ -370,11 +433,29 @@ async function processSingleDelivery(
 
   // 到達タグ付与 (advance / complete の後 = 再送が起きてもタグ付与は影響しない順序)
   // 失敗してもログに残すだけで配信フローは止めない。
+  // 新しくタグが付いたときだけ tag_change をイベントバスへ発火し、手動タグ付与
+  // (routes/friends.ts) と同じく automation (switch_rich_menu 等)・スコアリング・
+  // 外向き Webhook が到達タグでも動くようにする。すでに付いていた場合
+  // (INSERT OR IGNORE が no-op) は何も変わっていないので発火しない
+  // — friend-tag-attach.ts の自動付与経路と同じ規則。
   if (currentStep.on_reach_tag_id) {
     try {
-      await addTagToFriend(db, friend.id, currentStep.on_reach_tag_id);
+      const added = await addTagToFriend(db, friend.id, currentStep.on_reach_tag_id);
+      if (added) {
+        // 友だちがまだどのアカウントにも割り当てられていないときは、実際に配信した
+        // アカウントをイベントの所属にする (複数アカウント運用で automation の
+        // アカウント絞り込み・LINE アクションの認証情報が決まらなくなるのを防ぐ)。
+        // 割り当て済みならその友だち自身のアカウントが正。
+        await fireEvent(
+          db,
+          'tag_change',
+          { friendId: friend.id, eventData: { tagId: currentStep.on_reach_tag_id, action: 'add' } },
+          undefined,
+          friend.line_account_id ?? deliveryAccountId ?? undefined,
+        );
+      }
     } catch (err) {
-      console.error(`[scenario] tag attach failed step=${currentStep.id}:`, err);
+      console.error(`[scenario] reach tag attach / tag_change failed step=${currentStep.id}:`, err);
     }
   }
   return true;
