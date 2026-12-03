@@ -1242,7 +1242,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
       }
     }
     const friend = campaignRef
-      ? await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { exactAccount: true })
+      ? await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { accountMatch: 'or-unassigned' })
       : await getFriendByLineUserIdForAccount(db, lineUserId, matchedAccount?.id ?? null);
     if (!friend) {
       // Keep the campaign click for the follow webhook when the user opens LIFF first.
@@ -1257,7 +1257,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
           });
           // 競合対策: 保存前に follow が友だちを作り終えていると follow 側は保留行を
           // 見つけられない。保存後にもう一度友だちを探し、いれば結び直す。
-          const late = await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { exactAccount: true });
+          const late = await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { accountMatch: 'exact' });
           if (late) {
             await applyPendingReferral(db, {
               lineUserId,

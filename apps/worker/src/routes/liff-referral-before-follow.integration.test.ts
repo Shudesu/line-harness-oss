@@ -199,3 +199,16 @@ test('an existing sibling account friend does not intercept a pending referral',
     source_url: 'liff-pending:ACC-target:U-new-user',
   });
 });
+
+test('an unassigned legacy friend still receives an existing-friend referral', async () => {
+  const s = setup();
+  s.sqlite.exec(`
+    INSERT INTO line_accounts (id, channel_id, name, channel_access_token, channel_secret, login_channel_id)
+      VALUES ('ACC-target', 'c-target', 'target', 't', 's', '2000000000');
+    INSERT INTO friends (id, line_user_id) VALUES ('F-legacy', 'U-new-user');
+  `);
+
+  expect((await s.link('campaign-a')).status).toBe(200);
+  expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'F-legacy'`).get()).toEqual({ ref_code: 'campaign-a' });
+  expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking`).get()).toEqual({ friend_id: 'F-legacy' });
+});
