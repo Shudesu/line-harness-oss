@@ -90,5 +90,7 @@ it('keeps the referral duplicate check independent of the introducer history', a
   expect(result.status, result.stderr).toBe(0);
   const report = JSON.parse(result.stdout);
   expect(report.introducer_history.map((r: { scale: number }) => r.scale)).toEqual([1, 100, 1000]);
+  expect(report.linked_friends.map((r: { links_per_person: number }) => r.links_per_person))
+    .toEqual([1, 10, 30, 100, 1000]);
   console.info('referral-cost-report', JSON.stringify(report));
 }, 130_000);

@@ -52,7 +52,8 @@ for scale in [1, 100, 1000]:
                                          "vm_instructions_approx": measure(100 * scale, 0)})
 # Linked friend rows are one person's LINE accounts. Probes are the product of
 # both people's rows; ledger history must not multiply that.
-for links in [1, 10, 30]:
+# No cap is enforced on linked rows, so measure 100x and 1,000x as well.
+for links in [1, 10, 30, 100, 1000]:
     small, large = measure(100, links), measure(100_000, links)
     assert large <= max(100, small) * 2, f"Introducer-history scan with {links} links"
     report["linked_friends"].append({"links_per_person": links, "vm_instructions_approx": large})
