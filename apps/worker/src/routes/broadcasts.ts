@@ -95,6 +95,14 @@ type CreateBroadcastBody = {
   trackLinks?: boolean;
 };
 
+// Claiming a reservation rewrites scheduled_at as UTC ISO (claimScheduledBroadcast),
+// so a replayed create must match by instant, not by the original spelling.
+function sameScheduledAt(stored: string | null, requested: string | null): boolean {
+  if (stored === requested) return true;
+  if (stored === null || requested === null) return false;
+  return Date.parse(stored) === Date.parse(requested);
+}
+
 function sameCreateRequest(existing: DbBroadcast, body: CreateBroadcastBody): boolean {
   const existingAccountIds = parseJsonArray(existing.account_ids) ?? [];
   const existingPriority = parseJsonArray(existing.dedup_priority) ?? [];
@@ -103,7 +111,7 @@ function sameCreateRequest(existing: DbBroadcast, body: CreateBroadcastBody): bo
     && existing.message_content === body.messageContent
     && existing.target_type === body.targetType
     && existing.target_tag_id === (body.targetTagId ?? null)
-    && existing.scheduled_at === (body.scheduledAt ?? null)
+    && sameScheduledAt(existing.scheduled_at, body.scheduledAt ?? null)
     && (existing.line_account_id ?? null) === (body.lineAccountId ?? null)
     && (existing.alt_text ?? null) === (body.altText ?? null)
     && JSON.stringify(existingAccountIds) === JSON.stringify(body.accountIds ?? [])
