@@ -1,3 +1,4 @@
+import { isImagemapContent, type ImagemapContent } from '@line-crm/shared';
 import { buildMessages } from './message-group.js';
 import { countSegmentAudience, savedSegmentAudience } from './saved-segment.js';
 import { BroadcastDeliveryError, BROADCAST_RECORDING_ERROR, broadcastDeliveryFailure, isDefiniteLineRejection } from './broadcast-delivery-error.js';
@@ -951,9 +952,9 @@ async function processQueuedBroadcastBatches(
   await updateBroadcastStatus(db, broadcast.id, 'sent', { lastError: recordingError });
 }
 
-/**
- * imagemap (LINE 公式アカウントマネージャーでいう「リッチメッセージ」) の payload か
- * どうかを message_content の形で判定する。
+/*
+ * imagemap (LINE 公式アカウントマネージャーでいう「リッチメッセージ」) は
+ * message_content の形で判別する (判定は @line-crm/shared の isImagemapContent)。
  *
  * 専用の message_type を足さないのは意図的:
  * `broadcasts.message_type` は CHECK (message_type IN ('text','image','flex')) で
@@ -965,17 +966,6 @@ async function processQueuedBroadcastBatches(
  * 画像メッセージの payload は { originalContentUrl, previewImageUrl }、imagemap は
  * { baseUrl, baseSize } なのでキーが衝突せず、後方互換に判別できる。
  */
-function isImagemapContent(parsed: Record<string, unknown>): boolean {
-  const baseSize = parsed.baseSize as { width?: unknown; height?: unknown } | undefined;
-  return (
-    typeof parsed.baseUrl === 'string' &&
-    parsed.baseUrl.length > 0 &&
-    typeof baseSize === 'object' &&
-    baseSize !== null &&
-    typeof baseSize.width === 'number' &&
-    typeof baseSize.height === 'number'
-  );
-}
 
 /**
  * imagemap payload を LINE の imagemap message に変換する。
@@ -984,14 +974,14 @@ function isImagemapContent(parsed: Record<string, unknown>): boolean {
  * 幅 (240 / 300 / 460 / 700 / 1040) を足して取得する。配信側はその 5 サイズを
  * image/jpeg か image/png で返せる場所に置いておく必要がある。
  */
-function toImagemapMessage(parsed: Record<string, unknown>, altText?: string): Message {
+function toImagemapMessage(parsed: ImagemapContent, altText?: string): Message {
   const actions = Array.isArray(parsed.actions) ? (parsed.actions as Record<string, unknown>[]) : [];
   return {
     type: 'imagemap',
-    baseUrl: parsed.baseUrl as string,
+    baseUrl: parsed.baseUrl,
     // altText は LINE の必須項目。未指定なら flex と同じ既定値に揃える。
     altText: altText || (typeof parsed.altText === 'string' ? parsed.altText : '') || 'お知らせ',
-    baseSize: parsed.baseSize as { width: number; height: number },
+    baseSize: parsed.baseSize,
     actions,
   };
 }

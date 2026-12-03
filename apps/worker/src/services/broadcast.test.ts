@@ -1,6 +1,9 @@
+import { imagePreviewUrl, validateMessageContent } from '@line-crm/shared';
 import { describe, expect, test } from 'vitest';
 
 import { buildMessage } from './broadcast.js';
+import { buildMessages } from './message-group.js';
+import { renderBroadcastMessageContent } from './render-message.js';
 
 describe('buildMessage', () => {
   test('text は素通し', () => {
@@ -98,5 +101,72 @@ describe('buildMessage', () => {
       body: { type: 'box', layout: 'vertical', contents: [{ type: 'text', text: '本文の先頭' }] },
     });
     expect(buildMessage('flex', content)).toMatchObject({ type: 'flex', altText: '本文の先頭' });
+  });
+});
+
+const action = { type: 'uri', linkUri: 'https://example.com/lp', area: { x: 0, y: 0, width: 1040, height: 1040 } };
+const imagemap = {
+  baseUrl: 'https://example.com/img/campaign',
+  baseSize: { width: 1040, height: 1040 },
+  actions: [action],
+};
+const validate = (value: unknown, allowImagemap = true) =>
+  validateMessageContent('image', JSON.stringify(value), { allowImagemap });
+
+describe('imagemap の保存時チェック', () => {
+  test('配信でだけ受け付ける', () => {
+    expect(validate(imagemap)).toBeNull();
+    expect(validate(imagemap, false)).not.toBeNull();
+    for (const extra of [{ type: 'message', text: 'はい' }, { type: 'clipboard', clipboardText: 'CODE' }]) {
+      expect(validate({ ...imagemap, actions: [{ ...extra, area: action.area }] })).toBeNull();
+    }
+  });
+
+  test.each([
+    ['http の baseUrl', { baseUrl: 'http://example.com/img' }],
+    ['クエリ付き baseUrl', { baseUrl: 'https://example.com/img?v=1' }],
+    ['width が 1040 以外', { baseSize: { width: 700, height: 700 } }],
+    ['height が 0', { baseSize: { width: 1040, height: 0 } }],
+    ['baseSize なし', { baseSize: undefined }],
+    ['actions なし', { actions: undefined }],
+    ['actions が空', { actions: [] }],
+    ['actions が 51 件', { actions: Array(51).fill(action) }],
+    ['area なし', { actions: [{ type: 'uri', linkUri: 'https://example.com' }] }],
+    ['linkUri なし', { actions: [{ type: 'uri', area: action.area }] }],
+    ['未対応の action', { actions: [{ type: 'postback', area: action.area }] }],
+    ['長すぎる altText', { altText: 'a'.repeat(1501) }],
+    ['video', { video: {} }],
+  ])('%s は拒否する', (_label, override) => {
+    expect(validate({ ...imagemap, ...override })).not.toBeNull();
+  });
+
+  test('まとめ送りには含められない', () => {
+    const item = { messageType: 'image', messageContent: JSON.stringify(imagemap) };
+    const group = JSON.stringify({ $lineHarnessMessages: 1, items: [item, item] });
+    expect(validateMessageContent('image', group, { allowImagemap: true })).not.toBeNull();
+    expect(() => buildMessages('image', group, buildMessage)).toThrow();
+  });
+
+  test('従来の画像 payload の判定は変わらない', () => {
+    const image = { originalContentUrl: 'https://example.com/a.jpg', previewImageUrl: 'https://example.com/p.jpg' };
+    expect(validate(image)).toBeNull();
+    expect(imagePreviewUrl(image)).toBe(image.previewImageUrl);
+    expect(imagePreviewUrl(imagemap)).toBe('https://example.com/img/campaign/460');
+  });
+});
+
+describe('imagemap の変数置換', () => {
+  test('引用符や改行を含む表示名でも JSON が壊れない', () => {
+    const content = JSON.stringify({
+      ...imagemap,
+      altText: '{{name}}さんへ',
+      actions: [{ ...action, linkUri: 'https://liff.line.me/{{liff_id}}' }],
+    });
+    const rendered = renderBroadcastMessageContent('image', content, { displayName: 'A "B"\nC', liffId: '123-abc' });
+    expect(buildMessage('image', rendered)).toMatchObject({
+      type: 'imagemap',
+      altText: 'A "B"\nCさんへ',
+      actions: [{ linkUri: 'https://liff.line.me/123-abc' }],
+    });
   });
 });

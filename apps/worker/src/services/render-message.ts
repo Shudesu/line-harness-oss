@@ -1,4 +1,4 @@
-import { parseMessageGroup, packMessageItems } from '@line-crm/shared';
+import { isImagemapContent, parseMessageGroup, packMessageItems } from '@line-crm/shared';
 // Broadcast template variables are expanded by L Harness before calling
 // the Messaging API. LINE's official textV2.substitution supports mentions
 // and LINE emoji only; it does not provide arbitrary recipient-name strings.
@@ -51,10 +51,18 @@ function renderJsonValue(value: unknown, context: BroadcastRenderContext): unkno
   return value;
 }
 
+function isImagemapJson(content: string): boolean {
+  try {
+    return isImagemapContent(JSON.parse(content));
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Flex content is JSON. Replacing raw bytes would break the JSON when a LINE
+ * Flex and imagemap content is JSON. Replacing raw bytes would break the JSON when a LINE
  * display name contains a quote, backslash, or newline, so render parsed string
- * values and serialize them again. Text content remains unchanged except for
+ * values and serialize them again. Other content remains unchanged except for
  * the requested variables.
  */
 export function renderBroadcastMessageContent(
@@ -64,7 +72,9 @@ export function renderBroadcastMessageContent(
 ): string {
   const group = parseMessageGroup(content);
   if (group) return packMessageItems(group.map(item => ({ ...item, messageContent: renderBroadcastMessageContent(item.messageType, item.messageContent, context) }))).messageContent;
-  if (messageType !== 'flex') return renderMessageContent(content, context);
+  if (messageType !== 'flex' && !(messageType === 'image' && isImagemapJson(content))) {
+    return renderMessageContent(content, context);
+  }
   const parsed = JSON.parse(content) as unknown;
   return JSON.stringify(renderJsonValue(parsed, context));
 }

@@ -233,3 +233,31 @@ describe('POST /api/broadcasts/:id/fetch-insight', () => {
     }
   });
 });
+
+describe('POST /api/broadcasts imagemap', () => {
+  const imagemap = {
+    baseUrl: 'https://example.com/img/campaign',
+    baseSize: { width: 1040, height: 1040 },
+    actions: [{ type: 'uri', linkUri: 'https://example.com/lp', area: { x: 0, y: 0, width: 1040, height: 1040 } }],
+  };
+  const post = (content: unknown) => setupApp().request('/api/broadcasts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...requestBody, messageType: 'image', messageContent: JSON.stringify(content), lineAccountId: null }),
+  });
+
+  test('saves an imagemap payload as an image broadcast', async () => {
+    dbMocks.createBroadcast.mockResolvedValueOnce(row);
+
+    expect((await post(imagemap)).status).toBe(201);
+    expect(dbMocks.createBroadcast).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      messageType: 'image',
+      messageContent: JSON.stringify(imagemap),
+    }));
+  });
+
+  test('rejects an imagemap LINE would not accept', async () => {
+    expect((await post({ ...imagemap, actions: [] })).status).toBe(400);
+    expect(dbMocks.createBroadcast).not.toHaveBeenCalled();
+  });
+});

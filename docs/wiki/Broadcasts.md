@@ -270,43 +270,6 @@ curl -X POST "https://your-worker.your-subdomain.workers.dev/api/broadcasts" \
   }'
 ```
 
-### imagemap 配信（リッチメッセージ）
-
-LINE 公式アカウントマネージャーの「リッチメッセージ」にあたる形式です。吹き出しもアカウントアイコンも出ない全幅表示になり、画像そのものをタップ領域にできます。
-
-`messageType` は `image` のままで、`messageContent` が `baseUrl` と `baseSize` を持っていれば imagemap として送信されます。専用の `messageType` を足していないのは、`broadcasts.message_type` の CHECK 制約を変えるにはテーブル再作成が必要で、additive-only のマイグレーション方針（`scripts/check-migrations.ts`）に反するためです。従来の画像配信 payload（`originalContentUrl` / `previewImageUrl`）とはキーが衝突しないため、後方互換です。
-
-```bash
-curl -X POST "https://your-worker.your-subdomain.workers.dev/api/broadcasts" \
-  -H "Authorization: Bearer YOUR_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "title": "キャンペーン告知",
-    "messageType": "image",
-    "messageContent": "{\"baseUrl\":\"https://example.com/img/campaign\",\"baseSize\":{\"width\":1040,\"height\":1040},\"actions\":[{\"type\":\"uri\",\"linkUri\":\"https://example.com/lp\",\"area\":{\"x\":0,\"y\":0,\"width\":1040,\"height\":1040}}]}",
-    "targetType": "all",
-    "altText": "キャンペーンのお知らせ"
-  }'
-```
-
-| フィールド | 説明 |
-|-----------|------|
-| `baseUrl` | 拡張子を含まない画像 URL のプレフィックス |
-| `baseSize` | `{ width, height }`。`width` は 1040 固定 |
-| `actions` | タップ領域。座標は `baseSize` の座標系。省略時は空配列（タップ不可） |
-
-`altText` は通知バナーとトーク一覧に出る文字で、LINE の必須項目です。broadcast の `altText` フィールド、payload 内の `altText`、既定値 `お知らせ` の順に採用されます。
-
-**画像の置き方**: LINE は `{baseUrl}/240` のように幅を足して取りに来るため、**240 / 300 / 460 / 700 / 1040 の 5 サイズを拡張子なしのファイル名**で配置し、`image/jpeg` か `image/png` の Content-Type で返す必要があります。拡張子が無いと静的ホスティングによっては `application/octet-stream` になり、LINE 側で表示されません。
-
-```
-https://example.com/img/campaign/240
-https://example.com/img/campaign/300
-https://example.com/img/campaign/460
-https://example.com/img/campaign/700
-https://example.com/img/campaign/1040
-```
-
 リクエストボディ:
 
 | フィールド | 型 | 必須 | 説明 |
@@ -338,6 +301,51 @@ https://example.com/img/campaign/1040
     "createdAt": "2026-03-23T15:00:00.000+09:00"
   }
 }
+```
+
+### imagemap 配信（リッチメッセージ）
+
+LINE 公式アカウントマネージャーの「リッチメッセージ」にあたる形式です。吹き出しもアカウントアイコンも出ない全幅表示になり、画像そのものをタップ領域にできます。
+
+`messageType` は `image` のままで、`messageContent` が `baseUrl` と `baseSize` を持っていれば imagemap として送信されます。専用の `messageType` を足していないのは、`broadcasts.message_type` の CHECK 制約を変えるにはテーブル再作成が必要で、additive-only のマイグレーション方針（`scripts/check-migrations.ts`）に反するためです。従来の画像配信 payload（`originalContentUrl` / `previewImageUrl`）とはキーが衝突しないため、後方互換です。
+
+```bash
+curl -X POST "https://your-worker.your-subdomain.workers.dev/api/broadcasts" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "title": "キャンペーン告知",
+    "messageType": "image",
+    "messageContent": "{\"baseUrl\":\"https://example.com/img/campaign\",\"baseSize\":{\"width\":1040,\"height\":1040},\"actions\":[{\"type\":\"uri\",\"linkUri\":\"https://example.com/lp\",\"area\":{\"x\":0,\"y\":0,\"width\":1040,\"height\":1040}}]}",
+    "targetType": "all",
+    "altText": "キャンペーンのお知らせ"
+  }'
+```
+
+| フィールド | 説明 |
+|-----------|------|
+| `baseUrl` | 拡張子を含まない画像 URL のプレフィックス |
+| `baseSize` | `{ width, height }`。`width` は 1040 固定 |
+| `actions` | タップ領域（必須、1〜50 件）。`type` は `uri`（`linkUri`）/ `message`（`text`）/ `clipboard`（`clipboardText`）。`area` の座標は `baseSize` の座標系 |
+
+`altText` は通知バナーとトーク一覧に出る文字で、LINE の必須項目です。broadcast の `altText` フィールド、payload 内の `altText`、既定値 `お知らせ` の順に採用されます。
+
+**制限事項**:
+
+- 一斉配信 API（`POST` / `PUT /api/broadcasts`）専用です。管理画面の作成フォーム、シナリオ、リマインダ、1:1 チャットからは作れません
+- 1 配信に imagemap 1 つだけです（複数メッセージのまとめ送りには含められません）
+- 動画（`video`）には対応していません
+- `linkUri` はトラッキングリンクに置き換えないため、クリック数は計測されません
+- `{{name}}` / `{{liff_id}}` は文字列の値の中で使えます
+
+**画像の置き方**: LINE は `{baseUrl}/240` のように幅を足して取りに来るため、**240 / 300 / 460 / 700 / 1040 の 5 サイズを拡張子なしのファイル名**で配置し、`image/jpeg` か `image/png` の Content-Type で返す必要があります。拡張子が無いと静的ホスティングによっては `application/octet-stream` になり、LINE 側で表示されません。
+
+```
+https://example.com/img/campaign/240
+https://example.com/img/campaign/300
+https://example.com/img/campaign/460
+https://example.com/img/campaign/700
+https://example.com/img/campaign/1040
 ```
 
 ### PUT /api/broadcasts/:id — 配信更新

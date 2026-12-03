@@ -1,3 +1,5 @@
+import { validateImagemapContent } from './imagemap';
+
 /** Versioned storage codec for an ordered send. Single messages retain their legacy
  * representation; groups live in message_content without destructive table rebuilds.
  * message_type is the first item's type. Never send the envelope itself to LINE.
@@ -41,8 +43,15 @@ export function packMessageItems(items: MessageItem[]): MessageItem {
   };
 }
 
-/** Validate drafts at save/send boundaries; legacy delivery remains backwards compatible. */
-export function validateMessageContent(messageType: string, content: string): string | null {
+/** Validate drafts at save/send boundaries; legacy delivery remains backwards compatible.
+ * `allowImagemap` is for the broadcast routes only: other senders (scenarios, reminders,
+ * 1:1 chat) do not all build imagemaps. An imagemap cannot be part of a group.
+ */
+export function validateMessageContent(
+  messageType: string,
+  content: string,
+  options: { allowImagemap?: boolean } = {},
+): string | null {
   try {
     if (!['text', 'image', 'flex'].includes(messageType)) return '未対応のメッセージタイプです';
     if (typeof content !== 'string') return 'メッセージの形式が不正です';
@@ -54,6 +63,10 @@ export function validateMessageContent(messageType: string, content: string): st
         if (item.messageContent.length > 5000) return prefix + 'テキストは5000文字以内で入力してください';
       } else if (item.messageType === 'image') {
         const image = JSON.parse(item.messageContent);
+        if (options.allowImagemap && !parseMessageGroup(content) && image && typeof image === 'object'
+            && ('baseUrl' in image || 'baseSize' in image) && !('originalContentUrl' in image)) {
+          return validateImagemapContent(image);
+        }
         for (const key of ['originalContentUrl', 'previewImageUrl']) {
           if (typeof image?.[key] !== 'string' || !/^https:\/\/[^\s/?#]+(?:[/?#][^\s]*)?$/.test(image[key])) return prefix + '画像にはHTTPSの画像URLが必要です';
         }
