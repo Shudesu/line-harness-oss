@@ -79,8 +79,11 @@ describe('POST /api/broadcasts idempotency', () => {
     }));
   });
 
-  test('returns the original row without creating a duplicate on replay', async () => {
-    dbMocks.getBroadcastById.mockResolvedValueOnce(row);
+  test.each([
+    row,
+    { ...row, status: 'sending', scheduled_at: '2026-08-12T00:00:00.000Z' },
+  ])('returns the existing row without creating a duplicate when replayed in $status', async (existing) => {
+    dbMocks.getBroadcastById.mockResolvedValueOnce(existing);
 
     const response = await setupApp().request('/api/broadcasts', {
       method: 'POST',

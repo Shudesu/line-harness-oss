@@ -98,12 +98,17 @@ type CreateBroadcastBody = {
 function sameCreateRequest(existing: DbBroadcast, body: CreateBroadcastBody): boolean {
   const existingAccountIds = parseJsonArray(existing.account_ids) ?? [];
   const existingPriority = parseJsonArray(existing.dedup_priority) ?? [];
+  const requestedSchedule = body.scheduledAt ?? null;
+  // The scheduler can normalize the stored timestamp when claiming the broadcast.
+  const sameSchedule = existing.scheduled_at === requestedSchedule
+    || (existing.scheduled_at !== null && requestedSchedule !== null
+      && Date.parse(existing.scheduled_at) === Date.parse(requestedSchedule));
   return existing.title === body.title
     && existing.message_type === body.messageType
     && existing.message_content === body.messageContent
     && existing.target_type === body.targetType
     && existing.target_tag_id === (body.targetTagId ?? null)
-    && existing.scheduled_at === (body.scheduledAt ?? null)
+    && sameSchedule
     && (existing.line_account_id ?? null) === (body.lineAccountId ?? null)
     && (existing.alt_text ?? null) === (body.altText ?? null)
     && JSON.stringify(existingAccountIds) === JSON.stringify(body.accountIds ?? [])
