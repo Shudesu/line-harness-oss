@@ -1227,43 +1227,38 @@ liffRoutes.post('/api/liff/link', async (c) => {
     const matchedAccount = matchedLoginChannelId
       ? dbAccounts.find((a) => a.login_channel_id === matchedLoginChannelId) ?? null
       : null;
-    const friend = await getFriendByLineUserIdForAccount(
-      db, lineUserId, matchedAccount?.id ?? null,
-    );
+    const campaignRef = body.ref && !body.ref.startsWith('xh:') && !isReservedRef(body.ref)
+      ? body.ref
+      : null;
+    let pendingAccountId = matchedAccount?.id ?? null;
+    // Match the webhook's default account when its database row lacks a login channel.
+    const envSecret = c.env.LINE_CHANNEL_SECRET;
+    if (campaignRef && !matchedAccount && envSecret) {
+      for (const account of dbAccounts) {
+        if (account.is_active && await timingSafeEqualString(account.channel_secret, envSecret)) {
+          pendingAccountId = account.id;
+          break;
+        }
+      }
+    }
+    const friend = campaignRef
+      ? await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { exactAccount: true })
+      : await getFriendByLineUserIdForAccount(db, lineUserId, matchedAccount?.id ?? null);
     if (!friend) {
-      // First-time visitor from a referral link: LIFF calls this BEFORE the
-      // user adds the bot, so there is no friends row yet. Record the click as
-      // a pending ref_tracking row so the follow webhook can attribute it
-      // (friends.ref_code / route tag); otherwise the 流入元 is lost whenever
-      // the user doesn't return to LIFF after adding the bot.
-      // 予約 ref（来歴だけの値）は applyRefAttribution と同じくキャンペーン扱いしない。
-      if (body.ref && !body.ref.startsWith('xh:') && !isReservedRef(body.ref)) {
+      // Keep the campaign click for the follow webhook when the user opens LIFF first.
+      if (campaignRef) {
         try {
-          // follow webhook と同じアカウント ID で保留する。env の既定ログインチャネルで
-          // 検証でき、本アカウントが login_channel_id 未設定で line_accounts に登録されて
-          // いる場合、webhook は env の secret が一致する行の ID で claim する。
-          let pendingAccountId = matchedAccount?.id ?? null;
-          const envSecret = c.env.LINE_CHANNEL_SECRET;
-          if (!matchedAccount && envSecret) {
-            for (const account of dbAccounts) {
-              if (account.is_active && await timingSafeEqualString(account.channel_secret, envSecret)) {
-                pendingAccountId = account.id;
-                break;
-              }
-            }
-          }
-          const route = await getEntryRouteByRefCode(db, body.ref);
+          const route = await getEntryRouteByRefCode(db, campaignRef);
           await recordPendingRefClick(db, {
             lineUserId,
             lineAccountId: pendingAccountId,
-            refCode: body.ref,
+            refCode: campaignRef,
             entryRouteId: route?.id ?? null,
           });
           // 競合対策: 保存前に follow が友だちを作り終えていると follow 側は保留行を
           // 見つけられない。保存後にもう一度友だちを探し、いれば結び直す。
-          const late = await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId);
-          // この関数は該当アカウントに行が無いと兄弟アカウントの行を返すため、完全一致だけ結ぶ。
-          if (late && (late.line_account_id ?? null) === pendingAccountId) {
+          const late = await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { exactAccount: true });
+          if (late) {
             await applyPendingReferral(db, {
               lineUserId,
               lineAccountId: pendingAccountId,
