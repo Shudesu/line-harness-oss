@@ -1496,8 +1496,9 @@ export async function processPendingMileageEvents(
         occurredAt: event.occurred_at,
       }, historicalClaim);
       result.granted += projection.granted.length;
-      result.processed += 1;
-      await db
+      // processed/failed count only result writes this attempt committed;
+      // granted stays as-is because ledger entries are already written.
+      const completed = await db
         .prepare(
           `UPDATE mileage_event_queue
               SET status = 'processed', processed_at = ?, processing_started_at = NULL,
@@ -1507,10 +1508,10 @@ export async function processPendingMileageEvents(
         )
         .bind(now, now, event.id, item.attempts + 1, now)
         .run();
+      result.processed += completed.meta?.changes ?? 0;
     } catch (error) {
-      result.failed += 1;
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-      await db
+      const recorded = await db
         .prepare(
           `UPDATE mileage_event_queue
               SET status = 'failed', processing_started_at = NULL,
@@ -1522,6 +1523,7 @@ export async function processPendingMileageEvents(
         )
         .bind(now, now, message, item.engagement_event_id, item.attempts + 1, now)
         .run();
+      result.failed += recorded.meta?.changes ?? 0;
     }
   }
   return result;

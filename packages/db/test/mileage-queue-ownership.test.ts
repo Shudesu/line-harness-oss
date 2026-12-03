@@ -134,7 +134,7 @@ for (const held of [false, true]) {
         newerState = state();
         original = ledger();
       } finally { gate.release(); }
-      expect(await old).toMatchObject({ claimed: 1, failed: 1 });
+      expect(await old).toMatchObject({ claimed: 1, processed: 0, failed: 0 });
       expect(state()).toEqual(newerState);
       expect(state()).toMatchObject({ status: 'processed', attempts: 2 });
       expect(ledger()).toEqual(original);
@@ -167,7 +167,7 @@ for (const held of [false, true]) {
         const currentState = state();
         expect(currentState).toMatchObject({ status: 'processing', attempts: 1 });
         oldGate.release();
-        expect(await old).toMatchObject({ claimed: 1, failed: 1 });
+        expect(await old).toMatchObject({ claimed: 1, processed: 0, failed: 0 });
         expect(state()).toEqual(currentState);
       } finally { oldGate.release(); currentGate.release(); }
       expect(await current).toMatchObject({ claimed: 1, processed: 1 });
@@ -209,7 +209,7 @@ for (const held of [false, true]) {
         expect(await processPendingMileageEvents(newerDb, { now: LATER })).toMatchObject({ claimed: 1, failed: 1 });
         newerState = state();
       } finally { gate.release(); }
-      expect(await old).toMatchObject({ claimed: 1, processed: 1 });
+      expect(await old).toMatchObject({ claimed: 1, processed: 0, failed: 0 });
       expect(state()).toEqual(newerState);
       expect(state()).toMatchObject({ status: 'failed', attempts: 2 });
       expect(ledger()).toHaveLength(1);
