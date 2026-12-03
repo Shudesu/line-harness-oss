@@ -143,7 +143,15 @@ adPlatforms.post('/api/ad-platforms/test', async (c) => {
     }
 
     if (body.friendId) {
-      await sendAdConversions(c.env.DB, body.friendId, body.eventName, undefined, platform.name);
+      const [result] = await sendAdConversions(
+        c.env.DB, body.friendId, body.eventName, undefined, platform.name,
+      );
+      if (!result) {
+        return c.json({ success: false, error: `Nothing was sent: this friend has no click ID for "${platform.name}"` }, 422);
+      }
+      if (result.status === 'failed') {
+        return c.json({ success: false, error: 'Test conversion failed; see the conversion logs' }, 502);
+      }
       return c.json({ success: true, data: { message: 'Test conversion sent via full pipeline' } });
     }
 

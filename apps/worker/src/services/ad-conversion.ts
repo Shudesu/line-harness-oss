@@ -7,7 +7,7 @@
 
 import {
   getActiveAdPlatforms,
-  getLatestRefTrackingByClickId,
+  getLatestRefTrackingPerClickId,
   logAdConversion,
   type AdPlatformConfig,
   type RefTracking,
@@ -20,6 +20,11 @@ const PLATFORMS = {
   tiktok: { clickIdType: 'ttclid', send: sendTikTokConversion },
 } as const;
 
+export interface AdConversionResult {
+  platform: string;
+  status: 'sent' | 'failed';
+}
+
 export async function sendAdConversions(
   db: D1Database,
   friendId: string,
@@ -27,7 +32,11 @@ export async function sendAdConversions(
   eventValue?: number,
   /** Limit sending to one platform (used by the test endpoint). */
   platformName?: string,
-): Promise<void> {
+): Promise<AdConversionResult[]> {
+  const results: AdConversionResult[] = [];
+  const touches = await getLatestRefTrackingPerClickId(db, friendId);
+  if (!touches.length) return results;
+
   const platforms = await getActiveAdPlatforms(db);
 
   for (const platform of platforms) {
@@ -37,7 +46,7 @@ export async function sendAdConversions(
     const { clickIdType, send } = PLATFORMS[platform.name as keyof typeof PLATFORMS];
     // Each platform uses the latest touch that carries its own click ID, so a
     // later click from another platform does not hide it.
-    const ref = await getLatestRefTrackingByClickId(db, friendId, clickIdType);
+    const ref = touches.find((t) => t[clickIdType]);
     const clickId = ref?.[clickIdType];
     if (!ref || !clickId) continue;
 
@@ -47,6 +56,7 @@ export async function sendAdConversions(
         platformId: platform.id, friendId, eventName,
         clickId, clickIdType, status: 'sent',
       });
+      results.push({ platform: platform.name, status: 'sent' });
     } catch (error) {
       await logAdConversion(db, {
         platformId: platform.id,
@@ -57,8 +67,10 @@ export async function sendAdConversions(
         status: 'failed',
         errorMessage: String(error),
       });
+      results.push({ platform: platform.name, status: 'failed' });
     }
   }
+  return results;
 }
 
 async function sendMetaConversion(
