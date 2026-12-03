@@ -5,6 +5,7 @@ import {
   markInsightFailed,
   getLineAccountById,
 } from '@line-crm/db'
+import { BroadcastSenderError, resolveSingleBroadcastClient } from './broadcast-sender.js'
 
 // Only run once per day — check if 24 hours have passed
 const INSIGHT_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -24,8 +25,20 @@ export async function processInsightFetch(
   const pending = await getPendingInsights(db)
   if (pending.length === 0) return
 
-  const clientFor = async (accountId: string | null): Promise<LineClient> => {
-    if (!accountId) return defaultLineClient
+  // Same rule as the manual fetch: the default token is only for installations
+  // with no registered accounts. Checked at most once per run.
+  let unboundClient: Promise<LineClient | null> | undefined
+  const clientFor = async (accountId: string | null): Promise<LineClient | null> => {
+    if (accountId == null) {
+      unboundClient ??= resolveSingleBroadcastClient(db, null, defaultLineClient, 'insight')
+        .catch((error: unknown) => {
+          if (error instanceof BroadcastSenderError) throw error
+          // Defer these insights to the next run without spending a retry.
+          console.error('Could not check registered LINE accounts for scheduled insights:', error)
+          return null
+        })
+      return unboundClient
+    }
     const cached = lineClients.get(accountId)
     if (cached) return cached
     // Inactive accounts still own their historical insights. They are absent
@@ -42,6 +55,7 @@ export async function processInsightFetch(
       if (item.lineRequestId) {
         // Broadcast — use message event insight
         const client = await clientFor(item.lineAccountId)
+        if (!client) continue
         const response = (await client.getMessageEventInsight(
           item.lineRequestId,
         )) as Record<string, unknown>
@@ -118,6 +132,7 @@ export async function processInsightFetch(
       } else if (item.aggregationUnit) {
         // Multicast (single-account tag) — use unit insight
         const client = await clientFor(item.lineAccountId)
+        if (!client) continue
         const sentDate = item.sentAt.slice(0, 10).replace(/-/g, '')
         const response = (await client.getUnitInsight(
           item.aggregationUnit,

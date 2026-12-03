@@ -17,18 +17,7 @@ export async function resolveBroadcastSender(
   // Dedup resolves and validates each selected sender inside its own executor.
   if (broadcast.target_type === 'multi-account-dedup') return defaultClient;
   try {
-    if (broadcast.line_account_id != null) {
-      const account = await getLineAccountById(db, broadcast.line_account_id);
-      if (!account || account.is_active !== 1 || !account.channel_access_token?.trim()) {
-        throw new BroadcastSenderError('送信元アカウントが見つからないか、無効・未設定です。アカウント設定を確認してください。');
-      }
-      return new LineClient(account.channel_access_token);
-    }
-    const registered = await db.prepare('SELECT id FROM line_accounts LIMIT 1').first<{ id: string }>();
-    if (registered) {
-      throw new BroadcastSenderError('送信元が未指定のため停止しました。送信元と配信状況を確認してください。');
-    }
-    return defaultClient;
+    return await resolveSingleBroadcastClient(db, broadcast.line_account_id ?? null, defaultClient, 'send');
   } catch (error) {
     const failure = error instanceof BroadcastSenderError
       ? error
@@ -41,4 +30,25 @@ export async function resolveBroadcastSender(
     } catch { /* fail closed */ }
     throw failure;
   }
+}
+
+// A historical insight can still be fetched after deactivation if its token is available.
+export async function resolveSingleBroadcastClient(
+  db: D1Database,
+  accountId: string | null,
+  defaultClient: LineClient,
+  operation: 'send' | 'insight',
+): Promise<LineClient> {
+  if (accountId != null) {
+    const account = await getLineAccountById(db, accountId);
+    if (!account || (operation === 'send' && account.is_active !== 1) || !account.channel_access_token?.trim()) {
+      throw new BroadcastSenderError('送信元アカウントが見つからないか、無効・未設定です。アカウント設定を確認してください。');
+    }
+    return new LineClient(account.channel_access_token);
+  }
+  const registered = await db.prepare('SELECT id FROM line_accounts LIMIT 1').first<{ id: string }>();
+  if (registered) {
+    throw new BroadcastSenderError('送信元が未指定です。送信元と配信状況を確認してください。');
+  }
+  return defaultClient;
 }
