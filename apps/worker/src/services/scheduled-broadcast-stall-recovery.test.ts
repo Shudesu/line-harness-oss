@@ -186,10 +186,23 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
 
   it('checks the deadline again in the claim itself', async () => {
     const s = await requeue();
-    const reservation = (await getBroadcastById(s.db, 'campaign'))!;
     makeOverdue(s);
+    const reservation = (await getBroadcastById(s.db, 'campaign'))!;
     expect(await claimScheduledBroadcast(s.db, reservation, '2026-01-01T00:00:00.000')).toBe(false);
     expect(s.state().status).toBe('scheduled');
+  });
+
+  it('recovers a due reservation created with a compact timezone offset', async () => {
+    const s = setup('tag');
+    const time = new Date(Date.now() - 60_000).toISOString();
+    s.sqlite.prepare("UPDATE broadcasts SET scheduled_at = ? WHERE id = 'campaign'")
+      .run(time.replace('Z', '+0000'));
+    await s.runTerminatedInvocation();
+    s.ageClaim(31);
+    await recoverStalledBroadcasts(s.db);
+    expect(s.state().status).toBe('scheduled');
+    expect(s.sqlite.prepare("SELECT scheduled_at FROM broadcasts WHERE id = 'campaign'").get())
+      .toEqual({ scheduled_at: time });
   });
 
   it('never rolls back another invocation when its own claim fails', async () => {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { readFileSync } from 'node:fs';
-import { expireRequeuedBroadcasts, recoverStalledBroadcasts } from '../src/broadcasts.js';
+import { expireRequeuedBroadcasts, recoverStalledBroadcasts, type Broadcast } from '../src/broadcasts.js';
 
 // #371: the stalled inline send recovery runs on every recovery cron tick, so it
 // must not grow with the broadcast history or the message log.
@@ -61,7 +61,7 @@ describe('recoverStalledBroadcasts inline recovery cost', () => {
 });
 
 describe('expireRequeuedBroadcasts cost', () => {
-  it.each([1, 100, 1000])('uses one statement and updates at most 100 rows for %i overdue retries', async (count) => {
+  it.each([1, 100, 1000])('uses only selected primary keys with %i unrelated reservations', async (count) => {
     const sql = new Database(':memory:');
     opened.push(sql);
     sql.exec(schema);
@@ -70,25 +70,26 @@ describe('expireRequeuedBroadcasts cost', () => {
        VALUES(?,'t','text','x','all','scheduled',?,?)`,
     );
     sql.transaction(() => {
-      for (let i = 0; i < count; i++) insert.run(`retry-${i}`, '2000-01-01', '2000-01-01');
-      insert.run('ordinary', '2000-01-01', null);
-      insert.run('fresh', new Date().toISOString(), '2000-01-01');
+      for (let i = 0; i < count; i++) insert.run(`ordinary-${i}`, '2000-01-01', null);
+      for (let i = 0; i < 101; i++) insert.run(`retry-${i}`, '2000-01-01', '2000-01-01');
     })();
+    const candidates = sql.prepare("SELECT * FROM broadcasts WHERE id LIKE 'retry-%'").all() as Broadcast[];
+    // A reservation re-edited after the scan must not be expired.
+    sql.prepare("UPDATE broadcasts SET scheduled_at = ? WHERE id = 'retry-0'").run(new Date().toISOString());
 
     const prepare = vi.fn((query: string) => ({
       bind: (...params: unknown[]) => ({
         async run() {
           const plan = sql.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...params) as { detail: string }[];
-          expect(plan.some(({ detail }) => detail.includes('idx_broadcasts_status'))).toBe(true);
+          expect(plan.filter(({ detail }) => /SEARCH (broadcasts|b).*\(id=\?\)/.test(detail))).toHaveLength(2);
+          expect(plan.some(({ detail }) => /SCAN (broadcasts|b)\b/.test(detail))).toBe(false);
           return sql.prepare(query).run(...params);
         },
       }),
     }));
-    await expireRequeuedBroadcasts({ prepare } as unknown as D1Database);
+    await expireRequeuedBroadcasts({ prepare } as unknown as D1Database, candidates);
     expect(prepare).toHaveBeenCalledTimes(1);
-    expect(sql.prepare("SELECT COUNT(*) AS n FROM broadcasts WHERE status = 'draft'").get())
-      .toEqual({ n: Math.min(count, 100) });
-    expect(sql.prepare("SELECT status FROM broadcasts WHERE id IN ('ordinary','fresh')").all())
-      .toEqual([{ status: 'scheduled' }, { status: 'scheduled' }]);
+    expect(sql.prepare("SELECT COUNT(*) AS n FROM broadcasts WHERE status = 'draft'").get()).toEqual({ n: 99 });
+    expect(sql.prepare("SELECT COUNT(*) AS n FROM broadcasts WHERE status = 'scheduled'").get()).toEqual({ n: count + 2 });
   });
 });

@@ -372,35 +372,49 @@ const INLINE_REQUEUE_EXPIRED_ERROR =
   '送信処理が途中で中断され、予約時刻から2時間以上経過したため下書きに戻しました。内容を確認して送信してください。';
 const INLINE_REQUEUE_EXPIRY_BATCH = 100;
 
-/** Return a bounded batch of overdue retries to draft, even when sending is paused. */
-export async function expireRequeuedBroadcasts(db: D1Database): Promise<void> {
+/** Return overdue retries selected by the scheduler to draft, in one bounded write. */
+export async function expireRequeuedBroadcasts(
+  db: D1Database,
+  overdue: Broadcast[],
+): Promise<void> {
+  const candidates = overdue.slice(0, INLINE_REQUEUE_EXPIRY_BATCH).map((broadcast) => ({
+    id: broadcast.id,
+    scheduledAt: broadcast.scheduled_at,
+    marker: broadcast.batch_lock_at,
+  }));
+  if (candidates.length === 0) return;
   await db
     .prepare(
       `UPDATE broadcasts SET status = 'draft', batch_lock_at = NULL, last_error = ?
        WHERE id IN (
-         SELECT id FROM broadcasts WHERE status = 'scheduled' AND batch_lock_at IS NOT NULL
-         AND julianday('now') - julianday(scheduled_at) >= ${INLINE_REQUEUE_WINDOW_DAYS}
-         LIMIT ${INLINE_REQUEUE_EXPIRY_BATCH}
+         SELECT b.id FROM json_each(?) AS candidate
+         CROSS JOIN broadcasts AS b ON b.id = json_extract(candidate.value, '$.id')
+         WHERE b.status = 'scheduled'
+         AND b.scheduled_at = json_extract(candidate.value, '$.scheduledAt')
+         AND b.batch_lock_at = json_extract(candidate.value, '$.marker')
        )`,
     )
-    .bind(INLINE_REQUEUE_EXPIRED_ERROR)
+    .bind(INLINE_REQUEUE_EXPIRED_ERROR, JSON.stringify(candidates))
     .run();
 }
 
-/** Claim only the reservation version that the caller inspected. */
+/** Claim the inspected reservation and store its time in SQLite-compatible ISO format. */
 export async function claimScheduledBroadcast(
   db: D1Database,
   broadcast: Broadcast,
   claimAt: string,
 ): Promise<boolean> {
   const priorClaim = broadcast.batch_lock_at ?? null;
+  const scheduledTime = new Date(broadcast.scheduled_at ?? '');
+  if (!Number.isFinite(scheduledTime.getTime())) return false;
+  const normalizedSchedule = scheduledTime.toISOString();
   const result = await db
     .prepare(
-      `UPDATE broadcasts SET status = 'sending', batch_lock_at = ?
-       WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS ?
-       AND (? IS NULL OR julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_DAYS})`,
+      `UPDATE broadcasts SET status = 'sending', batch_lock_at = ?, scheduled_at = ?
+       WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS ? AND scheduled_at = ?
+       AND (? IS NULL OR julianday('now') - julianday(?) < ${INLINE_REQUEUE_WINDOW_DAYS})`,
     )
-    .bind(claimAt, broadcast.id, priorClaim, priorClaim)
+    .bind(claimAt, normalizedSchedule, broadcast.id, priorClaim, broadcast.scheduled_at, priorClaim, normalizedSchedule)
     .run();
   return Boolean(result.meta.changes);
 }
@@ -507,8 +521,8 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
   //    idx_messages_log_broadcast_id and runs only for matching rows. A
   //    scheduled inline send adds one primary-key UPDATE before the request.
   //    When overdue retries are observed, one additional UPDATE per scheduled
-  //    send invocation searches only scheduled rows via idx_broadcasts_status
-  //    and updates at most 100 by primary key. Claim remains one UPDATE per send.
+  //    send invocation looks up at most 100 overdue candidates by primary key.
+  //    Claim remains one UPDATE per send.
   //    Checked by test/broadcast-recovery-cost.test.ts.
   const stillFresh = `julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_DAYS}`;
   await db

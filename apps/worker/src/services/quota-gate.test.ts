@@ -30,8 +30,8 @@ const dbMocks = {
   addTagToFriend: vi.fn(),
 };
 vi.mock('@line-crm/db', async (importOriginal) => {
-  const { claimScheduledBroadcast } = await importOriginal<typeof import('@line-crm/db')>();
-  return { ...dbMocks, claimScheduledBroadcast };
+  const { claimScheduledBroadcast, expireRequeuedBroadcasts } = await importOriginal<typeof import('@line-crm/db')>();
+  return { ...dbMocks, claimScheduledBroadcast, expireRequeuedBroadcasts };
 });
 
 const { processQueuedBroadcasts, processBroadcastSend, processScheduledBroadcasts } = await import('./broadcast.js');
