@@ -3,10 +3,11 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { broadcasts } from '../../../apps/worker/src/routes/broadcasts.js';
+import { processInsightFetch } from '../../../apps/worker/src/services/insight-fetcher.js';
 import { sqliteD1 } from '../../../apps/worker/src/test-support/sqlite-d1.js';
 
 const schema = readFileSync(new URL('../bootstrap.sql', import.meta.url), 'utf8');
-afterEach(() => { vi.unstubAllGlobals(); });
+afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 type Query = { sql: string; params: unknown[] };
 
@@ -37,7 +38,7 @@ function setup() {
     headers: { 'Content-Type': 'application/json' },
     body: body === undefined ? undefined : JSON.stringify(body),
   }, { DB: recording, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default' });
-  return { sqlite, queries, request };
+  return { sqlite, recording, queries, request };
 }
 
 function sentBroadcast(sqlite: ReturnType<typeof setup>['sqlite'], id: string, accountId: string | null) {
@@ -69,6 +70,18 @@ describe('broadcast sender account reads', () => {
     await one('/api/broadcasts/bound/fetch-insight', 200);
     sentBroadcast(s.sqlite, 'unbound', null);
     await one('/api/broadcasts/unbound/fetch-insight', 400);
+
+    // Cron: any number of unbound pending insights share one existence check.
+    for (const id of ['cron-1', 'cron-2', 'cron-3']) {
+      sentBroadcast(s.sqlite, id, null);
+      s.sqlite.prepare("INSERT INTO broadcast_insights(id,broadcast_id,status) VALUES(?,?,'pending')").run(id, id);
+    }
+    s.sqlite.prepare("DELETE FROM broadcast_insights WHERE broadcast_id NOT LIKE 'cron-%'").run();
+    s.queries.length = 0;
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await processInsightFetch(s.recording, new Map(), {} as LineClient);
+    expect(s.queries).toHaveLength(1);
+    measured.push(s.queries[0]!);
 
     const result = spawnSync('python3', [fileURLToPath(new URL('./helpers/broadcast-account-cost-probe.py', import.meta.url))], {
       input: JSON.stringify({ schema, queries: measured }), encoding: 'utf8', timeout: 30000,

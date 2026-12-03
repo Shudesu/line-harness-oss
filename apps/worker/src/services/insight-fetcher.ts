@@ -5,6 +5,7 @@ import {
   markInsightFailed,
   getLineAccountById,
 } from '@line-crm/db'
+import { resolveSingleBroadcastClient } from './broadcast-sender.js'
 
 // Only run once per day — check if 24 hours have passed
 const INSIGHT_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -24,8 +25,14 @@ export async function processInsightFetch(
   const pending = await getPendingInsights(db)
   if (pending.length === 0) return
 
+  // Same rule as the manual fetch: the default token is only for installations
+  // with no registered accounts. Checked at most once per run.
+  let unboundClient: Promise<LineClient> | undefined
   const clientFor = async (accountId: string | null): Promise<LineClient> => {
-    if (!accountId) return defaultLineClient
+    if (accountId == null) {
+      unboundClient ??= resolveSingleBroadcastClient(db, null, defaultLineClient, 'insight')
+      return unboundClient
+    }
     const cached = lineClients.get(accountId)
     if (cached) return cached
     // Inactive accounts still own their historical insights. They are absent

@@ -85,6 +85,21 @@ describe.each(['broadcast', 'unit'] as const)('%s insights retain their original
   );
 });
 
+test.each(['broadcast', 'unit'] as const)(
+  'scheduled %s fetch does not use the default token for an unbound broadcast once an account is registered', async kind => {
+    const s = setup(kind, 'legacy');
+    try {
+      s.sqlite.exec(`INSERT INTO line_accounts(id,channel_id,name,channel_access_token,channel_secret)
+        VALUES('account-b','channel-b','B','token-b','secret')`);
+      vi.resetModules();
+      const { processInsightFetch } = await import('./insight-fetcher.js');
+      await processInsightFetch(s.db, new Map(), new LineClient('token-default'));
+      expect(s.fetchMock).not.toHaveBeenCalled();
+      expect(s.row()).toEqual({ status: 'pending', retry_count: 1, unique_impression: null });
+    } finally { s.sqlite.close(); }
+  },
+);
+
 test.each(['scheduled', 'manual'] as const)(
   '%s dedup insights still combine each recorded account, including inactive ones', async mode => {
     const s = setup('unit', 'inactive');
