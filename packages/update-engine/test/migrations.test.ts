@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import {
   applyD1Migrations,
@@ -81,7 +82,6 @@ describe('applyD1Migrations', () => {
 
   it('skips a migration whose matching checksum is already recorded', async () => {
     const source = Buffer.from('CREATE TABLE demo (id TEXT);');
-    const { createHash } = await import('node:crypto');
     const checksum = `sha256:${createHash('sha256').update(source).digest('hex')}`;
     const execute = vi.fn(async (opts: { sql: string }) => {
       if (opts.sql.includes('SELECT checksum')) {
@@ -251,6 +251,33 @@ describe('grandfathered migrations (adopt-stamp)', () => {
       }),
     ).rejects.toThrow(/adoption を中止しました/);
     expect(calls.some((c) => c.sql.includes('INSERT INTO _line_harness_migrations'))).toBe(false);
+  });
+
+  it('skips a destructive pre-041 migration with a matching recorded checksum during adoption', async () => {
+    const name = '027_dedup_delivery.sql';
+    const priorChecksum = `sha256:${createHash('sha256').update(DESTRUCTIVE_027).digest('hex')}`;
+    const { calls, execute } = recordingExecute({ priorChecksum });
+
+    const results = await applyD1Migrations({
+      creds,
+      databaseId: 'db',
+      names: [name],
+      migrations: new Map([[name, DESTRUCTIVE_027]]),
+      adoptGrandfathered: true,
+      execute: execute as any,
+    });
+
+    expect(results).toEqual([{
+      name,
+      alreadyApplied: true,
+      executedStatements: 0,
+      skippedStatements: 0,
+    }]);
+    expect(calls.map(({ sql }) => sql)).toEqual([
+      expect.stringMatching(/^CREATE TABLE IF NOT EXISTS _line_harness_migrations /),
+      'SELECT checksum FROM _line_harness_migrations WHERE name = ?',
+    ]);
+    expect(calls[1].params).toEqual([name]);
   });
 
   it('does not block on a checksum mismatch for an adoptable migration (never executed anyway)', async () => {
