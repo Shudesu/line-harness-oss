@@ -304,6 +304,7 @@ export default function FormSubmissionsPage() {
                                 friendId={sub.friendId}
                                 name={sub.friendName || '不明'}
                                 isHighSchool={String(sub.data.age_attribute ?? '').includes('高校生')}
+                                submittedAt={sub.createdAt}
                                 tagIdOf={screening.tagIdOf}
                                 tags={screening.tagsByFriend.get(sub.friendId)}
                                 onDone={screening.reload}
