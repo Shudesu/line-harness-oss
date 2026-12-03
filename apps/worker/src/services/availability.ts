@@ -297,9 +297,22 @@ export async function loadStaffSchedules(
     bookingsByStaffDate.set(key, day);
   }
 
+  // 同じキーが複数あるときは、先に読んだ行を使う。
+  const shiftByStaffDate = new Map<string, { start_time: string; end_time: string }>();
+  for (const r of shifts.results) {
+    const key = staffDateKey(r.staff_id, r.work_date);
+    if (!shiftByStaffDate.has(key)) shiftByStaffDate.set(key, r);
+  }
+  const ruleByStaffWeekday = new Map<string, { start_time: string; end_time: string }>();
+  for (const r of rules.results) {
+    const key = staffDateKey(r.staff_id, String(r.weekday));
+    if (!ruleByStaffWeekday.has(key)) ruleByStaffWeekday.set(key, r);
+  }
+
   return {
-    shifts: shifts.results,
-    rules: rules.results,
+    shiftByStaffDate,
+    ruleByStaffWeekday,
+    staffWithHours: new Set([...shifts.results, ...rules.results].map((r) => r.staff_id)),
     bookings: bookings.results,
     bookingsByStaffDate,
     googleBusyByStaff,
@@ -319,11 +332,13 @@ export function buildStaffAvailability(
   menuForCalc: ComputeSlotsInput['menu'],
   params: Pick<GetAvailabilityParams, 'from' | 'to' | 'now' | 'minLeadTimeMinutes'>,
 ): AvailabilityByStaff {
-  const { shifts, rules, bookingsByStaffDate, googleBusyByStaff, calendarSync } = schedules;
+  const {
+    shiftByStaffDate, ruleByStaffWeekday, staffWithHours,
+    bookingsByStaffDate, googleBusyByStaff, calendarSync,
+  } = schedules;
   const minLeadAt = new Date(params.now.getTime() + params.minLeadTimeMinutes * 60_000);
   const slots: AvailabilityByStaff['slots'] = [];
-  const hasWorkingHours =
-    shifts.some((r) => r.staff_id === s.id) || rules.some((r) => r.staff_id === s.id);
+  const hasWorkingHours = staffWithHours.has(s.id);
   const result = {
     staff_id: s.id,
     display_name: s.display_name,
@@ -333,8 +348,8 @@ export function buildStaffAvailability(
   const syncState = calendarSync.find((state) => state.staff_id === s.id);
   if (syncState?.configured && !syncState.ok) return result;
   for (const date of eachDate(params.from, params.to)) {
-    const shift = shifts.find((r) => r.staff_id === s.id && r.work_date === date);
-    const rule = rules.find((r) => r.staff_id === s.id && r.weekday === weekdayForDate(date));
+    const shift = shiftByStaffDate.get(staffDateKey(s.id, date));
+    const rule = ruleByStaffWeekday.get(staffDateKey(s.id, String(weekdayForDate(date))));
     const working = shift ?? rule;
     if (!working) continue;
     // 下で Google の予定を足すので、共有している配列は複製する。

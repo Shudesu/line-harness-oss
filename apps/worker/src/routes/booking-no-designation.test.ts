@@ -172,21 +172,28 @@ describe('指名なし予約の割当', () => {
     }
   });
 
+  async function withCustomer(run: (send: (key: string, startsAt?: string) => ReturnType<typeof request>) => Promise<void>) {
+    sqlite.prepare("UPDATE line_accounts SET liff_id = '123-any' WHERE id = ?").run(ACCOUNT);
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ sub: 'U-any' })));
+    try {
+      await run(async (key, startsAt = AT_10) =>
+        request('/api/liff/booking/requests?liffId=123-any', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token', 'Idempotency-Key': key },
+          body: JSON.stringify({ menu_id: 'menu-1', staff_id: 'any', starts_at: startsAt }),
+        }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }
+
   test('同じ Idempotency-Key の同時送信は、指名なしでも予約 1 件になる', async () => {
     addStaff(sqlite, 'any', 1);
     addStaff(sqlite, 's1', 0);
     addStaff(sqlite, 's2', 0);
     addHours(sqlite, 's1');
     addHours(sqlite, 's2');
-    sqlite.prepare("UPDATE line_accounts SET liff_id = '123-any' WHERE id = ?").run(ACCOUNT);
-    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ sub: 'U-any' })));
-    try {
-      const send = (key: string) =>
-        request('/api/liff/booking/requests?liffId=123-any', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: 'Bearer token', 'Idempotency-Key': key },
-          body: JSON.stringify({ menu_id: 'menu-1', staff_id: 'any', starts_at: AT_10 }),
-        });
+    await withCustomer(async (send) => {
 
       const responses = await Promise.all([send('key-1'), send('key-1')]);
       expect(responses.map((r) => r.status)).toEqual([201, 201]);
@@ -197,9 +204,38 @@ describe('指名なし予約の割当', () => {
       // 別の送信は、残りのスタッフに入る
       expect((await send('key-2')).status).toBe(201);
       expect(booked()).toHaveLength(2);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    });
+  });
+
+  test('空きが 1 人でも、2 通目が空き確認の前に 1 通目に追い越されたら同じ予約を返す', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 's1', 0);
+    addHours(sqlite, 's1');
+    await withCustomer(async (send) => {
+      expect((await send('key-1')).status).toBe(201);
+      // 2 通目がキャッシュを読んだ時点では、1 通目の応答はまだ保存されていない。
+      sqlite.prepare('DELETE FROM booking_idempotency_keys').run();
+      const retry = await send('key-1');
+      expect(retry.status).toBe(201);
+      expect(booked()).toHaveLength(1);
+    });
+  });
+
+  test('期限切れ後に Idempotency-Key を使い回しても、古い予約を成功として返さない', async () => {
+    addStaff(sqlite, 'any', 1);
+    addStaff(sqlite, 's1', 0);
+    addHours(sqlite, 's1');
+    await withCustomer(async (send) => {
+      expect((await send('key-1')).status).toBe(201);
+      sqlite.prepare('DELETE FROM booking_idempotency_keys').run();
+      // 別の時刻なら新しい予約になる
+      expect((await send('key-1', '2030-01-05T02:00:00.000Z')).status).toBe(201);
+      expect(booked()).toHaveLength(2);
+      // 取り消された予約は成功として返さない
+      sqlite.prepare("UPDATE bookings SET status = 'cancelled'").run();
+      sqlite.prepare('DELETE FROM booking_idempotency_keys').run();
+      expect((await send('key-1')).status).toBe(409);
+    });
   });
 
   test('受付時間を持つ指名なし枠は、独立した 1 つの枠のまま', async () => {
