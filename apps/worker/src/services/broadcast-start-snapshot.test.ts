@@ -79,7 +79,9 @@ function setup(lane: Lane, edit?: string) {
       ...(lane === 'segment' ? { body: JSON.stringify({ conditions: { operator: 'AND', rules: [{ type: 'is_following', value: true }] } }) } : {}),
     }, { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default' });
   const fail = (phase: 'sender' | 'claim' | 'after-claim', competing = false) => { fault = { phase, competing }; };
-  return { row, run, send, multicast, fail, edited: () => edited };
+  const claims = () => vi.mocked(db.prepare).mock.calls.map(([sql]) => sql)
+    .filter(sql => /UPDATE broadcasts\s+SET status = 'sending'/.test(sql));
+  return { row, run, send, multicast, fail, edited: () => edited, claims, sqlite };
 }
 
 describe('broadcast start uses the validated editable snapshot', () => {
@@ -140,6 +142,17 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(s.row()).toMatchObject({ status: 'sending', batch_offset: 0 });
     if (lane === 'personalized' || lane === 'dedup') expect(s.row().total_count).toBe(1);
     if (lane !== 'dedup') expect(s.row().segment_conditions).toEqual(expect.any(String));
+  });
+  it('claims with one primary-key update regardless of unrelated broadcasts', async () => {
+    const s = setup('immediate');
+    s.sqlite.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+      INSERT INTO broadcasts(id,title,message_type,message_content) SELECT 'other' || i,'Other','text','Other' FROM n`);
+    await s.run();
+    const [claim, ...rest] = s.claims();
+    expect(rest).toEqual([]);
+    const plan = s.sqlite.prepare(`EXPLAIN QUERY PLAN ${claim}`)
+      .all(...Array(claim.split('?').length - 1).fill(null)) as Array<{ detail: string }>;
+    expect(plan.map(step => step.detail).join('\n')).toMatch(/SEARCH broadcasts USING INDEX \S+ \(id=\?\)/);
   });
   it.each(['sender', 'claim'] as const)('does not release another sender after a pre-claim %s failure', async phase => {
     const s = setup('scheduled');
