@@ -5,7 +5,7 @@ import type { Broadcast } from '@line-crm/db';
 const intentColumns = [
   'message_type', 'message_content', 'target_type', 'target_tag_id',
   'line_account_id', 'account_ids', 'dedup_priority', 'track_links',
-  'alt_text', 'scheduled_at',
+  'alt_text', 'scheduled_at', 'segment_conditions',
 ] as const satisfies readonly (keyof Broadcast)[];
 
 /** Start only the editable delivery intent that the caller actually validated. */

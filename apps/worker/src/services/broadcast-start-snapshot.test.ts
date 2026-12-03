@@ -17,7 +17,7 @@ afterEach(() => {
   }
 });
 
-type Lane = 'immediate' | 'personalized' | 'large-tag' | 'dedup' | 'segment' | 'scheduled';
+type Lane = 'immediate' | 'personalized' | 'large-tag' | 'dedup' | 'segment' | 'saved-segment' | 'scheduled';
 function setup(lane: Lane, edit?: string) {
   const { db, sqlite } = sqliteD1();
   closes.push(() => sqlite.close());
@@ -42,6 +42,10 @@ function setup(lane: Lane, edit?: string) {
     .run(lane === 'personalized' ? 'Hello {{name}}' : 'Original',
       lane === 'large-tag' ? 'tag' : lane === 'dedup' ? 'multi-account-dedup' : 'all',
       lane === 'scheduled' ? 'scheduled' : 'draft', lane === 'scheduled' ? '2000-01-01T00:00:00Z' : null);
+  if (lane === 'saved-segment') {
+    sqlite.prepare("UPDATE broadcasts SET segment_conditions=? WHERE id='campaign'")
+      .run(JSON.stringify({ operator: 'AND', rules: [{ type: 'tag_exists', value: 'tag' }] }));
+  }
   // Execute a competing committed edit immediately before the real SQL claim.
   // The claim still runs against SQLite, rather than returning a mocked lock result.
   const prepare = db.prepare.bind(db);
@@ -79,7 +83,7 @@ function setup(lane: Lane, edit?: string) {
 }
 
 describe('broadcast start uses the validated editable snapshot', () => {
-  it.each(['immediate', 'personalized', 'large-tag', 'dedup', 'segment', 'scheduled'] as const)(
+  it.each(['immediate', 'personalized', 'large-tag', 'dedup', 'segment', 'saved-segment', 'scheduled'] as const)(
     '%s refuses a content edit committed before its claim', async lane => {
       const s = setup(lane, "message_content='Edited after validation'");
       const response = await s.run();
@@ -101,6 +105,18 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(s.multicast).not.toHaveBeenCalled();
     expect(s.row().status).toBe('scheduled');
   });
+  it.each(['immediate', 'segment', 'saved-segment', 'scheduled'] as const)(
+    '%s refuses a segment condition edit committed before its claim', async lane => {
+      const edited = JSON.stringify({ operator: 'AND', rules: [{ type: 'tag_not_exists', value: 'tag' }] });
+      const s = setup(lane, `segment_conditions='${edited}'`);
+      const response = await s.run();
+      expect(s.edited()).toBe(true);
+      if (response) expect(response.status).toBe(409);
+      expect(s.send).not.toHaveBeenCalled();
+      expect(s.multicast).not.toHaveBeenCalled();
+      expect(s.row()).toMatchObject({ status: lane === 'scheduled' ? 'scheduled' : 'draft', segment_conditions: edited });
+    },
+  );
   it('does not override a concurrent reschedule of a draft', async () => {
     const s = setup('immediate', "status='scheduled', scheduled_at='2099-01-01T00:00:00Z'");
     const response = await s.run();
@@ -115,7 +131,7 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(s.send).toHaveBeenCalledTimes(1);
     expect(s.row()).toMatchObject({ status: 'sent', success_count: 1 });
   });
-  it.each(['personalized', 'large-tag', 'dedup', 'segment'] as const)('%s still queues an unchanged snapshot', async lane => {
+  it.each(['personalized', 'large-tag', 'dedup', 'segment', 'saved-segment'] as const)('%s still queues an unchanged snapshot', async lane => {
     const s = setup(lane);
     const response = await s.run();
     expect(response?.status).toBe(202);

@@ -664,13 +664,11 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
       if (quota.monthlyMessages.max > 0 && wouldExceedMonthlyQuota(quota, total)) {
         return c.json({ success: false, error: 'quota_exceeded', quota }, 403);
       }
-      const lockResult = await c.env.DB.prepare(
-        `UPDATE broadcasts
-            SET status = 'sending', batch_offset = 0, total_count = ?, segment_conditions = ?
-          WHERE id = ? AND status IN ('draft','scheduled')`,
-      ).bind(total, JSON.stringify(segmentAudience), id).run();
-      if (!lockResult.meta.changes) {
-        return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
+      const claimed = await claimBroadcastStart(c.env.DB, existing, {
+        totalCount: total, segmentConditions: JSON.stringify(segmentAudience),
+      });
+      if (!claimed) {
+        return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
       }
       try {
         const ctx = c.executionCtx as ExecutionContext;
