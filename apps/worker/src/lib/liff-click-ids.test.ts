@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { readClickIds, sanitizeClickIds } from './liff-click-ids.js';
+import { readClickIds, readLiffRef, sanitizeClickIds } from './liff-click-ids.js';
 
 describe('readClickIds', () => {
   it('reads click IDs and UTM from the top-level query', () => {
@@ -28,6 +28,19 @@ describe('readClickIds', () => {
 
   it('returns nothing when there are no click IDs', () => {
     expect(readClickIds('?ref=a&fbclid=')).toEqual({});
+  });
+});
+
+describe('readLiffRef', () => {
+  it('reads ref from liff.state together with the click IDs', () => {
+    const search = `?liff.state=${encodeURIComponent('?ref=cg-a&fbclid=FB1')}`;
+    expect(readLiffRef(search)).toBe('cg-a');
+    expect(readClickIds(search)).toEqual({ fbclid: 'FB1' });
+  });
+
+  it('prefers the direct ref and returns null when absent', () => {
+    expect(readLiffRef(`?ref=outer&liff.state=${encodeURIComponent('?ref=inner')}`)).toBe('outer');
+    expect(readLiffRef('?fbclid=FB1')).toBeNull();
   });
 });
 

@@ -21,7 +21,7 @@ import { initBooking } from './booking.js';
 import { initXGate } from './x-gate.js';
 import { initForm } from './form.js';
 import { safeRedirectTarget } from '../lib/safe-redirect.js';
-import { readClickIds } from '../lib/liff-click-ids.js';
+import { readClickIds, readLiffRef } from '../lib/liff-click-ids.js';
 
 declare const liff: {
   init(config: { liffId: string }): Promise<void>;
@@ -78,8 +78,7 @@ function getRedirectUrl(): string | null {
 }
 
 function getRef(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  return params.get('ref');
+  return readLiffRef(window.location.search);
 }
 
 // Ad click IDs / UTM carried on the LIFF URL (from /r/:ref or a tracked link).

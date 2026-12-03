@@ -18,10 +18,22 @@ const FIELDS = Object.keys(CLICK_ID_PARAMS) as ClickIdField[];
 /** Longer values are dropped, not truncated: a cut-off click ID cannot be matched. */
 const MAX_CLICK_ID_LENGTH = 1024;
 
+function liffQuery(search: string) {
+  const params = new URLSearchParams(search);
+  return createLiffQueryReader((key) => params.get(key) ?? undefined);
+}
+
+/**
+ * Client side: read ref with the same fallback as the click IDs. /api/liff/link
+ * only writes ref_tracking when ref is present, so the two must not diverge.
+ */
+export function readLiffRef(search: string): string | null {
+  return liffQuery(search).optional('ref') ?? null;
+}
+
 /** Client side: read click IDs / UTM from the LIFF URL, falling back to liff.state. */
 export function readClickIds(search: string): Partial<Record<ClickIdField, string>> {
-  const params = new URLSearchParams(search);
-  const query = createLiffQueryReader((key) => params.get(key) ?? undefined);
+  const query = liffQuery(search);
   const result: Partial<Record<ClickIdField, string>> = {};
   for (const field of FIELDS) {
     const value = query(CLICK_ID_PARAMS[field]);
