@@ -60,6 +60,49 @@ describe('recoverStalledBroadcasts inline recovery cost', () => {
   });
 });
 
+describe('recoverStalledBroadcasts with a growing sending backlog', () => {
+  // Unlike sent history, rows already in 'sending' are examined on every run
+  // (status index). Pin that they are never written and the log is not scanned.
+  it.each([1, 100, 1000])('writes only the stalled row among %i unrelated sending rows', async (count) => {
+    const sql = new Database(':memory:');
+    opened.push(sql);
+    sql.exec(schema);
+    const insert = sql.prepare(
+      `INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,scheduled_at,batch_lock_at)
+       VALUES(?,'t','text','x','all','sending',?,?)`,
+    );
+    sql.transaction(() => {
+      // Unknown LINE outcome: the claim marker was cleared before the request.
+      for (let i = 0; i < count; i++) insert.run(`unknown-${i}`, new Date().toISOString(), null);
+    })();
+    insert.run('stalled', new Date().toISOString(), '2000-01-01T00:00:00.000');
+
+    const runs: { query: string; params: unknown[]; changes: number }[] = [];
+    const db = {
+      prepare(query: string) {
+        let params: unknown[] = [];
+        return {
+          bind(...values: unknown[]) { params = values; return this; },
+          async run() {
+            const { changes } = sql.prepare(query).run(...params);
+            runs.push({ query, params, changes });
+            return { meta: { changes } };
+          },
+        };
+      },
+    } as unknown as D1Database;
+
+    await recoverStalledBroadcasts(db);
+
+    expect(runs.map((r) => r.changes)).toEqual([0, 0, 0, 1]);
+    const inline = runs[3]!;
+    const plan = (sql.prepare(`EXPLAIN QUERY PLAN ${inline.query}`).all(...inline.params) as { detail: string }[])
+      .map((r) => r.detail);
+    expect(plan.some((d) => d.includes('idx_broadcasts_status'))).toBe(true);
+    expect(plan.some((d) => /SCAN (broadcasts|ml|messages_log)\b/.test(d))).toBe(false);
+  });
+});
+
 describe('expireRequeuedBroadcasts cost', () => {
   it.each([1, 100, 1000])('uses only selected primary keys with %i unrelated reservations', async (count) => {
     const sql = new Database(':memory:');
