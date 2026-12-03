@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { broadcasts } from '../../../apps/worker/src/routes/broadcasts.js';
+import { processQueuedBroadcasts } from '../../../apps/worker/src/services/broadcast.js';
 import { processInsightFetch } from '../../../apps/worker/src/services/insight-fetcher.js';
 import { sqliteD1 } from '../../../apps/worker/src/test-support/sqlite-d1.js';
 
@@ -133,3 +134,36 @@ describe('broadcast sender account reads', () => {
   });
 
 });
+
+describe('queued broadcast claim', () => {
+  it('issues one primary-key claim per queued row at 1x/100x/1000x unrelated broadcasts and recipients', async () => {
+    const claims: Query[] = [];
+    for (const scale of [1, 100, 1000]) {
+      const s = setup(sql => /^UPDATE broadcasts SET batch_offset = -1/.test(sql));
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json({ type: 'none', totalUsage: 0 })));
+      // Unrelated history grows with the scale; only one row is queued.
+      const insert = s.sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,sent_at)
+        VALUES(?,'Old','text','hello','all','sent','2026-01-01T12:00:00')`);
+      s.sqlite.transaction(() => { for (let i = 0; i < 10 * scale; i++) insert.run(`old-${i}`); })();
+      // The saved progress (resent by the claim) grows with the recipients already sent.
+      const progress = JSON.stringify({ sentIdentKeys: Array.from({ length: 20 * scale }, (_, i) => `solo:${i}`) });
+      s.sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,account_ids,dedup_priority,dedup_progress,track_links)
+        VALUES('queued','Queued','text','hello','multi-account-dedup','sending','["account-5"]','["account-5"]',?,0)`).run(progress);
+
+      await processQueuedBroadcasts(s.recording, new LineClient('synthetic-default'));
+
+      expect(s.queries).toHaveLength(1);
+      const claim = s.queries[0]!;
+      expect(claim.params).toContain(progress);
+      claims.push(claim);
+      const plan = (sql: string) => (s.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...claim.params) as Array<{ detail: string }>)
+        .map(row => row.detail).join(' ');
+      expect(plan(claim.sql)).toMatch(/^SEARCH broadcasts USING INDEX \S+ \(id=\?\)/);
+      // Negative control: losing the primary-key lookup is detected.
+      expect(plan(claim.sql.replace('WHERE id = ?', 'WHERE +id = ?'))).not.toMatch(/\(id=\?\)/);
+      s.sqlite.close();
+    }
+    expect(new Set(claims.map(claim => claim.sql)).size).toBe(1);
+  });
+});
+
