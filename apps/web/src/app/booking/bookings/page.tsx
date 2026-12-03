@@ -403,7 +403,7 @@ export default function BookingsPage() {
           </Dialog.Title>
           <Dialog.Description className="mt-2 text-sm leading-relaxed text-kumo-subtle">
             予約の状態を変更します。内容を確認して実行してください。
-            {pendingAction?.action === 'cancel' && 'キャンセルすると、お客様にLINEで通知を送ります。'}
+            {pendingAction?.action === 'cancel' && 'キャンセル後、お客様へのLINE通知を試みます（届かない場合があります）。'}
           </Dialog.Description>
           <div className="mt-6 flex flex-wrap justify-end gap-2">
             <Button type="button" variant="secondary" disabled={deciding} onClick={() => setPendingAction(null)}>キャンセル</Button>
