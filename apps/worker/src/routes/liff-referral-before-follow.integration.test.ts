@@ -172,3 +172,12 @@ test('a sibling account friend appearing during the late re-check is not given t
   expect(s.sqlite.prepare(`SELECT count(*) n FROM friend_tags WHERE friend_id = 'F-sib'`).get()).toEqual({ n: 0 });
   expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking`).get()).toEqual({ friend_id: null });
 }, 10_000);
+
+test('reserved refs are never parked, so a legacy route with that name cannot run on follow', async () => {
+  const s = setup();
+  s.sqlite
+    .prepare(`INSERT INTO entry_routes (id, ref_code, name, tag_id) VALUES ('ER-legacy', 'dashboard', 'legacy', 'TAG-ref')`)
+    .run();
+  expect((await s.link('dashboard')).status).toBe(404);
+  expect(s.sqlite.prepare(`SELECT count(*) n FROM ref_tracking`).get()).toEqual({ n: 0 });
+});

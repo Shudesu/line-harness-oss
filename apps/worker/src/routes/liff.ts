@@ -1267,7 +1267,8 @@ liffRoutes.post('/api/liff/link', async (c) => {
       // a pending ref_tracking row so the follow webhook can attribute it
       // (friends.ref_code / route tag); otherwise the 流入元 is lost whenever
       // the user doesn't return to LIFF after adding the bot.
-      if (body.ref && !body.ref.startsWith('xh:')) {
+      // 予約 ref（来歴だけの値）は applyRefAttribution と同じくキャンペーン扱いしない。
+      if (body.ref && !body.ref.startsWith('xh:') && !isReservedRef(body.ref)) {
         try {
           // follow webhook と同じアカウント ID で保留する。env の既定ログインチャネルで
           // 検証でき、本アカウントが login_channel_id 未設定で line_accounts に登録されて
