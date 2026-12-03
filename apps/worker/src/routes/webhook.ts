@@ -400,22 +400,23 @@ async function handleEvent(
     // shared across channels of the same provider, so following a DIFFERENT
     // account reuses the existing friend row (only line_account_id is
     // rewritten) and the stale ref still resolves its original entry_route.
-    // Treat such a route as "not ours" and drop it whole — its scenario would
-    // deliver another account's messages out of this bot, its intro template is
-    // written for the other brand, and its run_account_friend_add_scenarios
-    // override would suppress THIS account's own welcome.
+    // Treat such a route as "not ours": its intro template is written for the
+    // other brand and would go out of this bot, and its
+    // run_account_friend_add_scenarios override would suppress THIS account's
+    // own welcome. Its scenario survives only when a UUID-linked identity
+    // follows the owner (e.g. a pool route) — enrolled here, delivered through
+    // that identity.
+    let linkedScenarioId: string | null = null;
     if (referralRoute?.scenario_id && lineAccountId) {
       const routeAccountId = await getScenarioAccountId(db, referralRoute.scenario_id);
-      // A linked identity following the owner is a deliberate setup (e.g. a
-      // pool route): delivery goes through that identity, so keep the route.
-      if (
-        routeAccountId &&
-        routeAccountId !== lineAccountId &&
-        !(await hasFollowingLinkedFriend(db, friend.id, routeAccountId))
-      ) {
+      if (routeAccountId && routeAccountId !== lineAccountId) {
+        if (await hasFollowingLinkedFriend(db, friend.id, routeAccountId)) {
+          linkedScenarioId = referralRoute.scenario_id;
+        }
         console.error(
           `[follow] referral route ignored: ref=${friendRefCode} belongs to account ` +
-            `${routeAccountId}, not ${lineAccountId} (stale ref_code on friend ${friend.id})`,
+            `${routeAccountId}, not ${lineAccountId} (friend ${friend.id}, ` +
+            `linked delivery ${linkedScenarioId ? 'kept' : 'unavailable'})`,
         );
         referralRoute = null;
       }
@@ -464,43 +465,43 @@ async function handleEvent(
     }
 
     // Referral link side-effects (intro push + dedicated scenario)
-    if (referralRoute) {
-      // Intro push from referral link
-      if (referralRoute.intro_template_id) {
-        try {
-          const template = await getMessageTemplateById(db, referralRoute.intro_template_id);
-          if (template) {
-            const message = buildMessage(template.message_type, template.message_content);
-            await lineClient.pushMessage(userId, [message]);
-            console.log(`[follow] referral intro push sent route=${referralRoute.id}`);
-          }
-        } catch (err) {
-          console.error('[follow] referral intro push failed', err);
+    // Intro push from referral link
+    if (referralRoute?.intro_template_id) {
+      try {
+        const template = await getMessageTemplateById(db, referralRoute.intro_template_id);
+        if (template) {
+          const message = buildMessage(template.message_type, template.message_content);
+          await lineClient.pushMessage(userId, [message]);
+          console.log(`[follow] referral intro push sent route=${referralRoute.id}`);
         }
+      } catch (err) {
+        console.error('[follow] referral intro push failed', err);
       }
+    }
 
-      // Dedicated scenario enrollment from referral link. A delay-0 first
-      // step is pushed immediately (same instant-welcome semantics as
-      // friend_add / tag_added enrollments — previously this path always
-      // waited for the next cron tick). pushMessage, not reply: the reply
-      // token may already be consumed by an account friend_add scenario
-      // above, and the intro push on this path uses pushMessage too.
-      if (referralRoute.scenario_id) {
-        try {
-          const enrollment = await enrollFriendInScenario(db, friend.id, referralRoute.scenario_id);
-          console.log(`[follow] referral scenario enrolled scenario=${referralRoute.scenario_id}`);
-          if (enrollment) {
-            await pushImmediateFirstStep(
-              db,
-              friend.id,
-              referralRoute.scenario_id,
-              { defaultAccessToken: lineAccessToken, workerUrl },
-              { enrollment },
-            );
-          }
-        } catch (err) {
-          console.error('[follow] referral scenario enrollment failed', err);
+    // Dedicated scenario enrollment from referral link. A delay-0 first
+    // step is pushed immediately (same instant-welcome semantics as
+    // friend_add / tag_added enrollments — previously this path always
+    // waited for the next cron tick). pushMessage, not reply: the reply
+    // token may already be consumed by an account friend_add scenario
+    // above, and the intro push on this path uses pushMessage too.
+    // A linked-identity scenario is only enrolled: this bot must not send it.
+    const referralScenarioId = referralRoute?.scenario_id ?? linkedScenarioId;
+    if (referralScenarioId) {
+      try {
+        const enrollment = await enrollFriendInScenario(db, friend.id, referralScenarioId);
+        console.log(`[follow] referral scenario enrolled scenario=${referralScenarioId}`);
+        if (enrollment && !linkedScenarioId) {
+          await pushImmediateFirstStep(
+            db,
+            friend.id,
+            referralScenarioId,
+            { defaultAccessToken: lineAccessToken, workerUrl },
+            { enrollment },
+          );
         }
+      } catch (err) {
+        console.error('[follow] referral scenario enrollment failed', err);
       }
     }
 

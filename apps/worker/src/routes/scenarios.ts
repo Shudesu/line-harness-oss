@@ -906,12 +906,12 @@ scenarios.post('/api/scenarios/:id/enroll/:friendId', async (c) => {
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
-    if (!(await scenarioAllowedForFriendAccount(db, friendId, scenario.line_account_id))) {
-      return c.json({ success: false, error: 'Scenario belongs to a different LINE account' }, 409);
-    }
-
     const enrollment = await enrollFriendInScenario(db, friendId, scenarioId);
     if (!enrollment) {
+      // Checked only on failure, so a successful enroll reads ownership once.
+      if (!(await scenarioAllowedForFriendAccount(db, friendId, scenario.line_account_id))) {
+        return c.json({ success: false, error: 'Scenario belongs to a different LINE account' }, 409);
+      }
       return c.json({ success: false, error: 'Already enrolled in this scenario' }, 409);
     }
     return c.json({ success: true, data: serializeFriendScenario(enrollment) }, 201);

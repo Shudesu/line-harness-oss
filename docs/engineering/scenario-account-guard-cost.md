@@ -11,6 +11,7 @@ writes, cron jobs, polling or retries.
 | follow webhook with a scenario referral | scenario owner; only on a mismatch, the linked lookup | primary key; then one person's rows |
 | OAuth callback with a scenario referral | scenario owner and the sender resolution (requested channel, friend's account, or default); the scenario account only when no sender row resolves, plus once per bound friend_add scenario in that case after a route is ignored | primary key / account registry |
 | tag attachment from LIFF/OAuth | one channel lookup per attachment, however many scenarios match | account registry |
+| manual enroll, only when enrollment returns nothing | the enrollment check once more, to report the reason | as above |
 | `start_scenario` automation, only when enrollment returns nothing | scenario owner and the enrollment check | as above |
 
 Calls scale with the number of matching scenarios per event, as enrollment

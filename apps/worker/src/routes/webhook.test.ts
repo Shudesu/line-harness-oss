@@ -26,6 +26,9 @@ vi.mock('@line-crm/db', () => ({
   addTagToFriend: vi.fn(),
   getEntryRouteByRefCode: vi.fn(),
   getMessageTemplateById: vi.fn(),
+  getFriendById: vi.fn(),
+  getScenarioAccountId: vi.fn(),
+  hasFollowingLinkedFriend: vi.fn(),
   getTemplateById: vi.fn(),
   recordSignatureFailure: vi.fn().mockResolvedValue(undefined),
   recordSignatureSuccess: vi.fn().mockResolvedValue(undefined),
@@ -66,6 +69,8 @@ import {
   getEntryRouteByRefCode,
   getFriendByLineUserId,
   getLineAccounts,
+  getScenarioAccountId,
+  hasFollowingLinkedFriend,
   getMessageTemplateById,
   getScenarioSteps,
   getScenarios,
@@ -661,5 +666,62 @@ describe('POST /webhook — first-contact existing friends', () => {
     expect(addTagToFriend).not.toHaveBeenCalled();
     expect(getEntryRouteByRefCode).not.toHaveBeenCalled();
     expect(getMessageTemplateById).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /webhook — referral route owned by another account', () => {
+  test.each([
+    ['enrolls its scenario only', true, 1],
+    ['drops it entirely', false, 0],
+  ])('follow with linked identity: %s (%s)', async (_label, linked, enrollCalls) => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(verifySignature).mockResolvedValue(true);
+    vi.mocked(getLineAccounts).mockResolvedValue([
+      { id: 'acct-b', is_active: 1, channel_secret: 'env-default-secret', channel_access_token: 'tok-b' },
+    ] as never);
+    lineClientMocks.getProfile.mockResolvedValue({ displayName: 'Tester' });
+    vi.mocked(upsertFriend).mockResolvedValue({
+      id: 'f-1', ref_code: 'stale-ref', line_user_id: 'U1', created_at: '2026-01-01',
+    } as never);
+    vi.mocked(getEntryRouteByRefCode).mockResolvedValue({
+      id: 'er-1', scenario_id: 'scn-a', intro_template_id: 'tpl-a',
+      run_account_friend_add_scenarios: 0,
+    } as never);
+    vi.mocked(getScenarioAccountId).mockResolvedValue('acct-a');
+    vi.mocked(hasFollowingLinkedFriend).mockResolvedValue(linked);
+    vi.mocked(getScenarios).mockResolvedValue([]);
+    vi.mocked(enrollFriendInScenario).mockResolvedValue({ id: 'fs-1' } as never);
+    const stmt = {
+      bind: () => stmt,
+      run: async () => ({ meta: { changes: 0 } }),
+      first: async () => null,
+      all: async () => ({ results: [] }),
+    };
+    const waits: Promise<unknown>[] = [];
+
+    await setupApp().request(
+      '/webhook',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Line-Signature': 'A'.repeat(43) + '=' },
+        body: JSON.stringify({
+          destination: 'bot',
+          events: [{
+            type: 'follow', replyToken: 'rt', timestamp: Date.now(),
+            source: { type: 'user', userId: 'U1' },
+          }],
+        }),
+      },
+      { ...baseEnv, DB: { prepare: () => stmt } },
+      { ...baseExecutionCtx, waitUntil: (p: Promise<unknown>) => { waits.push(p); } } as ExecutionContext,
+    );
+    await Promise.all(waits);
+
+    // The foreign override must not suppress this account's welcome loop.
+    expect(getScenarios).toHaveBeenCalled();
+    expect(getMessageTemplateById).not.toHaveBeenCalled();
+    expect(lineClientMocks.pushMessage).not.toHaveBeenCalled();
+    expect(enrollFriendInScenario).toHaveBeenCalledTimes(enrollCalls);
+    errorSpy.mockRestore();
   });
 });
