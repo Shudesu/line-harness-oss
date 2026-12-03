@@ -15,7 +15,7 @@
 - 配信作成: `lineAccountId` 指定時に `line_accounts` を主キーで1回読む（最大1行・1リクエスト1回）。Idempotency-Keyの再送は検証前に返るため読まない。`multi-account-dedup` は送信元を `accountIds` から選ぶため検証しない。
 - インサイト手動取得: 配信に送信元が紐づく場合は主キー1行、紐づかない場合は `line_accounts LIMIT 1` の存在確認1回（最大1行）。手動操作のみで、Cronや自動再試行は増えない。
 - 同時実行・再試行: ポーリングや自動再試行はなく、読み取り回数は手動のAPIリクエスト数に比例する。
-- 検査: `pnpm check:cost` の `packages/db/test/broadcast-account-cost.test.ts` が、実際の関数から取ったSQLを登録アカウント10件・1,000件・10,000件の合成データ（1倍・100倍・1000倍）で実行し、返る行が最大1行でSQLite VM命令数が件数に比例して増えないことを確認する（全件走査の対照ケースつき）。VM命令数はD1の課金rowsではなく、D1 rowsとWorkers CPUは未計測。
+- 検査: `pnpm check:cost` の `packages/db/test/broadcast-account-cost.test.ts` が、実際のAPIルート（配信作成・インサイト手動取得）を呼び、各リクエストの `line_accounts` へのSQLが1回であることを確認したうえで、そのSQLを登録アカウント10件・1,000件・10,000件の合成データ（1倍・100倍・1000倍）で実行し、返る行が最大1行でSQLite VM命令数が件数に比例して増えないことを確認する（全件走査の対照ケースつき）。VM命令数はD1の課金rowsではなく、D1 rowsとWorkers CPUは未計測。
 
 ## 残る改善範囲
 

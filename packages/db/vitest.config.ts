@@ -2,7 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 
 // Cost tests import worker helpers, and Cost Safety runs without building
-// workspace packages, so resolve these two packages to their sources.
+// workspace packages, so resolve workspace packages to their sources.
 const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
 export default defineConfig({
@@ -10,6 +10,7 @@ export default defineConfig({
     alias: {
       '@line-crm/db': source('./src/index.ts'),
       '@line-crm/line-sdk': source('../line-sdk/src/index.ts'),
+      '@line-crm/shared': source('../shared/src/index.ts'),
     },
   },
   test: {
