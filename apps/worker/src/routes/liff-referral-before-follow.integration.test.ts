@@ -212,3 +212,20 @@ test('an unassigned legacy friend still receives an existing-friend referral', a
   expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'F-legacy'`).get()).toEqual({ ref_code: 'campaign-a' });
   expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking`).get()).toEqual({ friend_id: 'F-legacy' });
 });
+
+test('a failed friend update keeps the click pending, and only one caller claims it', async () => {
+  const s = setup();
+  await s.follow();
+  const { recordPendingRefClick, claimPendingRefClicks } = await import('@line-crm/db');
+  await recordPendingRefClick(s.db, { lineUserId: 'U-new-user', lineAccountId: null, refCode: 'campaign-a', entryRouteId: 'ER-1' });
+  const friend = s.sqlite.prepare(`SELECT id FROM friends WHERE line_user_id = 'U-new-user'`).get() as { id: string };
+  const claim = () => claimPendingRefClicks(s.db, 'U-new-user', null, friend.id);
+
+  s.sqlite.exec(`CREATE TRIGGER fail_attribution BEFORE UPDATE OF ref_code ON friends BEGIN SELECT RAISE(ABORT, 'boom'); END;`);
+  await expect(claim()).rejects.toThrow('boom');
+  expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking`).get()).toEqual({ friend_id: null });
+
+  s.sqlite.exec(`DROP TRIGGER fail_attribution`);
+  expect((await Promise.all([claim(), claim()])).sort()).toEqual(['campaign-a', null]);
+  expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = ?`).get(friend.id)).toEqual({ ref_code: 'campaign-a' });
+}, 10_000);

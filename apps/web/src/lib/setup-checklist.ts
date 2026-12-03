@@ -84,3 +84,21 @@ export function shouldShowSetupChecklist(steps: SetupStep[], dismissed: boolean)
   if (next.id === 'connect' && next.state === 'todo') return true
   return !dismissed
 }
+
+const CONNECT_REDIRECT_KEY = 'lh_connect_redirected'
+
+/**
+ * 接続画面への自動案内は、タブを開いている間に1回だけ。アカウント一覧が空でも
+ * Worker の環境変数だけで接続している環境があるので、ダッシュボードを塞がない。
+ * 記録できないブラウザでは案内しない（毎回飛ばされるのを避ける）。
+ */
+export function claimConnectRedirect(storage: () => Pick<Storage, 'getItem' | 'setItem'>): boolean {
+  try {
+    const store = storage()
+    if (store.getItem(CONNECT_REDIRECT_KEY) === '1') return false
+    store.setItem(CONNECT_REDIRECT_KEY, '1')
+    return true
+  } catch {
+    return false
+  }
+}
