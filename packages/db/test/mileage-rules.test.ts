@@ -978,6 +978,28 @@ describe('configurable mileage rules', () => {
     expect(current.beneficiary_user_id).toBe('user-now');
   });
 
+  it('keeps the bonus unique after the introducer unlinks the friend row that received it', async () => {
+    seedReferrer('user-referrer');
+    sqlite.prepare(`UPDATE friends SET user_id = NULL WHERE id = 'friend-1'`).run();
+    for (const phase of ['before', 'after']) {
+      if (phase === 'after') {
+        sqlite.prepare(`INSERT INTO friends (id, line_user_id, user_id, line_account_id)
+                        VALUES ('friend-referrer-2', 'U-REFERRER-2', 'user-referrer', 'account-2')`).run();
+        sqlite.prepare(`UPDATE affiliates SET friend_id = 'friend-referrer-2' WHERE id = 'affiliate-referrer'`).run();
+        sqlite.prepare(`UPDATE friends SET user_id = NULL WHERE id = 'friend-referrer'`).run();
+        sqlite.prepare(`UPDATE friends SET user_id = 'user-1' WHERE id = 'friend-1'`).run();
+      }
+      await applyMileageRulesForEvent(db, {
+        eventType: 'booking_created', source: 'booking', sourceEventId: `unlinked-row-${phase}`,
+        friendId: 'friend-1', occurredAt: '2026-08-05T10:00:00.000+09:00',
+      });
+      await processPendingMileageEvents(db, { now: '2026-08-10T10:00:00.000+09:00' });
+    }
+    expect(sqlite.prepare(
+      `SELECT beneficiary_friend_id FROM mileage_ledger WHERE mileage_rule_id = 'builtin-referral-booking-created'`,
+    ).all()).toEqual([{ beneficiary_friend_id: 'friend-referrer' }]);
+  });
+
   it('does not award quality miles for a self-referral', async () => {
     sqlite.prepare(
       `INSERT INTO affiliates (id, name, code, friend_id)
