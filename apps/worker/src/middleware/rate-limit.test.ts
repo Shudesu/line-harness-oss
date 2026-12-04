@@ -1,6 +1,6 @@
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { Hono } from 'hono';
-import { rateLimitMiddleware } from './rate-limit.js';
+import { checkNamedBurst, rateLimitMiddleware } from './rate-limit.js';
 import type { Env } from '../index.js';
 
 function app() {
@@ -106,5 +106,44 @@ describe('public image rate limiting', () => {
       }
       expect(lastStatus).toBe(429);
     }
+  });
+});
+
+describe('pruning keeps each bucket for its own window', () => {
+  const HOUR = 3_600_000;
+  afterEach(() => vi.useRealTimers());
+
+  test('an unrelated 1-minute request does not reset an exhausted 1-hour limit', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    const key = 'magic-email:https://worker.example:prune-regression';
+    for (let i = 0; i < 5; i++) expect(checkNamedBurst(key, 5, HOUR)).toBe(true);
+    expect(checkNamedBurst(key, 5, HOUR)).toBe(false);
+
+    // Two minutes later any request through the global 1-minute limiter runs
+    // the periodic prune. It must not drop the hour bucket's timestamps.
+    vi.setSystemTime(start + 2 * 60_000);
+    const res = await app().request('/api/protected', { headers: { 'cf-connecting-ip': '192.0.2.10' } }, env);
+    expect(res.status).toBe(200);
+    expect(checkNamedBurst(key, 5, HOUR)).toBe(false);
+
+    // The limit still expires once its own hour has passed.
+    vi.setSystemTime(start + HOUR + 60_000);
+    expect(checkNamedBurst(key, 5, HOUR)).toBe(true);
+  });
+
+  test('the 1-minute limit still expires after its own window', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const start = Date.now();
+    const ip = '192.0.2.20';
+    let status = 0;
+    for (let i = 0; i < 101; i++) {
+      status = (await app().request('/api/protected', { headers: { 'cf-connecting-ip': ip } }, env)).status;
+    }
+    expect(status).toBe(429);
+
+    vi.setSystemTime(start + 2 * 60_000);
+    const res = await app().request('/api/protected', { headers: { 'cf-connecting-ip': ip } }, env);
+    expect(res.status).toBe(200);
   });
 });
