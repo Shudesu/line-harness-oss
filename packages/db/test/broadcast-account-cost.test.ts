@@ -136,26 +136,36 @@ describe('broadcast sender account reads', () => {
 });
 
 describe('queued broadcast claim', () => {
-  it('issues one primary-key claim per queued row at 1x/100x/1000x unrelated broadcasts and recipients', async () => {
+  it('claims once by primary key as unrelated history and saved progress each grow 1x/100x/1000x', async () => {
     const claims: Query[] = [];
-    for (const scale of [1, 100, 1000]) {
+    const historyPayloads: number[] = [];
+    const fixedPayloads: number[] = [];
+    const bytes = (value: unknown) => Buffer.byteLength(String(value ?? ''));
+    // Scale one input at a time so that each one's effect is visible on its own.
+    for (const [history, recipients] of [[1, 1], [100, 1], [1000, 1], [1, 100], [1, 1000]] as const) {
       const s = setup(sql => /^UPDATE broadcasts SET batch_offset = -1/.test(sql));
       vi.stubGlobal('fetch', vi.fn(async () => Response.json({ type: 'none', totalUsage: 0 })));
-      // Unrelated history grows with the scale; only one row is queued.
+      // Unrelated history; only one row is queued.
       const insert = s.sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,sent_at)
         VALUES(?,'Old','text','hello','all','sent','2026-01-01T12:00:00')`);
-      s.sqlite.transaction(() => { for (let i = 0; i < 10 * scale; i++) insert.run(`old-${i}`); })();
+      s.sqlite.transaction(() => { for (let i = 0; i < 10 * history; i++) insert.run(`old-${i}`); })();
       // The saved progress (resent by the claim) grows with the recipients already sent.
-      const progress = JSON.stringify({ sentIdentKeys: Array.from({ length: 20 * scale }, (_, i) => `solo:${i}`) });
+      const progress = JSON.stringify({ sentIdentKeys: Array.from({ length: 20 * recipients }, (_, i) => `solo:${i}`) });
       s.sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,account_ids,dedup_priority,dedup_progress,track_links)
         VALUES('queued','Queued','text','hello','multi-account-dedup','sending','["account-5"]','["account-5"]',?,0)`).run(progress);
 
       await processQueuedBroadcasts(s.recording, new LineClient('synthetic-default'));
 
       expect(s.queries).toHaveLength(1);
+      // processQueuedBroadcasts swallows errors; only a claim that matched can finalize the row.
+      expect(s.sqlite.prepare("SELECT status FROM broadcasts WHERE id='queued'").get()).toEqual({ status: 'sent' });
       const claim = s.queries[0]!;
       expect(claim.params).toContain(progress);
       claims.push(claim);
+      const payload = claim.params.reduce<number>((sum, value) => sum + bytes(value), 0);
+      if (recipients === 1) historyPayloads.push(payload);
+      // Everything except one copy of the saved progress stays the same size.
+      fixedPayloads.push(payload - bytes(progress));
       const plan = (sql: string) => (s.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...claim.params) as Array<{ detail: string }>)
         .map(row => row.detail).join(' ');
       expect(plan(claim.sql)).toMatch(/^SEARCH broadcasts USING INDEX \S+ \(id=\?\)/);
@@ -164,6 +174,7 @@ describe('queued broadcast claim', () => {
       s.sqlite.close();
     }
     expect(new Set(claims.map(claim => claim.sql)).size).toBe(1);
+    expect(new Set(historyPayloads).size).toBe(1);
+    expect(new Set(fixedPayloads).size).toBe(1);
   });
 });
-

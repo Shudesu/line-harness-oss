@@ -28,7 +28,7 @@
 - 増えるもの：claimがbindする値。本文・条件・アカウントID配列と、`dedup_progress` の全体を送るため、転送量は送信済み人数にほぼ比例する（見送られたclaimでも送る）。同じ値は直前の `SELECT *` で読み込み、バッチごとに書き戻している。D1の1行・1値の上限は変えない。
 - 同時実行・再試行：同じ行を選んだ実行はそれぞれ1回claimする。成功しなかった実行はその場で再試行しない。
 - 100倍・1000倍：無関係な配信が増えても主キー検索のまま。送信済み人数が増える場合は上記の転送量と文字列比較が線形に増える。
-- 検査：`pnpm check:cost` の `packages/db/test/broadcast-account-cost.test.ts` が実際の `processQueuedBroadcasts` を呼び、1倍・100倍・1000倍でclaimが1回・主キー検索であることを確認する（主キーを使えない対照ケースつき）。D1の課金rows、Workers CPU、転送時間は未計測。
+- 検査：`pnpm check:cost` の `packages/db/test/broadcast-account-cost.test.ts` が実際の `processQueuedBroadcasts` を呼び、無関係な配信と保存済み進捗を別々に1倍・100倍・1000倍にして、claimが1回・主キー検索で成功すること、bindするバイト数が無関係な配信では変わらず保存済み進捗1つ分だけ増えることを確認する（主キーを使えない対照ケースつき）。D1の課金rows、Workers CPU、転送時間は未計測。
 
 ## 残る改善範囲
 
