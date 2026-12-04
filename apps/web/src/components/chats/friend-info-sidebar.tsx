@@ -201,7 +201,6 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
       </div>
       {displaySettingsOpen && (
         <FriendInfoDisplaySettings
-          settings={displaySettings}
           friendMetadata={friend?.metadata ?? null}
           onClose={() => setDisplaySettingsOpen(false)}
           onSaved={(saved) => {

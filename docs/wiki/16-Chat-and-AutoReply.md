@@ -442,6 +442,8 @@ curl -X PUT "https://your-worker.your-subdomain.workers.dev/api/account-settings
 
 上限はメタ情報のキー50件（キー100文字・表示名50文字まで）、タグ500件（ID100文字まで）。同じキーの重複や不正な値は 400 になる。
 
+処理量: チャット画面で「友だち詳細」が表示されたときに1回だけ取得する（チャットを切り替えても再取得しない）。取得・保存ともに `account_settings` の UNIQUE(line_account_id, key) 索引で1行を読む／書くだけで、友だち数・タグ数・ほかの設定の数には比例しない。設定画面は開くたびに現在の設定を読み直す。定期処理・ポーリング・自動再試行はない（`packages/db/test/chat-friend-info-cost.test.ts` を `pnpm check:cost` で実行）。
+
 ---
 
 ## 運用パターン

@@ -7,7 +7,7 @@ export interface ChatFriendInfoSettings {
   /** 'all' はすべて表示 (既定)、'selected' は metadataFields の項目だけを並び順どおりに表示 */
   metadataMode: 'all' | 'selected'
   metadataFields: Array<{ key: string; label: string }>
-  /** 'selected' のとき、値が無い項目も「未入力」として表示する */
+  /** 'selected' のとき、値が無い項目も「-」として表示する */
   showEmptyMetadata: boolean
   /** 'all' はすべて表示 (既定)、'selected' は tagIds のタグだけを表示 */
   tagMode: 'all' | 'selected'
