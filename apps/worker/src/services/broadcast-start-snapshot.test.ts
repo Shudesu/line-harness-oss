@@ -172,6 +172,15 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(s.row().status).toBe('draft');
   });
 
+  it('keeps the audience of an explicit segment target across an ordinary edit', async () => {
+    const s = setup('immediate');
+    const conditions = JSON.stringify({ operator: 'AND', rules: [{ type: 'tag_exists', value: 'tag' }] });
+    s.sqlite.prepare("UPDATE broadcasts SET target_type='segment',segment_conditions=? WHERE id='campaign'").run(conditions);
+    const response = await s.editRequest({ title: 'Renamed' });
+    expect(response.status).toBe(200);
+    expect(s.row()).toMatchObject({ title: 'Renamed', segment_conditions: conditions });
+  });
+
   it('edits a draft and clears only its old delivery state and insights', async () => {
     const s = setup('immediate');
     s.sqlite.exec(`UPDATE broadcasts SET success_count=3,dedup_progress='old-progress',

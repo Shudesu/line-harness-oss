@@ -2,6 +2,7 @@ import { URL } from 'node:url';
 import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { claimPendingRefClicks } from '@line-crm/db';
 import { sqliteD1 } from '../test-support/sqlite-d1.js';
 import type { Env } from '../index.js';
 import { liffRoutes } from './liff.js';
@@ -211,4 +212,24 @@ test('an unassigned legacy friend still receives an existing-friend referral', a
   expect((await s.link('campaign-a')).status).toBe(200);
   expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'F-legacy'`).get()).toEqual({ ref_code: 'campaign-a' });
   expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking`).get()).toEqual({ friend_id: 'F-legacy' });
+});
+
+test('a failed claim stays pending, and only one of two concurrent claims wins', async () => {
+  const s = setup();
+  await s.link('campaign-a');
+  s.sqlite.prepare(`INSERT INTO friends (id, line_user_id, is_following) VALUES ('f-1', 'U-new-user', 1)`).run();
+  const pending = () =>
+    s.sqlite.prepare('SELECT COUNT(*) AS n FROM ref_tracking WHERE friend_id IS NULL').get() as { n: number };
+
+  s.sqlite.exec(`CREATE TRIGGER fail_claim BEFORE UPDATE ON ref_tracking BEGIN SELECT RAISE(ABORT, 'synthetic'); END`);
+  await expect(claimPendingRefClicks(s.db, 'U-new-user', null, 'f-1')).rejects.toThrow('synthetic');
+  expect(pending()).toEqual({ n: 1 });
+  expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'f-1'`).get()).toEqual({ ref_code: null });
+  s.sqlite.exec('DROP TRIGGER fail_claim');
+
+  const results = await Promise.all([
+    claimPendingRefClicks(s.db, 'U-new-user', null, 'f-1'),
+    claimPendingRefClicks(s.db, 'U-new-user', null, 'f-1'),
+  ]);
+  expect(results.filter(Boolean)).toEqual(['campaign-a']);
 });

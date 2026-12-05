@@ -496,7 +496,9 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
         return c.json({ success: false, error: 'Segment conditions are only supported for all / tag targets' }, 400);
       }
       segmentUpdate = parsed ? JSON.stringify(parsed) : null;
-    } else if (effectiveTarget !== 'all' && effectiveTarget !== 'tag') {
+    } else if (effectiveTarget !== 'all' && effectiveTarget !== 'tag'
+      // An explicit segment target keeps its audience across ordinary edits.
+      && !(effectiveTarget === 'segment' && existing.target_type === 'segment')) {
       // Switching to a target that cannot carry conditions clears them.
       segmentUpdate = null;
     }
