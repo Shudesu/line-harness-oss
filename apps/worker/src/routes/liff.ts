@@ -1,6 +1,8 @@
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { Hono, type Context } from 'hono';
 import { resolveIgLink, type ResolvedIgLink } from '../lib/ig-link.js';
+import { applyPendingReferral } from '../services/pending-referral.js';
+import { timingSafeEqualString } from '@line-crm/shared';
 import { createLiffQueryReader } from '../lib/liff-query.js';
 import {
   claimIgLinkToken,
@@ -11,6 +13,7 @@ import {
   linkFriendToUser,
   upsertFriend,
   getEntryRouteByRefCode,
+  recordPendingRefClick,
   recordRefTracking,
   addTagToFriend,
   getLineAccountByChannelId,
@@ -1255,10 +1258,50 @@ liffRoutes.post('/api/liff/link', async (c) => {
     const matchedAccount = matchedLoginChannelId
       ? dbAccounts.find((a) => a.login_channel_id === matchedLoginChannelId) ?? null
       : null;
-    const friend = await getFriendByLineUserIdForAccount(
-      db, lineUserId, matchedAccount?.id ?? null,
-    );
+    const campaignRef = body.ref && !body.ref.startsWith('xh:') && !isReservedRef(body.ref)
+      ? body.ref
+      : null;
+    let pendingAccountId = matchedAccount?.id ?? null;
+    // Match the webhook's default account when its database row lacks a login channel.
+    const envSecret = c.env.LINE_CHANNEL_SECRET;
+    if (campaignRef && !matchedAccount && envSecret) {
+      for (const account of dbAccounts) {
+        if (account.is_active && await timingSafeEqualString(account.channel_secret, envSecret)) {
+          pendingAccountId = account.id;
+          break;
+        }
+      }
+    }
+    const friend = campaignRef
+      ? await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { accountMatch: 'or-unassigned' })
+      : await getFriendByLineUserIdForAccount(db, lineUserId, matchedAccount?.id ?? null);
     if (!friend) {
+      // Keep the campaign click for the follow webhook when the user opens LIFF first.
+      if (campaignRef) {
+        try {
+          const route = await getEntryRouteByRefCode(db, campaignRef);
+          await recordPendingRefClick(db, {
+            lineUserId,
+            lineAccountId: pendingAccountId,
+            refCode: campaignRef,
+            entryRouteId: route?.id ?? null,
+          });
+          // 競合対策: 保存前に follow が友だちを作り終えていると follow 側は保留行を
+          // 見つけられない。保存後にもう一度友だちを探し、いれば結び直す。
+          const late = await getFriendByLineUserIdForAccount(db, lineUserId, pendingAccountId, { accountMatch: 'exact' });
+          if (late) {
+            await applyPendingReferral(db, {
+              lineUserId,
+              lineAccountId: pendingAccountId,
+              friendId: late.id,
+              defaultAccessToken: c.env.LINE_CHANNEL_ACCESS_TOKEN,
+              workerUrl: c.env.WORKER_URL,
+            });
+          }
+        } catch (err) {
+          console.error('Failed to record pending ref click:', err);
+        }
+      }
       return c.json({ success: false, error: 'Friend not found' }, 404);
     }
 
