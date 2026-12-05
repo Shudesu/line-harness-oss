@@ -187,7 +187,11 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
       ...options?.headers,
     },
   })
-  if (!res.ok) throw new ApiError(res.status)
+  if (!res.ok) {
+    // サーバーの `error` 文字列だけを拾う（本文が JSON でなくても status で投げる）
+    const body = await res.json().catch(() => null) as { error?: unknown } | null
+    throw new ApiError(res.status, typeof body?.error === 'string' ? body.error : undefined)
+  }
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
 }
