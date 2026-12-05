@@ -517,7 +517,13 @@ export async function processScheduledBroadcasts(
   // Expire overdue retries even when the quota gate stops the send loop.
   const isOverdueRetry = (broadcast: Broadcast) => Boolean(broadcast.batch_lock_at)
     && new Date(broadcast.scheduled_at ?? '').getTime() <= nowMs - INLINE_REQUEUE_WINDOW_MS;
-  await expireRequeuedBroadcasts(db, scheduled.filter(isOverdueRetry));
+  // A failed cleanup must not block the other due reservations; the overdue rows
+  // are still skipped below and retried on the next tick.
+  try {
+    await expireRequeuedBroadcasts(db, scheduled.filter(isOverdueRetry));
+  } catch (err) {
+    console.error('Failed to expire overdue broadcast retries:', err);
+  }
 
   for (const broadcast of scheduled) {
     if (isOverdueRetry(broadcast)) continue;

@@ -184,6 +184,63 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
     expect(s.sendAll).not.toHaveBeenCalled();
   });
 
+  const edit = (s: ReturnType<typeof setup>, body: Record<string, unknown>) => {
+    const app = new Hono();
+    app.route('/', broadcasts);
+    return app.request('/api/broadcasts/campaign', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    }, { DB: s.db });
+  };
+  const scheduledAt = (s: ReturnType<typeof setup>) => (s.sqlite
+    .prepare("SELECT scheduled_at FROM broadcasts WHERE id = 'campaign'").get() as { scheduled_at: string }).scheduled_at;
+  const jstSpelling = (iso: string) => new Date(Date.parse(iso) + 9 * 60 * 60_000).toISOString().replace('Z', '+09:00');
+
+  it('keeps the retry deadline when a requeued broadcast is edited without rescheduling', async () => {
+    const s = await requeue();
+    const marker = s.state().batch_lock_at;
+
+    expect((await edit(s, { title: 'Renamed' })).status).toBe(200);
+    expect(s.state()).toMatchObject({ status: 'scheduled', batch_lock_at: marker });
+    // The same instant in another spelling is not a new reservation.
+    expect((await edit(s, { scheduledAt: jstSpelling(scheduledAt(s)) })).status).toBe(200);
+    expect(s.state()).toMatchObject({ status: 'scheduled', batch_lock_at: marker });
+
+    makeOverdue(s);
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+    expect(s.state().status).toBe('draft');
+    expect(s.multicast).not.toHaveBeenCalled();
+  });
+
+  for (const [name, body] of [
+    ['rescheduled', { scheduledAt: new Date(Date.now() + 60 * 60_000).toISOString() }],
+    ['returned to draft', { scheduledAt: null }],
+  ] as const) {
+    it(`drops the retry deadline when a requeued broadcast is ${name}`, async () => {
+      const s = await requeue();
+      expect((await edit(s, body)).status).toBe(200);
+      expect(s.state().batch_lock_at).toBeNull();
+    });
+  }
+
+  it('still sends other due reservations when expiring an overdue retry fails', async () => {
+    const s = await requeue();
+    makeOverdue(s);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    s.sqlite.exec(`CREATE TRIGGER fail_expiry BEFORE UPDATE ON broadcasts
+      WHEN OLD.id = 'campaign' BEGIN SELECT RAISE(ABORT, 'transient'); END`);
+    s.sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,target_tag_id,line_account_id,status,scheduled_at,track_links)
+      VALUES('other','Other','text','Hello','tag','tag','a','scheduled',?,0)`)
+      .run(new Date(Date.now() - 60_000).toISOString());
+
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+
+    expect(s.sqlite.prepare("SELECT status FROM broadcasts WHERE id = 'other'").get()).toEqual({ status: 'sent' });
+    expect(s.state().status).toBe('scheduled');
+    expect(s.multicast).toHaveBeenCalledTimes(1);
+  });
+
   it('checks the deadline again in the claim itself', async () => {
     const s = await requeue();
     makeOverdue(s);

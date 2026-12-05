@@ -199,13 +199,27 @@ export async function updateBroadcast(
   if (options.editableOnly) {
     fields.push(
       'dedup_progress = NULL',
-      'batch_lock_at = NULL',
       'success_count = 0',
       'failed_account_ids = NULL',
       'sent_at = NULL',
       'aggregation_unit = NULL',
       'line_request_id = NULL',
     );
+    // A reservation requeued by the stall recovery keeps its retry marker (and
+    // so the 2 hour deadline) unless the operator reschedules it or returns it
+    // to draft. SET expressions see the row as it was before this UPDATE.
+    if (updates.scheduled_at === null || updates.status === 'draft') {
+      fields.push('batch_lock_at = NULL');
+    } else if (updates.scheduled_at === undefined) {
+      fields.push("batch_lock_at = CASE WHEN status = 'scheduled' THEN batch_lock_at END");
+    } else {
+      // Compare instants: the claim stored scheduled_at as UTC ISO.
+      const requested = new Date(updates.scheduled_at);
+      fields.push(
+        "batch_lock_at = CASE WHEN status = 'scheduled' AND julianday(scheduled_at) = julianday(?) THEN batch_lock_at END",
+      );
+      values.push(Number.isFinite(requested.getTime()) ? requested.toISOString() : null);
+    }
   }
 
   if (fields.length > 0) {

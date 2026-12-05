@@ -532,7 +532,8 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
     // - success_count: 残すと recover 経路の `success_count > 0 + dedup_progress=NULL`
     //   排除条件にひっかかって永久に stuck になる (再 lock 後 crash で復旧不可)
     // - failed_account_ids: 過去 attempt の失敗 mark を継承するのは misleading
-    // - batch_lock_at: stale lock 跡を残さない
+    // - batch_lock_at: stale lock 跡を残さない。ただし再送待ちに戻された予約は、
+    //   予約時刻を変えない編集では残す (2 時間の再送期限を維持する #371)
     // - sent_at: 念のため NULL に戻す。getQueuedBroadcasts / recoverStalledBroadcasts は
     //   `sent_at IS NULL` を要求するので、過去 sent 値が残ると永久 stuck の元
     // - aggregation_unit / line_request_id: 過去送信の insight 集計参照を残さない
