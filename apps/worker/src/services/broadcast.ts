@@ -507,12 +507,17 @@ export async function processScheduledBroadcasts(
   const allBroadcasts = await getBroadcasts(db);
 
   const nowMs = Date.now();
-  const scheduled = allBroadcasts.filter(
-    (b) =>
-      b.status === 'scheduled' &&
-      b.scheduled_at !== null &&
-      new Date(b.scheduled_at).getTime() <= nowMs,
-  );
+  // Newest first, by instant: claimed rows are rewritten as UTC ISO, so the
+  // text order of the query would move a retry behind older +09:00 reservations
+  // when they compete for the remaining quota.
+  const scheduled = allBroadcasts
+    .filter(
+      (b) =>
+        b.status === 'scheduled' &&
+        b.scheduled_at !== null &&
+        new Date(b.scheduled_at).getTime() <= nowMs,
+    )
+    .sort((a, b) => new Date(b.scheduled_at!).getTime() - new Date(a.scheduled_at!).getTime());
 
   // Expire overdue retries even when the quota gate stops the send loop.
   const isOverdueRetry = (broadcast: Broadcast) => Boolean(broadcast.batch_lock_at)

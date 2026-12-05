@@ -254,6 +254,18 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
     expect(s.multicast).toHaveBeenCalledTimes(1);
   });
 
+  it('orders due reservations by instant, not by timestamp spelling', async () => {
+    const s = await requeue();
+    // Older than the requeued row (stored as UTC ISO), but sorts after it as text.
+    s.sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,target_tag_id,line_account_id,status,scheduled_at,track_links)
+      VALUES('older','Older','text','Older','tag','tag','a','scheduled',?,0)`)
+      .run(jstSpelling(new Date(Date.now() - 10 * 60_000).toISOString()));
+
+    await processScheduledBroadcasts(s.db, new LineClient('test-default'));
+
+    expect(s.multicast.mock.calls.map((call) => call[1])).toMatchObject([[{ text: 'Hello' }], [{ text: 'Older' }]]);
+  });
+
   it('checks the deadline again in the claim itself', async () => {
     const s = await requeue();
     makeOverdue(s);
