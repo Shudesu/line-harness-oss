@@ -2,6 +2,7 @@ import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { Hono, type Context } from 'hono';
 import { resolveIgLink, type ResolvedIgLink } from '../lib/ig-link.js';
 import { createLiffQueryReader } from '../lib/liff-query.js';
+import { sanitizeClickIds } from '../lib/liff-click-ids.js';
 import {
   claimIgLinkToken,
   getFriendByLineUserId,
@@ -1198,6 +1199,20 @@ liffRoutes.post('/api/liff/profile', async (c) => {
   }
 });
 
+// Click IDs / UTM / UA / IP for ref_tracking on the LIFF path, mirroring what
+// /auth/callback stores. Without a click ID here, sendAdConversions has nothing
+// to attribute and skips LIFF-path friends silently.
+function clickIdFields(
+  c: { req: { header: (name: string) => string | undefined } },
+  body: object,
+) {
+  return {
+    ...sanitizeClickIds(body),
+    userAgent: c.req.header('User-Agent') || null,
+    ipAddress: c.req.header('CF-Connecting-IP') || null,
+  };
+}
+
 // POST /api/liff/link - link friend to user UUID (public, verified via LINE ID token)
 liffRoutes.post('/api/liff/link', async (c) => {
   try {
@@ -1211,6 +1226,14 @@ liffRoutes.post('/api/liff/link', async (c) => {
       igt?: string;
       iga?: string;
       igan?: string;
+      // Ad click IDs / UTM forwarded by the LIFF client; validated by sanitizeClickIds
+      fbclid?: string;
+      gclid?: string;
+      twclid?: string;
+      ttclid?: string;
+      utmSource?: string;
+      utmMedium?: string;
+      utmCampaign?: string;
     }>();
 
     if (!body.idToken) {
@@ -1308,6 +1331,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
             friendId: friend.id,
             entryRouteId: route?.id ?? null,
             sourceUrl: null,
+            ...clickIdFields(c, body),
           });
         } catch { /* silent */ }
       }
@@ -1377,6 +1401,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
           friendId: friend.id,
           entryRouteId: route?.id ?? null,
           sourceUrl: null,
+          ...clickIdFields(c, body),
         });
       } catch { /* silent */ }
 
