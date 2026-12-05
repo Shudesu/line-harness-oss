@@ -492,8 +492,8 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       } catch (e) {
         return c.json({ success: false, error: `Invalid segment conditions: ${(e as Error).message}` }, 400);
       }
-      if (parsed && effectiveTarget !== 'all' && effectiveTarget !== 'tag') {
-        return c.json({ success: false, error: 'Segment conditions are only supported for all / tag targets' }, 400);
+      if (parsed && effectiveTarget !== 'all' && effectiveTarget !== 'tag' && effectiveTarget !== 'segment') {
+        return c.json({ success: false, error: 'Segment conditions are only supported for all / tag / segment targets' }, 400);
       }
       segmentUpdate = parsed ? JSON.stringify(parsed) : null;
     } else if (effectiveTarget !== 'all' && effectiveTarget !== 'tag'

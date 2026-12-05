@@ -179,6 +179,9 @@ describe('broadcast start uses the validated editable snapshot', () => {
     const response = await s.editRequest({ title: 'Renamed' });
     expect(response.status).toBe(200);
     expect(s.row()).toMatchObject({ title: 'Renamed', segment_conditions: conditions });
+    const repaired = { operator: 'AND', rules: [{ type: 'is_following', value: true }] };
+    expect((await s.editRequest({ segmentConditions: repaired })).status).toBe(200);
+    expect(JSON.parse(s.row().segment_conditions as string)).toEqual(repaired);
   });
 
   it('edits a draft and clears only its old delivery state and insights', async () => {
