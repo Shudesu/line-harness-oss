@@ -1,6 +1,8 @@
 import { it, expect, vi, afterEach } from 'vitest';
+import { Hono } from 'hono';
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { rateLimitMiddleware } from '../middleware/rate-limit.js';
 import magic from './admin-magic-link.js';
 import { createAuthTestDb } from '../test-support/auth-db.js';
 import type { Env } from '../index.js';
@@ -9,6 +11,7 @@ const opened: ReturnType<typeof createAuthTestDb>[] = [];
 afterEach(() => {
   opened.splice(0).forEach((s) => s.close());
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 function setup() {
   const s = createAuthTestDb();
@@ -114,4 +117,28 @@ it('invalidates a failed delivery without disclosing email existence', async () 
   expect(
     s.sql.prepare('SELECT used_at FROM admin_magic_links').get(),
   ).toMatchObject({ used_at: expect.any(Number) });
+});
+it('keeps the hourly per-email limit when the global 1-minute limiter prunes its store', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const start = Date.now();
+  const s = setup();
+  // A dedicated address: the limiter store is shared by every test in this file.
+  s.sql.prepare('UPDATE staff_members SET email=?').run('hourly-limit@example.com');
+  for (let i = 0; i < 6; i++) {
+    await s.request('/api/auth/magic-link', { email: 'hourly-limit@example.com' });
+  }
+  expect(s.mail).toHaveBeenCalledTimes(5);
+
+  // Two minutes later an unrelated request passes the global limiter, whose
+  // periodic prune used to cut every bucket down to that limiter's 1-minute
+  // window (#463).
+  vi.setSystemTime(start + 2 * 60_000);
+  const api = new Hono<Env>();
+  api.use('*', rateLimitMiddleware);
+  api.get('/api/health', (c) => c.json({ success: true }));
+  const unrelated = await api.request('/api/health', { headers: { 'cf-connecting-ip': '198.51.100.9' } }, s.env as Env['Bindings']);
+  expect(unrelated.status).toBe(200);
+
+  await s.request('/api/auth/magic-link', { email: 'hourly-limit@example.com' });
+  expect(s.mail).toHaveBeenCalledTimes(5);
 });
