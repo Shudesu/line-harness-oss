@@ -14,6 +14,7 @@ import {
   recordRefTracking,
   addTagToFriend,
   getLineAccountByChannelId,
+  getScenarioAccountId,
   getLineAccountById,
   getLineAccounts,
   getTrafficPoolBySlug,
@@ -948,8 +949,27 @@ liffRoutes.get('/auth/callback', async (c) => {
     // Auto-enroll in friend_add scenarios + immediate delivery.
     // Skip entirely when the referral link explicitly overrides account-level
     // friend_add scenarios (entry_routes.run_account_friend_add_scenarios = 0).
-    const referralRouteForOverride =
+    let referralRouteForOverride =
       ref && !ref.startsWith('xh:') ? await getEntryRouteByRefCode(db, ref) : null;
+
+    // Same cross-account rule as the follow webhook: a route belonging to a
+    // different account must not suppress THIS account's own friend_add welcome
+    // (its scenario is already blocked by scenarioAllowedForFriendAccount).
+    if (referralRouteForOverride?.scenario_id && accountParam) {
+      const overrideAccount = await getLineAccountByChannelId(db, accountParam);
+      const routeAccountId = await getScenarioAccountId(db, referralRouteForOverride.scenario_id);
+      // No linked-identity exception here, unlike the follow webhook: this path
+      // runs the referral through pushImmediateFirstStep, which cannot send or
+      // enroll it from this channel, so the welcome must stay on.
+      if (overrideAccount && routeAccountId && routeAccountId !== overrideAccount.id) {
+        console.error(
+          `[liff] referral route override ignored: ref=${ref} belongs to account ` +
+            `${routeAccountId}, not ${overrideAccount.id}`,
+        );
+        referralRouteForOverride = null;
+      }
+    }
+
     const runAccountScenariosLiff =
       !referralRouteForOverride || referralRouteForOverride.run_account_friend_add_scenarios !== 0;
 
@@ -981,7 +1001,11 @@ liffRoutes.get('/auth/callback', async (c) => {
             .bind(friend.id, scenario.id)
             .first();
           if (priorEnrollment) continue;
-          const enrollment = await enrollFriendInScenario(db, friend.id, scenario.id);
+          // The row may still carry the previous account until the follow webhook
+          // rebinds it; the channel of this OAuth request is authoritative.
+          const enrollment = scenario.line_account_id && matchedAccountId
+            ? await enrollFriendInScenario(db, friend.id, scenario.id, { senderAccountId: matchedAccountId })
+            : await enrollFriendInScenario(db, friend.id, scenario.id);
           if (enrollment) {
             // Instant welcome via the unified service ('once' mode): claims
             // the fresh row, then advances it so the cron never re-sends
