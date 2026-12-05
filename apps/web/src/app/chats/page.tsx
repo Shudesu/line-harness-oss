@@ -1,7 +1,7 @@
 'use client'
 
 import MessageComposer, { MessagePreview } from '@/components/messages/message-composer'
-import { packMessageItems, parseMessageGroup, validateMessageContent, type MessageItem } from '@line-crm/shared'
+import { imagePreviewUrl, packMessageItems, parseMessageGroup, validateMessageContent, type MessageItem } from '@line-crm/shared'
 
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { parseStickerMessageContent, stickerFallback } from '@line-crm/shared'
@@ -1152,7 +1152,7 @@ export default function ChatsPage() {
                       try {
                         const parsed = JSON.parse(msg.content)
                         bubbleContent = (
-                          <MessageImage src={parsed.originalContentUrl || parsed.previewImageUrl} alt="" className="max-w-[200px] rounded" />
+                          <MessageImage src={parsed.originalContentUrl || imagePreviewUrl(parsed)} alt="" className="max-w-[200px] rounded" />
                         )
                       } catch {
                         bubbleContent = <span>🖼️ [画像]</span>

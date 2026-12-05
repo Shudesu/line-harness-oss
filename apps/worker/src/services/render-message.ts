@@ -32,8 +32,8 @@ export function renderMessageContent(
     : { liffId: liffIdOrContext };
 
   let result = content;
-  if (context.liffId) result = result.replace(/\{\{\s*liff_id\s*\}\}/g, context.liffId);
-  if (context.displayName) result = result.replace(/\{\{\s*name\s*\}\}/g, context.displayName);
+  if (context.liffId) result = result.replace(/\{\{\s*liff_id\s*\}\}/g, () => context.liffId!);
+  if (context.displayName) result = result.replace(/\{\{\s*name\s*\}\}/g, () => context.displayName!);
   return result;
 }
 

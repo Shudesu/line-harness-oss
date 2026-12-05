@@ -4,7 +4,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Button } from '@cloudflare/kumo/components/button'
 import { InputArea } from '@cloudflare/kumo/components/input'
 import { Select } from '@cloudflare/kumo/components/select'
-import { messageItems, packMessageItems, MAX_MESSAGE_ITEMS, type MessageItem } from '@line-crm/shared'
+import { imagePreviewUrl, messageItems, packMessageItems, MAX_MESSAGE_ITEMS, type MessageItem } from '@line-crm/shared'
 import ImageUploader from '../shared/image-uploader'
 import FlexPreview from '../flex-preview'
 
@@ -15,7 +15,7 @@ export function MessagePreview({ messageType, messageContent }: { messageType: s
     {item.messageType === 'flex' ? <FlexPreview content={item.messageContent} /> : item.messageType === 'image' ? (() => {
       try {
         const value = JSON.parse(item.messageContent)
-        return <img src={value.previewImageUrl || value.originalContentUrl} alt={`${index + 1}つ目の画像`} className="max-w-full max-h-64 rounded-lg object-contain" />
+        return <img src={imagePreviewUrl(value)} alt={`${index + 1}つ目の画像`} className="max-w-full max-h-64 rounded-lg object-contain" />
       } catch { return <p className="text-sm text-gray-500">画像を選択してください</p> }
     })() : <p className="whitespace-pre-wrap break-words rounded-lg bg-green-50 px-3 py-2 text-gray-900">{item.messageContent}</p>}
   </div>)}</div>
