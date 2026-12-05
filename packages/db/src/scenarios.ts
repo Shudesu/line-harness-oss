@@ -462,24 +462,71 @@ export async function getFriendScenariosDueForDelivery(
 
 /**
  * Optimistic lock: claim a friend_scenario for delivery.
- * Only succeeds if status='active' and current_step_order matches.
- * Returns true if claimed, false if another worker already processed it.
+ * Only succeeds if status='active', current_step_order matches and the parent is active.
+ * Returns a claim token if claimed, null if another worker already processed it
+ * or the parent is stopped. The token is the claim's updated_at: stuck-delivery
+ * recovery only frees a claim after 5 minutes, so a later claim of the same step
+ * always carries a different value.
  */
 export async function claimFriendScenarioForDelivery(
   db: D1Database,
   id: string,
   expectedStepOrder: number,
-): Promise<boolean> {
+): Promise<string | null> {
   const now = jstNow();
   const result = await db
     .prepare(
       `UPDATE friend_scenarios
        SET status = 'delivering', updated_at = ?
-       WHERE id = ? AND status = 'active' AND current_step_order = ?`,
+       WHERE id = ? AND status = 'active' AND current_step_order = ?
+         AND EXISTS (SELECT 1 FROM scenarios s
+                      WHERE s.id = friend_scenarios.scenario_id AND s.is_active = 1)`,
     )
     .bind(now, id, expectedStepOrder)
     .run();
-  return (result.meta.changes ?? 0) > 0;
+  return (result.meta.changes ?? 0) > 0 ? now : null;
+}
+
+export interface DeliveryClaim {
+  id: string;
+  current_step_order: number;
+  token: string;
+}
+
+/** Refresh campaign and claim state immediately before an external send. */
+export async function isScenarioDeliveryCurrent(
+  db: D1Database,
+  scenarioId: string,
+  claim?: DeliveryClaim,
+): Promise<boolean> {
+  const row = await db.prepare(`SELECT s.id FROM scenarios s
+    WHERE s.id = ? AND s.is_active = 1
+      AND (? IS NULL OR EXISTS (
+        SELECT 1 FROM friend_scenarios fs
+         WHERE fs.id = ? AND fs.scenario_id = s.id
+           AND fs.status = 'delivering' AND fs.current_step_order = ?
+           AND fs.updated_at = ?
+      ))`)
+    .bind(scenarioId, claim?.id ?? null, claim?.id ?? null, claim?.current_step_order ?? null, claim?.token ?? null)
+    .first<{ id: string }>();
+  return row !== null;
+}
+
+/**
+ * Hand an unsent claim back. No-op when the row was paused, advanced, or has
+ * been recovered and claimed again by another worker.
+ */
+export async function releaseFriendScenarioClaim(
+  db: D1Database,
+  claim: DeliveryClaim,
+): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE friend_scenarios SET status = 'active', updated_at = ?
+       WHERE id = ? AND status = 'delivering' AND current_step_order = ? AND updated_at = ?`,
+    )
+    .bind(jstNow(), claim.id, claim.current_step_order, claim.token)
+    .run();
 }
 
 /**
