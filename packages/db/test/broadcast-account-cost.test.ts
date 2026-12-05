@@ -95,6 +95,25 @@ describe('broadcast sender account reads', () => {
     s.sqlite.close();
   });
 
+  it('starts a broadcast with one primary-key update at 1x/100x/1000x broadcasts', async () => {
+    const s = setup(sql => /^\s*UPDATE\s+broadcasts\b/i.test(sql));
+    s.sqlite.exec(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,line_account_id)
+      VALUES('target','Announcement','text','hello','all','account-5')`);
+    const response = await s.request('/api/broadcasts/target/send-segment', {
+      conditions: { operator: 'AND', rules: [{ type: 'is_following', value: true }] },
+    });
+    expect(response.status, await response.clone().text()).toBe(202);
+    expect(s.queries).toHaveLength(1);
+
+    const result = spawnSync('python3', [fileURLToPath(new URL('./helpers/broadcast-claim-cost-probe.py', import.meta.url))], {
+      input: JSON.stringify({ schema, query: s.queries[0] }), encoding: 'utf8', timeout: 30000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    console.info('broadcast-claim-cost-report', result.stdout.trim());
+    s.sqlite.close();
+  });
+
   it.each([1, 100, 1000])('bounds scheduled rejection writes for %i pending insights', async count => {
     const s = setup(sql => /\bline_accounts\b|^\s*UPDATE\s+broadcast_insights\b/i.test(sql));
     const fetchMock = vi.fn();
