@@ -3,10 +3,13 @@
 
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { api } from '@/lib/api'
 import type { AccountDeliveryHealth } from '@/lib/api'
 import { getApiBase } from '@/lib/api-base'
 import CcPromptButton from '@/components/cc-prompt-button'
+import SetupChecklist from '@/components/dashboard/setup-checklist'
+import { completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, nextSetupStep, setupSteps, SETUP_CHECKLIST_DONE_KEY, type SetupEvidence } from '@/lib/setup-checklist'
 import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
 import { formatCount, HarnessStatCard, HarnessStatCell } from '@/components/ui/harness-ui'
@@ -257,7 +260,19 @@ function DeliveryHealthSection() {
 }
 
 export default function DashboardPage() {
-  const { selectedAccountId, selectedAccount } = useAccount()
+  const { selectedAccountId, selectedAccount, accounts, loading: accountsLoading, loaded: accountsLoaded, confirmedEmpty } = useAccount()
+  // 一覧を読めなかったときの 0 件は「未接続」ではない（null = 未確認）。
+  const activeAccounts = accountsLoaded ? accounts.filter((account) => account.isActive).length : null
+  // 以前に4段とも完了を確認済みか。済みなら案内用の追加読み取りをせず、接続状況だけを見直す。
+  const [setupWasDone, setSetupWasDone] = useState(false)
+  // はじめての設定の判定材料。アカウントを切り替えても変わらないよう、環境全体の件数で見る。
+  const [setup, setSetup] = useState<Omit<SetupEvidence, 'accounts'> | null>(null)
+  const router = useRouter()
+
+  // ログイン直後に LINE が未接続なら、ダッシュボードより先に接続画面へ
+  useEffect(() => {
+    if (confirmedEmpty) router.replace('/accounts')
+  }, [confirmedEmpty, router])
   const [stats, setStats] = useState<DashboardStats>({
     friendCount: null,
     activeScenarioCount: null,
@@ -273,6 +288,9 @@ export default function DashboardPage() {
     const load = async () => {
       setLoading(true)
       setError('')
+      let setupDone = false
+      try { setupDone = localStorage.getItem(SETUP_CHECKLIST_DONE_KEY) === '1' } catch { /* storage unavailable */ }
+      setSetupWasDone(setupDone)
       try {
         const [friendCountRes, scenariosRes, broadcastsRes, templatesRes, automationsRes, scoringRes] = await Promise.allSettled([
           api.friends.count({ accountId: selectedAccountId ?? undefined }),
@@ -282,6 +300,22 @@ export default function DashboardPage() {
           api.automations.list(),
           api.mileage.rules(),
         ])
+        if (!setupDone) {
+          const friendsInAccount = friendCountRes.status === 'fulfilled' && friendCountRes.value.success ? friendCountRes.value.data.count : null
+          // 選択中のアカウントに友だちがいなくても、別のアカウントにいれば「届いている」。
+          // 環境全体の件数を読むのは、選択中のアカウントが 0 人のときだけ。
+          let friends = friendsInAccount
+          if (selectedAccountId && friendsInAccount === 0) {
+            friends = await api.friends.count().then((res) => (res.success ? res.data.count : null), () => null)
+          }
+          const scenarios = scenariosRes.status === 'fulfilled' && scenariosRes.value.success ? scenariosRes.value.data.filter((s) => s.isActive).length : null
+          setSetup({
+            friends,
+            autoReplyRules: null, // 必要なときだけ、下の effect で読む
+            scenarios,
+            broadcastsSent: broadcastsRes.status === 'fulfilled' && broadcastsRes.value.success ? countSentBroadcasts(broadcastsRes.value.data) : null,
+          })
+        }
 
         setStats({
           friendCount:
@@ -319,6 +353,32 @@ export default function DashboardPage() {
     load()
   }, [selectedAccountId])
 
+  // 自動返信の一覧は重い読み取り（ルール×アカウントの組み合わせを返す）なので、
+  // 「自動返信を1つ作る」の段の判定がそれで変わるときだけ、1回だけ読む。
+  const autoReplyLookupNeeded = !setupWasDone && setup !== null && setup.autoReplyRules === null
+    && needsAutoReplyLookup({ accounts: activeAccounts, friends: setup.friends, scenarios: setup.scenarios })
+  useEffect(() => {
+    if (!autoReplyLookupNeeded) return
+    let cancelled = false
+    api.autoReplies.list()
+      .then((res) => (res.success ? countOwnAutoReplies(res.data) : null), () => null)
+      .then((autoReplyRules) => {
+        // 読めなかったときは null のまま（未確認）。再取得はページを開き直したとき。
+        if (!cancelled && autoReplyRules !== null) setSetup((current) => (current ? { ...current, autoReplyRules } : current))
+      })
+    return () => { cancelled = true }
+  }, [autoReplyLookupNeeded])
+
+  const setupEvidence: SetupEvidence | null = accountsLoading ? null
+    : setupWasDone ? completedEvidence(activeAccounts)
+    : setup ? { ...setup, accounts: activeAccounts } : null
+  const setupComplete = !setupWasDone && setupEvidence ? nextSetupStep(setupSteps(setupEvidence)) === null : false
+  useEffect(() => {
+    // 4段とも済んだことを覚えておき、次回からは案内用の読み取りを省く。
+    if (!setupComplete) return
+    try { localStorage.setItem(SETUP_CHECKLIST_DONE_KEY, '1') } catch { /* storage unavailable */ }
+  }, [setupComplete])
+
   return (
     <div>
       <Header
@@ -330,6 +390,8 @@ export default function DashboardPage() {
       />
 
       {error && <Banner className="mb-6" variant="error" title="データを読み込めませんでした" description={error} />}
+
+      {setupEvidence ? <SetupChecklist evidence={setupEvidence} countsKnown={!setupWasDone} /> : null}
 
       <DeliveryHealthSection />
 
