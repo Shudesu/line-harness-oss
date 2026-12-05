@@ -14,6 +14,9 @@ import {
   updateBroadcastLineRequestId,
   createBroadcastInsight,
   setBroadcastLastError,
+  expireRequeuedBroadcasts,
+  claimScheduledBroadcast,
+  INLINE_REQUEUE_WINDOW_MS,
 } from '@line-crm/db';
 import type { Broadcast } from '@line-crm/db';
 import type { LineClient } from '@line-crm/line-sdk';
@@ -174,6 +177,18 @@ async function recordInternalUpstreamQuota429(
   } catch (err) {
     console.error(`upstream 429 の記録に失敗 (broadcast ${broadcast.id}):`, err);
   }
+}
+
+/**
+ * LINE への最初の送信リクエストの直前に claim 時刻 (batch_lock_at) を消す (#371)。
+ * recoverStalledBroadcasts が予約待ちに戻すのは claim 時刻が残る行だけなので、
+ * これ以降に中断した配信は「LINE に届いたか不明」として自動再送しない
+ * (受理直後の中断は line_request_id / messages_log が書かれないまま残り得る)。
+ * 即時送信は claim 時点で NULL なので書き込まない。
+ */
+async function markInlineSendStarted(db: D1Database, broadcast: Broadcast): Promise<void> {
+  if (!broadcast.batch_lock_at) return;
+  await db.prepare('UPDATE broadcasts SET batch_lock_at = NULL WHERE id = ?').bind(broadcast.id).run();
 }
 
 export async function processBroadcastSend(
@@ -351,6 +366,7 @@ export async function processBroadcastSend(
         finalContent,
       );
       totalCount = followerRow?.count ?? 0;
+      await markInlineSendStarted(db, broadcast);
       attempted = true;
       const { requestId } = await lineClient.broadcast(message, retryKey);
       accepted = true;
@@ -399,6 +415,8 @@ export async function processBroadcastSend(
             ...batch.map((f) => f.id),
             JSON.stringify(batchMessage),
           );
+          // 最初のバッチの準備がすべて済んでから、送信直前に印を付ける。
+          if (!attempted) await markInlineSendStarted(db, broadcast);
           attempted = true;
           await lineClient.multicast(lineUserIds, batchMessage, [unit], retryKey);
           batchAccepted = true;
@@ -417,6 +435,8 @@ export async function processBroadcastSend(
           );
           await db.batch(logStmts);
         } catch (err) {
+          // 最初のリクエスト前の失敗は未送信: 'sent' にせず外側の catch で draft へ戻す。
+          if (!attempted) throw err;
           // LINE 由来の月間クォータ超過はバッチ個別の一過性エラーではない —
           // 残りのバッチも全て 429 になるので続行せず中止し、通知して残りを
           // 諦める (status は 'sent' のまま partial として確定。draft へ戻すと
@@ -494,7 +514,13 @@ export async function processScheduledBroadcasts(
       new Date(b.scheduled_at).getTime() <= nowMs,
   );
 
+  // Expire overdue retries even when the quota gate stops the send loop.
+  const isOverdueRetry = (broadcast: Broadcast) => Boolean(broadcast.batch_lock_at)
+    && new Date(broadcast.scheduled_at ?? '').getTime() <= nowMs - INLINE_REQUEUE_WINDOW_MS;
+  await expireRequeuedBroadcasts(db, scheduled.filter(isOverdueRetry));
+
   for (const broadcast of scheduled) {
+    if (isOverdueRetry(broadcast)) continue;
     // Bulk sends pause while over quota. Re-checked per broadcast (not once
     // per tick) because an earlier due send in this same loop can cross the
     // limit. The check runs before the claim, so remaining rows stay
@@ -528,23 +554,24 @@ export async function processScheduledBroadcasts(
         if (wouldExceedMonthlyQuota(usage, estimate)) continue;
       }
     }
+    let ownedClaim: string | null = null;
     try {
       await resolveBroadcastSender(db, broadcast, lineClient);
-      // Optimistic lock: claim this broadcast (scheduled → sending)
-      const lockResult = await db
-        .prepare(`UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'scheduled'`)
-        .bind(broadcast.id)
-        .run();
-      if (!lockResult.meta.changes || lockResult.meta.changes === 0) continue;
-
+      // Only the winning invocation may roll back this claim. The send path
+      // clears the marker before making the first LINE request.
+      // Recovery compares against naive JST, as it does for queued locks.
+      const claimAt = jstNow().replace(/\+09:00$/, '');
+      if (!(await claimScheduledBroadcast(db, broadcast, claimAt))) continue;
+      ownedClaim = claimAt;
       await processBroadcastSend(db, lineClient, broadcast.id, workerUrl);
     } catch (err) {
       console.error(`Failed to send scheduled broadcast ${broadcast.id}:`, err);
-      if (err instanceof BroadcastDeliveryError) continue;
-      // Reset to scheduled so it can be retried next cron
+      if (!ownedClaim || err instanceof BroadcastDeliveryError) continue;
       try {
-        await db.prepare(`UPDATE broadcasts SET status = 'scheduled' WHERE id = ? AND status = 'sending'`)
-          .bind(broadcast.id).run();
+        await db.prepare(
+          `UPDATE broadcasts SET status = 'scheduled', batch_lock_at = ?
+           WHERE id = ? AND status = 'sending' AND batch_lock_at = ?`,
+        ).bind(broadcast.batch_lock_at ?? null, broadcast.id, ownedClaim).run();
       } catch (resetErr) {
         console.error(`Failed to reset broadcast ${broadcast.id} status:`, resetErr);
       }

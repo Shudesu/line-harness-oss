@@ -95,6 +95,14 @@ type CreateBroadcastBody = {
   trackLinks?: boolean;
 };
 
+// Claiming a reservation rewrites scheduled_at as UTC ISO (claimScheduledBroadcast),
+// so a replayed create must match by instant, not by the original spelling.
+function sameScheduledAt(stored: string | null, requested: string | null): boolean {
+  if (stored === requested) return true;
+  if (stored === null || requested === null) return false;
+  return Date.parse(stored) === Date.parse(requested);
+}
+
 function sameCreateRequest(existing: DbBroadcast, body: CreateBroadcastBody): boolean {
   const existingAccountIds = parseJsonArray(existing.account_ids) ?? [];
   const existingPriority = parseJsonArray(existing.dedup_priority) ?? [];
@@ -103,7 +111,7 @@ function sameCreateRequest(existing: DbBroadcast, body: CreateBroadcastBody): bo
     && existing.message_content === body.messageContent
     && existing.target_type === body.targetType
     && existing.target_tag_id === (body.targetTagId ?? null)
-    && existing.scheduled_at === (body.scheduledAt ?? null)
+    && sameScheduledAt(existing.scheduled_at, body.scheduledAt ?? null)
     && (existing.line_account_id ?? null) === (body.lineAccountId ?? null)
     && (existing.alt_text ?? null) === (body.altText ?? null)
     && JSON.stringify(existingAccountIds) === JSON.stringify(body.accountIds ?? [])
@@ -517,6 +525,17 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       statusUpdate = body.scheduledAt ? 'scheduled' : 'draft';
     }
 
+    // 失敗 partial dedup broadcast を draft に戻して編集 → 再送するケースで、
+    // 残っていた resume 用 state を全部クリアして fresh campaign として送り直せる
+    // ようにする (editableOnly が同じ UPDATE でクリアする)。
+    // - dedup_progress: 残すと過去 partial を skip して mixed delivery 事故
+    // - success_count: 残すと recover 経路の `success_count > 0 + dedup_progress=NULL`
+    //   排除条件にひっかかって永久に stuck になる (再 lock 後 crash で復旧不可)
+    // - failed_account_ids: 過去 attempt の失敗 mark を継承するのは misleading
+    // - batch_lock_at: stale lock 跡を残さない
+    // - sent_at: 念のため NULL に戻す。getQueuedBroadcasts / recoverStalledBroadcasts は
+    //   `sent_at IS NULL` を要求するので、過去 sent 値が残ると永久 stuck の元
+    // - aggregation_unit / line_request_id: 過去送信の insight 集計参照を残さない
     const updated = await updateBroadcast(c.env.DB, id, {
       title: body.title,
       message_type: body.messageType,
@@ -526,34 +545,11 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       scheduled_at: body.scheduledAt,
       ...(body.trackLinks !== undefined ? { track_links: body.trackLinks ? 1 : 0 } : {}),
       ...(statusUpdate !== undefined ? { status: statusUpdate } : {}),
-    });
-
-    // 失敗 partial dedup broadcast を draft に戻して編集 → 再送するケースで、
-    // 残っていた resume 用 state を全部クリアして fresh campaign として送り直せる
-    // ようにする。
-    // - dedup_progress: 残すと過去 partial を skip して mixed delivery 事故
-    // - success_count: 残すと recover 経路の `success_count > 0 + dedup_progress=NULL`
-    //   排除条件にひっかかって永久に stuck になる (再 lock 後 crash で復旧不可)
-    // - failed_account_ids: 過去 attempt の失敗 mark を継承するのは misleading
-    // - batch_lock_at: stale lock 跡を残さない
-    // - sent_at: 念のため NULL に戻す。getQueuedBroadcasts / recoverStalledBroadcasts は
-    //   `sent_at IS NULL` を要求するので、過去 sent 値が残ると永久 stuck の元
-    // - aggregation_unit / line_request_id: 過去送信の insight 集計参照を残さない
-    await c.env.DB.prepare(
-      `UPDATE broadcasts SET
-         dedup_progress = NULL,
-         batch_lock_at = NULL,
-         success_count = 0,
-         failed_account_ids = NULL,
-         sent_at = NULL,
-         aggregation_unit = NULL,
-         line_request_id = NULL
-       WHERE id = ?`,
-    ).bind(id).run();
-
-    if (segmentUpdate !== undefined) {
-      await c.env.DB.prepare(`UPDATE broadcasts SET segment_conditions = ? WHERE id = ?`)
-        .bind(segmentUpdate, id).run();
+      ...(segmentUpdate !== undefined ? { segment_conditions: segmentUpdate } : {}),
+    }, { editableOnly: true });
+    // 上の status チェックの後に cron / 即時送信が claim した場合は何も書かない。
+    if (!updated) {
+      return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
     }
 
     // 過去 send の insight 行を削除する。createBroadcastInsight は idempotent で
@@ -563,8 +559,7 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       `DELETE FROM broadcast_insights WHERE broadcast_id = ?`,
     ).bind(id).run();
 
-    const fresh = segmentUpdate !== undefined ? await getBroadcastById(c.env.DB, id) : updated;
-    return c.json({ success: true, data: fresh ? serializeBroadcast(fresh) : null });
+    return c.json({ success: true, data: serializeBroadcast(updated) });
   } catch (err) {
     console.error('PUT /api/broadcasts/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
@@ -876,19 +871,22 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     // 即時送信パスには recoverStalledBroadcasts がない)
 
     // atomic lock — 'draft' と 'scheduled' を分けて単一 UPDATE で claim する。
+    // batch_lock_at = NULL: 以前の予約 claim の時刻が残っていると、進行中の即時送信を
+    // recoverStalledBroadcasts が「固着した予約配信」と誤認して scheduled に戻し得る (#371)。
     // 各 UPDATE は単一 write statement なので read-then-write transaction の
     // SQLITE_BUSY_SNAPSHOT を引き起こさず、claim 成功時の status も WHERE 句から
     // 一意に確定する (rollback 時の status 復元に使用)。
     let claimedStatus: 'draft' | 'scheduled' | null = null;
+    const scheduledClaimMarker = existing.batch_lock_at ?? null;
     const draftClaim = await c.env.DB.prepare(
-      `UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'draft'`
+      `UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = ? AND status = 'draft'`
     ).bind(id).run();
     if (draftClaim.meta.changes) {
       claimedStatus = 'draft';
     } else {
       const schedClaim = await c.env.DB.prepare(
-        `UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'scheduled'`
-      ).bind(id).run();
+        `UPDATE broadcasts SET status = 'sending', batch_lock_at = NULL WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS ?`
+      ).bind(id, scheduledClaimMarker).run();
       if (schedClaim.meta.changes) {
         claimedStatus = 'scheduled';
       }
@@ -905,8 +903,8 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     } catch (err) {
       if (err instanceof BroadcastDeliveryError) throw err;
       await c.env.DB.prepare(
-        `UPDATE broadcasts SET status = ? WHERE id = ? AND status = 'sending'`
-      ).bind(claimedStatus, id).run();
+        `UPDATE broadcasts SET status = ?, batch_lock_at = ? WHERE id = ? AND status = 'sending'`
+      ).bind(claimedStatus, claimedStatus === 'scheduled' ? scheduledClaimMarker : null, id).run();
       throw err;
     }
 
