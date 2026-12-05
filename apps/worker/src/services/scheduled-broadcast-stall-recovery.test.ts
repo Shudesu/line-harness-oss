@@ -213,6 +213,19 @@ describe('scheduled inline broadcast terminated mid-send (#371)', () => {
     expect(s.multicast).not.toHaveBeenCalled();
   });
 
+  it('keeps the retry deadline across repeated saves of a compact timezone offset', async () => {
+    const s = await requeue();
+    const marker = s.state().batch_lock_at;
+    const stored = scheduledAt(s);
+    const compact = jstSpelling(stored).replace('+09:00', '+0900');
+
+    for (let save = 0; save < 2; save++) {
+      expect((await edit(s, { scheduledAt: compact })).status).toBe(200);
+      expect(s.state()).toMatchObject({ status: 'scheduled', batch_lock_at: marker });
+      expect(scheduledAt(s)).toBe(stored);
+    }
+  });
+
   for (const [name, body] of [
     ['rescheduled', { scheduledAt: new Date(Date.now() + 60 * 60_000).toISOString() }],
     ['returned to draft', { scheduledAt: null }],

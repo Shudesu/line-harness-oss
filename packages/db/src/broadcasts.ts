@@ -155,6 +155,12 @@ export async function updateBroadcast(
   const fields: string[] = [];
   const values: unknown[] = [];
 
+  // True while an operator edit leaves a requeued reservation at the same
+  // instant (the claim stored it as UTC ISO). Binds that instant once.
+  const sameRetry = "status = 'scheduled' AND batch_lock_at IS NOT NULL AND julianday(scheduled_at) = julianday(?)";
+  const requestedMs = Date.parse(updates.scheduled_at ?? '');
+  const requestedInstant = Number.isFinite(requestedMs) ? new Date(requestedMs).toISOString() : null;
+
   if (updates.title !== undefined) {
     fields.push('title = ?');
     values.push(updates.title);
@@ -180,8 +186,15 @@ export async function updateBroadcast(
     values.push(updates.status);
   }
   if (updates.scheduled_at !== undefined) {
-    fields.push('scheduled_at = ?');
-    values.push(updates.scheduled_at);
+    if (options.editableOnly) {
+      // Keep the stored spelling of an unchanged retry: SQLite cannot parse
+      // every spelling JS accepts (e.g. +0900) on the next comparison.
+      fields.push(`scheduled_at = CASE WHEN ${sameRetry} THEN scheduled_at ELSE ? END`);
+      values.push(requestedInstant, updates.scheduled_at);
+    } else {
+      fields.push('scheduled_at = ?');
+      values.push(updates.scheduled_at);
+    }
   }
   if (updates.track_links !== undefined) {
     fields.push('track_links = ?');
@@ -213,12 +226,8 @@ export async function updateBroadcast(
     } else if (updates.scheduled_at === undefined) {
       fields.push("batch_lock_at = CASE WHEN status = 'scheduled' THEN batch_lock_at END");
     } else {
-      // Compare instants: the claim stored scheduled_at as UTC ISO.
-      const requested = new Date(updates.scheduled_at);
-      fields.push(
-        "batch_lock_at = CASE WHEN status = 'scheduled' AND julianday(scheduled_at) = julianday(?) THEN batch_lock_at END",
-      );
-      values.push(Number.isFinite(requested.getTime()) ? requested.toISOString() : null);
+      fields.push(`batch_lock_at = CASE WHEN ${sameRetry} THEN batch_lock_at END`);
+      values.push(requestedInstant);
     }
   }
 
