@@ -353,7 +353,7 @@ broadcasts.post('/api/broadcasts', async (c) => {
       );
     }
 
-    const contentError = validateMessageContent(body.messageType, body.messageContent);
+    const contentError = validateMessageContent(body.messageType, body.messageContent, { allowImagemap: true, altText: body.altText });
     if (contentError) return c.json({ success: false, error: contentError }, 400);
     const variableError = unsupportedVariablesError(body.messageContent);
     if (variableError) {
@@ -501,7 +501,10 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
     }
 
     if (body.messageContent !== undefined || body.messageType !== undefined) {
-      const contentError = validateMessageContent(body.messageType ?? existing.message_type, body.messageContent ?? existing.message_content);
+      const contentError = validateMessageContent(body.messageType ?? existing.message_type, body.messageContent ?? existing.message_content, {
+        allowImagemap: true,
+        altText: (existing as { alt_text?: string | null }).alt_text,
+      });
       if (contentError) return c.json({ success: false, error: contentError }, 400);
     }
     if (body.messageContent !== undefined) {

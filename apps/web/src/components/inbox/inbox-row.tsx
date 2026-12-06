@@ -1,5 +1,6 @@
 'use client'
 
+import { imagePreviewUrl } from '@line-crm/shared'
 import Link from 'next/link'
 import MessageImage from '../shared/message-image'
 import { Badge } from '@cloudflare/kumo/components/badge'
@@ -51,7 +52,7 @@ function ImageThumb({ raw }: { raw: string }) {
       previewImageUrl?: string
       originalContentUrl?: string
     }
-    src = parsed.previewImageUrl || parsed.originalContentUrl
+    src = imagePreviewUrl(parsed)
   } catch {
     // ignore
   }
