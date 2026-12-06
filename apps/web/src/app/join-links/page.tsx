@@ -305,6 +305,10 @@ function JoinLinksPageBody({ accountId, accountName, intern }: { accountId: stri
   const [saving, setSaving] = useState(false)
   const [qrFor, setQrFor] = useState<string | null>(null)
   const [reordering, setReordering] = useState(false)
+  // 名前をその場で書き換えている経路リンク
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editName, setEditName] = useState('')
+  const [renaming, setRenaming] = useState(false)
   // 軌道だけ「LPリンク」タブを出す（インターンには LP がない）
   const [tab, setTab] = useState<'routes' | 'lp'>('routes')
 
@@ -447,14 +451,26 @@ function JoinLinksPageBody({ accountId, accountName, intern }: { accountId: stri
     }
   }
 
+  const startRename = (link: JoinLink) => {
+    setEditingId(link.id)
+    setEditName(link.name)
+  }
+
   const rename = async (link: JoinLink) => {
-    const value = window.prompt('リンクの名前', link.name)
-    if (value === null || !value.trim() || value.trim() === link.name) return
+    const value = editName.trim()
+    if (!value || value === link.name) {
+      setEditingId(null)
+      return
+    }
+    setRenaming(true)
     try {
-      await fetchApi('/api/intern/join-links/' + link.id + query, { method: 'PATCH', body: JSON.stringify({ name: value.trim() }) })
+      await fetchApi('/api/intern/join-links/' + link.id + query, { method: 'PATCH', body: JSON.stringify({ name: value }) })
+      setEditingId(null)
       await load()
     } catch {
       setError('名前を変えられませんでした')
+    } finally {
+      setRenaming(false)
     }
   }
 
@@ -675,10 +691,52 @@ function JoinLinksPageBody({ accountId, accountName, intern }: { accountId: stri
                       return (
                         <tr key={link.id} className={`border-b border-gray-100 align-top ${link.isActive ? '' : 'opacity-50'}`}>
                           <td className="py-3 pr-4">
-                            <button type="button" onClick={() => rename(link)} className="text-left font-medium text-gray-900 hover:underline">
-                              {link.name}
-                            </button>
-                            {!link.isActive && <span className="ml-2 text-xs text-gray-500">止めています</span>}
+                            {editingId === link.id ? (
+                              <form
+                                className="flex items-center gap-1.5"
+                                onSubmit={(e) => {
+                                  e.preventDefault()
+                                  rename(link)
+                                }}
+                              >
+                                <input
+                                  autoFocus
+                                  value={editName}
+                                  onChange={(e) => setEditName(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Escape') setEditingId(null)
+                                  }}
+                                  maxLength={60}
+                                  className="w-56 rounded-md border border-gray-300 px-2 py-1 text-sm focus:border-gray-500 focus:outline-none"
+                                />
+                                <button
+                                  type="submit"
+                                  disabled={renaming || !editName.trim()}
+                                  className="shrink-0 rounded-md bg-gray-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-gray-700 disabled:opacity-50"
+                                >
+                                  {renaming ? '保存中…' : '保存'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingId(null)}
+                                  className="shrink-0 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                                >
+                                  やめる
+                                </button>
+                              </form>
+                            ) : (
+                              <div className="flex items-center gap-2">
+                                <span className="font-medium text-gray-900">{link.name}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => startRename(link)}
+                                  className="shrink-0 rounded border border-gray-200 bg-white px-1.5 py-0.5 text-xs text-gray-500 hover:bg-gray-50 hover:text-gray-700"
+                                >
+                                  名前を変更
+                                </button>
+                                {!link.isActive && <span className="text-xs text-gray-500">止めています</span>}
+                              </div>
+                            )}
                             <div className="mt-1" title="付け替えると、これから友だちになる人から新しいタグが付きます">
                               <TagSelect
                                 value={link.tagId ?? ''}
