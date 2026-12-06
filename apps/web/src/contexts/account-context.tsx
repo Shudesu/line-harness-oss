@@ -86,8 +86,9 @@ export function AccountProvider({ children }: { children: ReactNode }) {
         setConfirmedEmpty(res.success)
       }
     } catch {
-      // Failed to load accounts
+      // Failed to load accounts: a stale "confirmed empty" must not survive a failed refresh
       setLoaded(false)
+      setConfirmedEmpty(false)
     } finally {
       setLoading(false)
     }

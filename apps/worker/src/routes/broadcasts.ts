@@ -13,7 +13,7 @@ import {
 } from '@line-crm/db';
 import type { Broadcast as DbBroadcast, BroadcastMessageType, BroadcastTargetType } from '@line-crm/db';
 import { LineClient } from '@line-crm/line-sdk';
-import { processBroadcastSend, buildMessage, processQueuedBroadcasts } from '../services/broadcast.js';
+import { processBroadcastSend, buildMessage, processQueuedBroadcasts, prepareSegmentQueue, SegmentQueueError } from '../services/broadcast.js';
 import { BroadcastSenderError, resolveBroadcastSender, resolveSingleBroadcastClient } from '../services/broadcast-sender.js';
 import { LinePlanQuotaError } from '../services/quota-alert.js';
 import {
@@ -492,11 +492,13 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       } catch (e) {
         return c.json({ success: false, error: `Invalid segment conditions: ${(e as Error).message}` }, 400);
       }
-      if (parsed && effectiveTarget !== 'all' && effectiveTarget !== 'tag') {
-        return c.json({ success: false, error: 'Segment conditions are only supported for all / tag targets' }, 400);
+      if (parsed && effectiveTarget !== 'all' && effectiveTarget !== 'tag' && effectiveTarget !== 'segment') {
+        return c.json({ success: false, error: 'Segment conditions are only supported for all / tag / segment targets' }, 400);
       }
       segmentUpdate = parsed ? JSON.stringify(parsed) : null;
-    } else if (effectiveTarget !== 'all' && effectiveTarget !== 'tag') {
+    } else if (effectiveTarget !== 'all' && effectiveTarget !== 'tag'
+      // An explicit segment target keeps its audience across ordinary edits.
+      && !(effectiveTarget === 'segment' && existing.target_type === 'segment')) {
       // Switching to a target that cannot carry conditions clears them.
       segmentUpdate = null;
     }
@@ -624,6 +626,46 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     // queue, delivering only to the matching audience. Checked before every
     // other branch so no path can fall back to the unfiltered target.
     const segmentAudience = savedSegmentAudience(existing);
+    // Queue-and-respond shared by the two segment branches below.
+    const kickSegmentQueue = (totalCount: number) => {
+      try {
+        const ctx = c.executionCtx as ExecutionContext;
+        const defaultClient = new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN);
+        ctx.waitUntil(
+          processQueuedBroadcasts(c.env.DB, defaultClient, c.env.WORKER_URL, c.env).catch((err) => {
+            console.error('[segment-broadcast] background queue processing failed:', err);
+          }),
+        );
+      } catch (kickErr) {
+        console.warn('[segment-broadcast] waitUntil unavailable, falling back to cron:', kickErr);
+      }
+      return c.json({
+        success: true,
+        data: { id, status: 'sending', totalCount },
+        queued: true,
+        message: 'Segment broadcast queued for background processing',
+      }, 202);
+    };
+    // An explicit segment target (e.g. a scheduled segment sent early) must
+    // never reach the personalized branch below, which would replace its
+    // conditions with "every follower".
+    if (existing.target_type === 'segment') {
+      let total: number;
+      try {
+        ({ total } = await prepareSegmentQueue(c.env.DB, existing));
+      } catch (err) {
+        if (!(err instanceof SegmentQueueError)) throw err;
+        return c.json({ success: false, error: err.message }, 400);
+      }
+      if (quota.monthlyMessages.max > 0 && wouldExceedMonthlyQuota(quota, total)) {
+        return c.json({ success: false, error: 'quota_exceeded', quota }, 403);
+      }
+      const claimed = await claimBroadcastStart(c.env.DB, existing, { totalCount: total });
+      if (!claimed) {
+        return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
+      }
+      return kickSegmentQueue(total);
+    }
     if (segmentAudience) {
       const { total, missingName } = await countSegmentAudience(c.env.DB, existing, segmentAudience);
       if (hasRecipientVariables(existing.message_content) && missingName > 0) {
@@ -641,23 +683,7 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
       if (!claimed) {
         return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
       }
-      try {
-        const ctx = c.executionCtx as ExecutionContext;
-        const defaultClient = new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN);
-        ctx.waitUntil(
-          processQueuedBroadcasts(c.env.DB, defaultClient, c.env.WORKER_URL, c.env).catch((err) => {
-            console.error('[segment-broadcast] background queue processing failed:', err);
-          }),
-        );
-      } catch (kickErr) {
-        console.warn('[segment-broadcast] waitUntil unavailable, falling back to cron:', kickErr);
-      }
-      return c.json({
-        success: true,
-        data: { id, status: 'sending', totalCount: total },
-        queued: true,
-        message: 'Segment broadcast queued for background processing',
-      }, 202);
+      return kickSegmentQueue(total);
     }
 
     // Also refuse when the projected total would cross the monthly limit, so

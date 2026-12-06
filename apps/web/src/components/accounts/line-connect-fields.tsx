@@ -15,6 +15,7 @@ import {
   type FieldCheck,
   type VerifyReason,
 } from '@/lib/line-credentials'
+import { withBasePath } from '@/lib/base-path'
 
 // 公式LINE の接続3点（チャネルID / secret / access token）を、
 // 「入力欄の真横に取得場所の説明」「貼った瞬間に検証」「接続を確認」で入力させる。
@@ -91,7 +92,7 @@ function FieldHelp({ guide, media }: { guide: FieldGuide; media?: GuideMedia }) 
       <p className="mb-1 leading-5">{guide.where}</p>
       <p className="mb-2 leading-5">{guide.tip}</p>
       <img
-        src={media?.imageUrl ?? guide.image}
+        src={media?.imageUrl ?? withBasePath(guide.image)}
         alt={`「${guide.title}」の場所の画面図（番号${guide.mark}の赤枠）`}
         data-media-slot={`image:${guide.field}`}
         className="w-full rounded border border-kumo-line"

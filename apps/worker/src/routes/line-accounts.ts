@@ -455,7 +455,12 @@ lineAccounts.put('/api/line-accounts/:id/webhook-endpoint', requireRole('owner')
       return c.json({ success: false, requiresConfirm: true, error: outcome.error, data: { expectedUrl } }, 409);
     }
     if (!outcome.ok) {
-      return c.json({ success: false, error: outcome.error ?? 'Webhook endpoint update failed' }, 502);
+      // A probe exists only after LINE accepted the new URL: say so, instead of
+      // reporting a failed write.
+      const error = outcome.probe
+        ? `Webhook URL は書き換えましたが、受信テストは成功していません。${outcome.probe.warning ?? 'LINE Developers で「Webhookの利用」がオンか確認し、「検証」を押してください。'}`
+        : outcome.error ?? 'Webhook endpoint update failed';
+      return c.json({ success: false, error }, 502);
     }
     return c.json({ success: true, data: outcome.probe });
   } catch (err) {
