@@ -194,6 +194,10 @@ broadcasts.get('/api/broadcasts/:id/preview-count', async (c) => {
     const segmentAudience = savedSegmentAudience(broadcast);
     if (segmentAudience) {
       count = (await countSegmentAudience(c.env.DB, broadcast, segmentAudience)).total;
+    } else if (broadcast.target_type === 'segment') {
+      // Same parsing and account scope as /send; without conditions /send refuses, so 0.
+      const conditions = parseSavedSegmentConditions(raw.segment_conditions);
+      if (conditions) count = (await countSegmentAudience(c.env.DB, broadcast, conditions)).total;
     } else if (broadcast.target_type === 'multi-account-dedup') {
       const accountIds = parseJsonArray(raw.account_ids) ?? [];
       const dedupPriority = parseJsonArray(raw.dedup_priority) ?? [];

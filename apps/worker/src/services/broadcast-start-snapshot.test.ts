@@ -90,7 +90,9 @@ function setup(lane: Lane, edit?: string) {
   const sendWith = (env: Record<string, string>) => app.request('/api/broadcasts/campaign/send', {
     method: 'POST',
   }, { DB: db, LINE_CHANNEL_ACCESS_TOKEN: 'synthetic-default', ...env });
-  return { db, row, run, send, multicast, fail, editRequest, sendWith, sqlite, edited: () => edited };
+  const previewCount = async () => (await (await app.request('/api/broadcasts/campaign/preview-count', {}, { DB: db }))
+    .json() as { data: { count: number } }).data.count;
+  return { db, row, run, send, multicast, fail, editRequest, sendWith, previewCount, sqlite, edited: () => edited };
 }
 
 describe('broadcast start uses the validated editable snapshot', () => {
@@ -162,6 +164,15 @@ describe('broadcast start uses the validated editable snapshot', () => {
     expect(response?.status).toBe(202);
     expect(s.row()).toMatchObject({ status: 'sending', batch_offset: 0, total_count: 1, segment_conditions: conditions });
     expect(s.send).not.toHaveBeenCalled();
+  });
+
+  it('previews the same audience that /send queues for an explicit segment', async () => {
+    const s = setup('immediate');
+    segmentRow(s);
+    s.sqlite.exec("INSERT INTO friends(id,line_user_id,display_name,line_account_id) VALUES('x','line-x','X','a')");
+    expect(await s.previewCount()).toBe(1);
+    expect((await s.run())?.status).toBe(202);
+    expect(s.row().total_count).toBe(1);
   });
 
   it('/send refuses a segment without conditions and leaves the draft', async () => {
