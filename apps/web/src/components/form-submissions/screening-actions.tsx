@@ -8,10 +8,6 @@ import { fetchApi, api } from '@/lib/api'
 // 入会審査フォーム（一次審査の応募フォーム）。二次審査タブと同じもの
 export const APPLY_FORM_ID = '1908512a-d899-44ca-a250-782de16bf49c'
 
-// 2026-12-03 kidou 決定：審査はフォームのみ（二次審査の面談は廃止）。
-// ただしこの日時より前に応募した9人は、今までどおり 1次通過 → 面談 → 合否 で進める
-const FORM_ONLY_SINCE = Date.parse('2026-12-02T00:00:00+09:00')
-
 const TAG_NAMES = {
   passed1: '軌_1次通過',
   booked: '軌_面談予約済み',
@@ -68,15 +64,13 @@ interface CellProps {
   friendId: string
   name: string
   isHighSchool: boolean
-  /** 応募日時。FORM_ONLY_SINCE 以降なら面談なし（合格／不合格だけ出す） */
-  submittedAt: string
   tagIdOf: Partial<Record<TagKey, string>>
   tags: Record<string, string> | undefined
   onDone: () => void
 }
 
 /** 一覧の「審査」の欄。今の段階と、次に押せるボタンを出す */
-export function ScreeningCell({ friendId, name, isHighSchool, submittedAt, tagIdOf, tags, onDone }: CellProps) {
+export function ScreeningCell({ friendId, name, isHighSchool, tagIdOf, tags, onDone }: CellProps) {
   const [busy, setBusy] = useState(false)
   const has = (k: TagKey) => !!(tagIdOf[k] && tags?.[tagIdOf[k]!])
 
@@ -137,10 +131,7 @@ export function ScreeningCell({ friendId, name, isHighSchool, submittedAt, tagId
   else if (has('passed')) status = badge('合格・支払い待ち', 'green')
   else if (has('booked')) { status = badge('面談予約済み', 'amber'); buttons = ['passed', 'failed'] }
   else if (has('passed1')) { status = badge('面談予約待ち', 'amber'); buttons = ['passed', 'failed'] }
-  else {
-    const formOnly = !(Date.parse(submittedAt) < FORM_ONLY_SINCE)
-    buttons = formOnly ? ['passed', 'failed'] : ['passed1', 'failed']
-  }
+  else buttons = ['passed1', 'failed']
 
   return (
     <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
