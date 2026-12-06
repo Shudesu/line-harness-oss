@@ -144,12 +144,13 @@ export type UpdateBroadcastInput = Partial<
     | 'scheduled_at'
     | 'track_links'
   >
->;
+> & { segment_conditions?: string | null };
 
 export async function updateBroadcast(
   db: D1Database,
   id: string,
   updates: UpdateBroadcastInput,
+  options: { editableOnly?: boolean } = {},
 ): Promise<Broadcast | null> {
   const fields: string[] = [];
   const values: unknown[] = [];
@@ -187,12 +188,34 @@ export async function updateBroadcast(
     values.push(updates.track_links ? 1 : 0);
   }
 
+  if (updates.segment_conditions !== undefined) {
+    fields.push('segment_conditions = ?');
+    values.push(updates.segment_conditions);
+  }
+  // editableOnly: an operator edit also clears the previous attempt's delivery
+  // state. It must be one statement that only matches a still editable row: the
+  // cron may claim a reservation at any time, and clearing batch_lock_at of that
+  // claim would hide it from the stall recovery (#371).
+  if (options.editableOnly) {
+    fields.push(
+      'dedup_progress = NULL',
+      'batch_lock_at = NULL',
+      'success_count = 0',
+      'failed_account_ids = NULL',
+      'sent_at = NULL',
+      'aggregation_unit = NULL',
+      'line_request_id = NULL',
+    );
+  }
+
   if (fields.length > 0) {
     values.push(id);
-    await db
-      .prepare(`UPDATE broadcasts SET ${fields.join(', ')} WHERE id = ?`)
+    const guard = options.editableOnly ? " AND status IN ('draft', 'scheduled')" : '';
+    const result = await db
+      .prepare(`UPDATE broadcasts SET ${fields.join(', ')} WHERE id = ?${guard}`)
       .bind(...values)
       .run();
+    if (options.editableOnly && !result.meta.changes) return null;
   }
 
   return getBroadcastById(db, id);
@@ -365,6 +388,60 @@ export async function getQueuedBroadcasts(db: D1Database): Promise<Broadcast[]> 
   return result.results;
 }
 
+// 中断した予約配信 (tag / all) を自動再送する期限: scheduled_at から 2 時間。
+export const INLINE_REQUEUE_WINDOW_MS = 2 * 60 * 60 * 1000;
+const INLINE_REQUEUE_WINDOW_DAYS = INLINE_REQUEUE_WINDOW_MS / 86_400_000;
+const INLINE_REQUEUE_EXPIRED_ERROR =
+  '送信処理が途中で中断され、予約時刻から2時間以上経過したため下書きに戻しました。内容を確認して送信してください。';
+const INLINE_REQUEUE_EXPIRY_BATCH = 100;
+
+/** Return overdue retries selected by the scheduler to draft, in one bounded write. */
+export async function expireRequeuedBroadcasts(
+  db: D1Database,
+  overdue: Broadcast[],
+): Promise<void> {
+  const candidates = overdue.slice(0, INLINE_REQUEUE_EXPIRY_BATCH).map((broadcast) => ({
+    id: broadcast.id,
+    scheduledAt: broadcast.scheduled_at,
+    marker: broadcast.batch_lock_at,
+  }));
+  if (candidates.length === 0) return;
+  await db
+    .prepare(
+      `UPDATE broadcasts SET status = 'draft', batch_lock_at = NULL, last_error = ?
+       WHERE id IN (
+         SELECT b.id FROM json_each(?) AS candidate
+         CROSS JOIN broadcasts AS b ON b.id = json_extract(candidate.value, '$.id')
+         WHERE b.status = 'scheduled'
+         AND b.scheduled_at = json_extract(candidate.value, '$.scheduledAt')
+         AND b.batch_lock_at = json_extract(candidate.value, '$.marker')
+       )`,
+    )
+    .bind(INLINE_REQUEUE_EXPIRED_ERROR, JSON.stringify(candidates))
+    .run();
+}
+
+/** Claim the inspected reservation and store its time in SQLite-compatible ISO format. */
+export async function claimScheduledBroadcast(
+  db: D1Database,
+  broadcast: Broadcast,
+  claimAt: string,
+): Promise<boolean> {
+  const priorClaim = broadcast.batch_lock_at ?? null;
+  const scheduledTime = new Date(broadcast.scheduled_at ?? '');
+  if (!Number.isFinite(scheduledTime.getTime())) return false;
+  const normalizedSchedule = scheduledTime.toISOString();
+  const result = await db
+    .prepare(
+      `UPDATE broadcasts SET status = 'sending', batch_lock_at = ?, scheduled_at = ?
+       WHERE id = ? AND status = 'scheduled' AND batch_lock_at IS ? AND scheduled_at = ?
+       AND (? IS NULL OR julianday('now') - julianday(?) < ${INLINE_REQUEUE_WINDOW_DAYS})`,
+    )
+    .bind(claimAt, normalizedSchedule, broadcast.id, priorClaim, broadcast.scheduled_at, priorClaim, normalizedSchedule)
+    .run();
+  return Boolean(result.meta.changes);
+}
+
 /**
  * ロック解除: batch_offset=-1 のまま停滞したブロードキャストを復旧する。
  *
@@ -440,6 +517,63 @@ export async function recoverStalledBroadcasts(db: D1Database): Promise<void> {
        AND batch_lock_at IS NOT NULL
        AND julianday('now', '+9 hours') - julianday(batch_lock_at) > ${STALL_LOCK_REVOKE_DAYS_RESUMABLE}`,
     )
+    .run();
+
+  // 4) Inline scheduled sends (target_type 'tag' / 'all') that were claimed by
+  //    processScheduledBroadcasts (scheduled → sending, batch_lock_at = claim
+  //    time) but whose invocation was terminated before the first LINE request.
+  //    No catch runs in that case, so the row stays 'sending' forever with
+  //    batch_offset = 0 and neither segment_conditions nor account_ids — none of
+  //    the queue recoveries above match it (#371).
+  //    processBroadcastSend clears batch_lock_at right before the first LINE
+  //    request, so a row whose LINE outcome is unknown never matches (nor does
+  //    an immediate send, which clears it when it claims). The success_count /
+  //    line_request_id / messages_log checks are a second line of defence. The
+  //    claim must be older than the no-progress threshold (30 min), well beyond
+  //    the longest possible cron invocation, so a live send is never revoked.
+  //    Retries are bounded: a row is requeued only within 2 hours of
+  //    scheduled_at, i.e. at most 3 times for a send that keeps being killed;
+  //    afterwards it goes back to 'draft' with a note for the operator. A
+  //    requeued row keeps batch_lock_at so that the same deadline is enforced
+  //    when it is claimed again (claimScheduledBroadcast).
+  //    Cost: one UPDATE per recovery invocation (1,440 minute ticks plus 4
+  //    six-hour ticks per day per deployment). It examines only
+  //    'sending' rows (idx_broadcasts_status), not the broadcast history, and
+  //    writes only stalled rows (at most 4 writes per broadcast: 3 requeues and
+  //    the return to draft). The messages_log lookup uses
+  //    idx_messages_log_broadcast_id and runs only for matching rows. A
+  //    scheduled inline send adds one primary-key UPDATE before the request.
+  //    When overdue retries are observed, one additional UPDATE per scheduled
+  //    send invocation looks up at most 100 overdue candidates by primary key.
+  //    Claim remains one UPDATE per send.
+  //    Reads grow linearly with the rows currently in 'sending' (including ones
+  //    that can never match, such as unknown-outcome sends left for the
+  //    operator): about N examined index entries per invocation, 1,444 x N per
+  //    day per deployment. Writes do not grow with N. A narrower (partial)
+  //    index would need a migration. D1 billed rows_read / rows_written and
+  //    Workers CPU are not measured.
+  //    Checked by test/broadcast-recovery-cost.test.ts.
+  const stillFresh = `julianday('now') - julianday(scheduled_at) < ${INLINE_REQUEUE_WINDOW_DAYS}`;
+  await db
+    .prepare(
+      `UPDATE broadcasts SET
+              status = CASE WHEN ${stillFresh} THEN 'scheduled' ELSE 'draft' END,
+              last_error = CASE WHEN ${stillFresh}
+                THEN '送信処理が途中で中断されたため、予約配信を再送待ちに戻しました'
+                ELSE ?
+              END,
+              batch_lock_at = CASE WHEN ${stillFresh} THEN batch_lock_at ELSE NULL END
+       WHERE status = 'sending' AND batch_offset = 0
+       AND target_type IN ('tag', 'all')
+       AND segment_conditions IS NULL AND account_ids IS NULL
+       AND scheduled_at IS NOT NULL
+       AND sent_at IS NULL AND success_count = 0
+       AND line_request_id IS NULL AND aggregation_unit IS NULL
+       AND batch_lock_at IS NOT NULL
+       AND julianday('now', '+9 hours') - julianday(batch_lock_at) > ${STALL_LOCK_REVOKE_DAYS_NO_PROGRESS}
+       AND NOT EXISTS (SELECT 1 FROM messages_log ml WHERE ml.broadcast_id = broadcasts.id)`,
+    )
+    .bind(INLINE_REQUEUE_EXPIRED_ERROR)
     .run();
 }
 

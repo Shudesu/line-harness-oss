@@ -84,8 +84,11 @@ describe('POST /api/broadcasts idempotency', () => {
     }));
   });
 
-  test('returns the original row without creating a duplicate on replay', async () => {
-    dbMocks.getBroadcastById.mockResolvedValueOnce(row);
+  test.each([
+    row,
+    { ...row, status: 'sending', scheduled_at: '2026-08-12T00:00:00.000Z' },
+  ])('returns the existing row without creating a duplicate when replayed in $status', async (existing) => {
+    dbMocks.getBroadcastById.mockResolvedValueOnce(existing);
 
     const response = await setupApp().request('/api/broadcasts', {
       method: 'POST',
@@ -97,6 +100,33 @@ describe('POST /api/broadcasts idempotency', () => {
     expect(response.headers.get('Idempotency-Replayed')).toBe('true');
     expect(dbMocks.createBroadcast).not.toHaveBeenCalled();
     expect((await response.json() as { data: { id: string } }).data.id).toBe(KEY);
+  });
+
+  test('replays after the scheduler rewrote scheduled_at as UTC', async () => {
+    dbMocks.getBroadcastById.mockResolvedValueOnce({ ...row, status: 'sent', scheduled_at: '2026-08-12T00:00:00.000Z' });
+
+    const response = await setupApp().request('/api/broadcasts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': KEY },
+      body: JSON.stringify(requestBody),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Idempotency-Replayed')).toBe('true');
+    expect(dbMocks.createBroadcast).not.toHaveBeenCalled();
+  });
+
+  test('rejects reuse of the same key for a different scheduled time', async () => {
+    dbMocks.getBroadcastById.mockResolvedValueOnce(row);
+
+    const response = await setupApp().request('/api/broadcasts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Idempotency-Key': KEY },
+      body: JSON.stringify({ ...requestBody, scheduledAt: '2026-08-12T10:00:00.000+09:00' }),
+    });
+
+    expect(response.status).toBe(409);
+    expect(dbMocks.createBroadcast).not.toHaveBeenCalled();
   });
 
   test('rejects reuse of the same key for different content', async () => {
