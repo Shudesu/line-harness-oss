@@ -67,7 +67,7 @@ function setup() {
       lineAccountId,
       'https://worker.example',
     );
-  return { ...s, env, link, follow };
+  return { ...s, env, link, follow, lineClient };
 }
 
 test('ref + tag from a referral link opened before the friend add are recorded on follow', async () => {
@@ -249,4 +249,26 @@ test('a pending click for this account wins over a first-touch ref from another 
     .toEqual({ ref_code: 'campaign-old', last_ref_code: 'campaign-a' });
   expect(s.sqlite.prepare(`SELECT tag_id FROM friend_tags WHERE friend_id = 'F-1'`).all()).toEqual([{ tag_id: 'TAG-ref' }]);
   expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking WHERE id = 'RT-b'`).get()).toEqual({ friend_id: 'F-1' });
+}, 10_000);
+
+test('the new referral still drives the follow when LIFF claims the pending click first', async () => {
+  const s = setup();
+  s.sqlite.exec(`
+    INSERT INTO line_accounts (id, channel_id, name, channel_access_token, channel_secret) VALUES ('ACC-b', 'c-b', 'b', 't', 's');
+    INSERT INTO message_templates (id, name, message_type, message_content) VALUES ('TPL-a', 'intro', 'text', 'intro-a');
+    UPDATE entry_routes SET intro_template_id = 'TPL-a' WHERE id = 'ER-1';
+    INSERT INTO friends (id, line_user_id, ref_code) VALUES ('F-1', 'U-new-user', 'campaign-old');
+    INSERT INTO ref_tracking (id, ref_code, friend_id, entry_route_id, source_url, created_at)
+      VALUES ('RT-b', 'campaign-a', NULL, 'ER-1', 'liff-pending:ACC-b:U-new-user', '${new Date().toISOString()}');
+  `);
+  // The profile lookup runs after the friend is rebound and before the webhook claims.
+  s.lineClient.getProfile.mockImplementationOnce(async () => {
+    await claimPendingRefClicks(s.db, 'U-new-user', 'ACC-b', 'F-1');
+    return { userId: 'U-new-user', displayName: 'New' };
+  });
+
+  await s.follow('ACC-b');
+
+  expect(s.lineClient.pushMessage).toHaveBeenCalledWith('U-new-user', [expect.objectContaining({ text: 'intro-a' })]);
+  expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'F-1'`).get()).toEqual({ ref_code: 'campaign-old' });
 }, 10_000);

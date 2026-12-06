@@ -396,6 +396,15 @@ async function handleEvent(
       if (pendingRef) {
         friendRefCode = pendingRef;
         console.log('[follow] pending referral applied');
+      } else if (friendRefCode) {
+        // /api/liff/link's re-check may have claimed this follow's click first.
+        // The claim moves last_ref_at past the row read at the start of this
+        // follow; without a stored ref the retry loop below picks it up instead.
+        type LastRef = { last_ref_code?: string | null; last_ref_at?: string | null };
+        const refreshed = (await getFriendById(db, friend.id)) as LastRef | null;
+        if (refreshed?.last_ref_code && refreshed.last_ref_at !== (friend as LastRef).last_ref_at) {
+          friendRefCode = refreshed.last_ref_code;
+        }
       }
     } catch (err) {
       console.error('[follow] pending referral attribution failed', err);
