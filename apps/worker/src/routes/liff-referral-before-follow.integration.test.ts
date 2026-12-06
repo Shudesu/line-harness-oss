@@ -233,3 +233,20 @@ test('a failed claim stays pending, and only one of two concurrent claims wins',
   ]);
   expect(results.filter(Boolean)).toEqual(['campaign-a']);
 });
+
+test('a pending click for this account wins over a first-touch ref from another account', async () => {
+  const s = setup();
+  s.sqlite.exec(`
+    INSERT INTO line_accounts (id, channel_id, name, channel_access_token, channel_secret) VALUES ('ACC-b', 'c-b', 'b', 't', 's');
+    INSERT INTO friends (id, line_user_id, ref_code) VALUES ('F-1', 'U-new-user', 'campaign-old');
+    INSERT INTO ref_tracking (id, ref_code, friend_id, entry_route_id, source_url, created_at)
+      VALUES ('RT-b', 'campaign-a', NULL, 'ER-1', 'liff-pending:ACC-b:U-new-user', '${new Date().toISOString()}');
+  `);
+
+  await s.follow('ACC-b');
+
+  expect(s.sqlite.prepare(`SELECT ref_code, last_ref_code FROM friends WHERE id = 'F-1'`).get())
+    .toEqual({ ref_code: 'campaign-old', last_ref_code: 'campaign-a' });
+  expect(s.sqlite.prepare(`SELECT tag_id FROM friend_tags WHERE friend_id = 'F-1'`).all()).toEqual([{ tag_id: 'TAG-ref' }]);
+  expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking WHERE id = 'RT-b'`).get()).toEqual({ friend_id: 'F-1' });
+}, 10_000);

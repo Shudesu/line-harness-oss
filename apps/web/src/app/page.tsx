@@ -9,6 +9,7 @@ import type { AccountDeliveryHealth } from '@/lib/api'
 import { getApiBase } from '@/lib/api-base'
 import CcPromptButton from '@/components/cc-prompt-button'
 import SetupChecklist from '@/components/dashboard/setup-checklist'
+import { claimConnectRedirect } from '@/lib/connect-redirect'
 import { completedEvidence, countOwnAutoReplies, countSentBroadcasts, needsAutoReplyLookup, nextSetupStep, setupSteps, SETUP_CHECKLIST_DONE_KEY, type SetupEvidence } from '@/lib/setup-checklist'
 import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
@@ -271,7 +272,7 @@ export default function DashboardPage() {
 
   // ログイン直後に LINE が未接続なら、ダッシュボードより先に接続画面へ
   useEffect(() => {
-    if (confirmedEmpty) router.replace('/accounts')
+    if (confirmedEmpty && claimConnectRedirect(() => window.sessionStorage)) router.replace('/accounts')
   }, [confirmedEmpty, router])
   const [stats, setStats] = useState<DashboardStats>({
     friendCount: null,
