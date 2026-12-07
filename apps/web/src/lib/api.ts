@@ -187,7 +187,11 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
       ...options?.headers,
     },
   })
-  if (!res.ok) throw new ApiError(res.status)
+  if (!res.ok) {
+    // The server's `error` field names the blocker; non-JSON bodies keep the status-only message.
+    const payload = await res.json().catch(() => null) as { error?: string } | null
+    throw new ApiError(res.status, payload?.error)
+  }
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
 }
