@@ -5,6 +5,7 @@ import { Collapsible } from '@cloudflare/kumo/components/collapsible'
 import { Input } from '@cloudflare/kumo/components/input'
 import { SensitiveInput } from '@cloudflare/kumo/components/sensitive-input'
 import OgEditor from '@/components/shared/og-editor'
+import { checkChannelAccessToken, checkChannelSecret, cleanPasted } from '@/lib/line-credentials'
 
 // Shared form field building blocks for the LINE account create / edit flows.
 // Kept as primitives (not a full form) so the create page (single submit) and
@@ -74,6 +75,7 @@ export function TextField({
   required,
   type = 'text',
   hint,
+  error,
 }: {
   label: string
   value: string
@@ -82,6 +84,7 @@ export function TextField({
   required?: boolean
   type?: 'text' | 'password'
   hint?: string
+  error?: string
 }) {
   return type === 'password' ? (
     <SensitiveInput
@@ -91,6 +94,7 @@ export function TextField({
       placeholder={placeholder}
       required={required}
       description={hint}
+      error={error}
     />
   ) : (
       <Input
@@ -100,6 +104,7 @@ export function TextField({
         placeholder={placeholder}
         required={required}
         description={hint}
+        error={error}
       />
   )
 }
@@ -112,6 +117,7 @@ export function AccountFormSections({
   showMessagingRequired,
   channelIdEditable = true,
   defaultOpen,
+  hideMessaging = false,
 }: {
   state: AccountFormState
   update: (partial: Partial<AccountFormState>) => void
@@ -126,10 +132,12 @@ export function AccountFormSections({
   // delete + recreate the row to change Channel ID).
   channelIdEditable?: boolean
   defaultOpen?: { messaging?: boolean; login?: boolean; liff?: boolean; ogp?: boolean }
+  // 作成画面は LineConnectFields（図解つき接続画面）が Messaging 3点を担うので隠す
+  hideMessaging?: boolean
 }) {
   return (
     <div className="space-y-3">
-      <FormSection
+      {hideMessaging ? null : <FormSection
         title="Messaging API"
         description="LINE 公式アカウント本体の送信用設定（必須）"
         defaultOpen={defaultOpen?.messaging ?? true}
@@ -155,7 +163,8 @@ export function AccountFormSections({
         <TextField
           label="Channel Access Token"
           value={state.channelAccessToken}
-          onChange={(v) => update({ channelAccessToken: v })}
+          onChange={(v) => update({ channelAccessToken: cleanPasted(v) })}
+          error={(() => { const c = checkChannelAccessToken(state.channelAccessToken); return c.level === 'error' ? c.message : undefined })()}
           required={showMessagingRequired}
           type="password"
           hint={
@@ -167,12 +176,13 @@ export function AccountFormSections({
         <TextField
           label="Channel Secret"
           value={state.channelSecret}
-          onChange={(v) => update({ channelSecret: v })}
+          onChange={(v) => update({ channelSecret: cleanPasted(v) })}
+          error={(() => { const c = checkChannelSecret(state.channelSecret); return c.level === 'error' ? c.message : undefined })()}
           required={showMessagingRequired}
           type="password"
           hint={showMessagingRequired ? undefined : '空欄なら現在の値を維持'}
         />
-      </FormSection>
+      </FormSection>}
 
       <FormSection
         title="LINE Login（任意）"
