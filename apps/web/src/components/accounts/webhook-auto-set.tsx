@@ -82,6 +82,19 @@ export default function WebhookAutoSet({
     }
   }
 
+  // 「未設定」と確認して出したボタンは、押した時点でもう一度読み、別の URL が入っていれば警告に切り替える。
+  async function confirmSet(overwrite: boolean) {
+    if (!overwrite) {
+      setState({ status: 'working' })
+      const latest = await confirmStateFor(accountId, check)
+      if (latest.status === 'confirm' && latest.overwrite) {
+        setState(latest)
+        return
+      }
+    }
+    await run(true)
+  }
+
   async function run(confirm: boolean) {
     setState({ status: 'working' })
     try {
@@ -127,7 +140,7 @@ export default function WebhookAutoSet({
       {state.status === 'fail' ? <Banner variant="error" title="自動設定を完了できませんでした" description={state.message} /> : null}
       <div className="flex gap-2">
         {state.status === 'confirm' ? (
-          <Button type="button" variant="primary" onClick={() => void run(true)}>{state.overwrite ? '上書きして設定する' : '設定する'}</Button>
+          <Button type="button" variant="primary" onClick={() => void confirmSet(state.overwrite)}>{state.overwrite ? '上書きして設定する' : '設定する'}</Button>
         ) : state.status === 'incomplete' ? (
           <Button type="button" variant="primary" onClick={() => void recheck(state.message)}>もう一度確認する</Button>
         ) : (

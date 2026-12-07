@@ -373,18 +373,22 @@ export async function claimPendingRefClicks(
     return account === (lineAccountId ?? '');
   });
   if (mine.length === 0) return null;
-  for (const row of mine) {
-    await db
-      .prepare(`UPDATE ref_tracking SET friend_id = ?, source_url = NULL WHERE id = ? AND friend_id IS NULL`)
-      .bind(friendId, row.id)
-      .run();
-  }
   const latest = mine[0].ref_code;
-  await db
-    .prepare(
-      `UPDATE friends SET ref_code = COALESCE(ref_code, ?), last_ref_code = ?, last_ref_at = ? WHERE id = ?`,
-    )
-    .bind(latest, latest, jstNow(), friendId)
-    .run();
-  return latest;
+  // One transaction: a failed friend update must leave the clicks pending.
+  // The friend update comes first so it only runs while the latest click is still unclaimed.
+  const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE friends SET ref_code = COALESCE(ref_code, ?), last_ref_code = ?, last_ref_at = ?
+         WHERE id = ? AND EXISTS (SELECT 1 FROM ref_tracking WHERE id = ? AND friend_id IS NULL)`,
+      )
+      .bind(latest, latest, jstNow(), friendId, mine[0].id),
+    ...mine.map((row) =>
+      db
+        .prepare(`UPDATE ref_tracking SET friend_id = ?, source_url = NULL WHERE id = ? AND friend_id IS NULL`)
+        .bind(friendId, row.id),
+    ),
+  ]);
+  // 0 changes: another caller claimed it first, so do not apply the route tag twice.
+  return results[1].meta.changes ? latest : null;
 }
