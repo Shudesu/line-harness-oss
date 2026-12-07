@@ -59,10 +59,10 @@ function makeAutomationDb(rows: AutomationRow[]) {
   return { db, calls };
 }
 
-function setupApp(db: D1Database) {
-  const app = new Hono<{ Bindings: { DB: D1Database } }>();
+function setupApp(db: D1Database, policy?: string) {
+  const app = new Hono<{ Bindings: { DB: D1Database; OUTBOUND_URL_POLICY?: string } }>();
   app.use('*', async (c, next) => {
-    c.env = { DB: db };
+    c.env = { DB: db, OUTBOUND_URL_POLICY: policy };
     await next();
   });
   app.route('/', automations);
@@ -157,5 +157,48 @@ describe('automation action validation errors', () => {
     });
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ success: false, error: 'action.tagId is required' });
+  });
+});
+
+describe('automation outbound destination validation', () => {
+  const actions = [{ type: 'send_webhook', params: { url: 'https://127.0.0.1/secret' } }];
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dbMocks.getAutomationById.mockResolvedValue({ ...rowBase, id: 'a1', name: 'Test', actions: JSON.stringify(actions) });
+    dbMocks.getAutomationLogs.mockResolvedValue([]);
+  });
+  test('enforce refuses unsafe create before any write', async () => {
+    const app = setupApp({} as D1Database, 'enforce');
+    const response = await app.request('/api/automations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Test', eventType: 'message_received', actions }) });
+    expect(response.status).toBe(400); expect(dbMocks.createAutomation).not.toHaveBeenCalled();
+  });
+  test('enforce also checks stored actions when reactivating a rule', async () => {
+    const app = setupApp({} as D1Database, 'enforce');
+    const response = await app.request('/api/automations/a1', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ isActive: true }) });
+    expect(response.status).toBe(400); expect(dbMocks.updateAutomation).not.toHaveBeenCalled();
+  });
+  test('warn preserves create and returns a warning without leaking the destination', async () => {
+    dbMocks.createAutomation.mockResolvedValue({ ...rowBase, id: 'a1', name: 'Test', actions: JSON.stringify(actions) });
+    const response = await setupApp({} as D1Database, 'warn').request('/api/automations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Test', eventType: 'message_received', actions }) });
+    expect(response.status).toBe(201); expect((await response.json() as { warnings: string[] }).warnings).toEqual(['non_public_address']);
+  });
+  test('enforce checks a legacy flat url and saves the canonical shape', async () => {
+    const flat = [{ type: 'send_webhook', url: 'https://127.0.0.1/secret' }];
+    const app = setupApp({} as D1Database, 'enforce');
+    const post = await app.request('/api/automations', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Test', eventType: 'message_received', actions: flat }) });
+    expect(post.status).toBe(400); expect(await post.json()).toMatchObject({ error: 'webhook_url_invalid' });
+    const put = await app.request('/api/automations/a1', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actions: flat }) });
+    expect(put.status).toBe(400); expect(await put.json()).toMatchObject({ error: 'webhook_url_invalid' });
+    expect(dbMocks.createAutomation).not.toHaveBeenCalled(); expect(dbMocks.updateAutomation).not.toHaveBeenCalled();
+  });
+  test('enforce checks a stored legacy flat url when reactivating a rule', async () => {
+    dbMocks.getAutomationById.mockResolvedValue({ ...rowBase, id: 'a1', name: 'Test', actions: JSON.stringify([{ type: 'send_webhook', url: 'https://127.0.0.1/secret' }, { type: 'add_tag' }]) });
+    const response = await setupApp({} as D1Database, 'enforce').request('/api/automations/a1', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ isActive: true }) });
+    expect(response.status).toBe(400); expect(await response.json()).toMatchObject({ error: 'webhook_url_invalid', reason: 'non_public_address' });
+    expect(dbMocks.updateAutomation).not.toHaveBeenCalled();
+  });
+  test('existing rule details remain readable', async () => {
+    const response = await setupApp({} as D1Database, 'enforce').request('/api/automations/a1');
+    expect(response.status).toBe(200);
   });
 });

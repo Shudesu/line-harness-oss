@@ -660,9 +660,14 @@ export const api = {
     // LINE Developers の Webhook URL をこの Worker の URL に自動設定する（owner のみ）。
     // 別の URL が設定済みのときは 409 になるので、confirm=true で再実行して上書きする。
     setWebhookEndpoint: (id: string, confirm = false) =>
-      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; endpoint?: string; expectedUrl?: string }>>(
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; endpoint?: string; expectedUrl?: string }>>(
         `/api/line-accounts/${id}/webhook-endpoint`,
         { method: 'PUT', body: JSON.stringify({ confirm }) },
+      ),
+    // 読み取りだけの再確認（設定は書き換えない）。
+    checkWebhookEndpoint: (id: string) =>
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; matches?: boolean | null }>>(
+        `/api/line-accounts/${id}/webhook-endpoint`,
       ),
     create: (data: {
       channelId: string;
