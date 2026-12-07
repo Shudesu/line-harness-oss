@@ -320,19 +320,17 @@ export async function deleteLineAccount(
 
   // 配信の送信元には外部キーが無い。今回消せるようになった代表アカウントで、
   // 予約中・送信中の配信が送信元を失わないように止める。
-  if (pools.results.length > 0) {
-    const pending = await db
-      .prepare(
-        `SELECT 1 AS found FROM broadcasts
+  const guardsBroadcasts = pools.results.length > 0;
+  const pendingBroadcast = `SELECT 1 AS found FROM broadcasts
           WHERE status IN ('scheduled', 'sending')
             AND (line_account_id = ?
-              OR EXISTS (SELECT 1 FROM json_each(broadcasts.account_ids) WHERE value = ?))
-          LIMIT 1`,
-      )
-      .bind(id, id)
-      .first();
-    if (pending) blockers.push('予約中・送信中の配信');
-  }
+              OR EXISTS (SELECT 1 FROM json_each(broadcasts.account_ids) WHERE value = ?))`;
+  const hasPendingBroadcast = async () =>
+    Boolean(await db.prepare(`${pendingBroadcast} LIMIT 1`).bind(id, id).first());
+  if (guardsBroadcasts && (await hasPendingBroadcast())) blockers.push('予約中・送信中の配信');
+  // 確認の後に予約が入る場合に備え、同じ条件を削除の batch 内の各文にも付ける。
+  const guard = guardsBroadcasts ? ` AND NOT EXISTS (${pendingBroadcast})` : '';
+  const guardBinds = guardsBroadcasts ? [id, id] : [];
 
   const statements: D1PreparedStatement[] = [];
   for (const pool of pools.results) {
@@ -351,9 +349,9 @@ export async function deleteLineAccount(
         db
           .prepare(
             `UPDATE traffic_pools SET active_account_id = ?, updated_at = ?
-              WHERE id = ? AND active_account_id = ?`,
+              WHERE id = ? AND active_account_id = ?${guard}`,
           )
-          .bind(next.line_account_id, jstNow(), pool.id, id),
+          .bind(next.line_account_id, jstNow(), pool.id, id, ...guardBinds),
       );
       continue;
     }
@@ -371,18 +369,22 @@ export async function deleteLineAccount(
             `DELETE FROM traffic_pools
               WHERE id = ? AND active_account_id = ?
                 AND NOT EXISTS (SELECT 1 FROM entry_routes WHERE pool_id = traffic_pools.id)
-                AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)`,
+                AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)${guard}`,
           )
-          .bind(pool.id, id, id),
+          .bind(pool.id, id, id, ...guardBinds),
       );
     }
   }
 
   if (blockers.length > 0) return { deleted: false, blockers };
 
-  statements.push(db.prepare(`DELETE FROM line_accounts WHERE id = ?`).bind(id));
+  statements.push(db.prepare(`DELETE FROM line_accounts WHERE id = ?${guard}`).bind(id, ...guardBinds));
   // batch は1つのトランザクション。削除が失敗すればプールの変更も戻る。
-  await db.batch(statements);
+  const results = await db.batch(statements);
+  // 0件は「もう無い」（成功扱い）か、確認後に入った予約で止まったかのどちらか。
+  if (guardsBroadcasts && !results[results.length - 1].meta.changes && (await hasPendingBroadcast())) {
+    return { deleted: false, blockers: ['予約中・送信中の配信'] };
+  }
   return { deleted: true };
 }
 
