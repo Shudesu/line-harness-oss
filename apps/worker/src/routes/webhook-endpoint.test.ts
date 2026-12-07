@@ -198,6 +198,29 @@ describe('PUT /api/line-accounts/:id/webhook-endpoint (B-10)', () => {
     expect(res.status).toBe(502);
   });
 
+  test.each([
+    ['「Webhookの利用」がオフ', { active: false, testSuccess: true }, 'Webhookの利用'],
+    ['受信テストが失敗', { active: true, testSuccess: false }, '疎通テスト'],
+  ])('URL は設定できて%sなら、502 ではなく 200 と次の手を返す', async (_label, state, warning) => {
+    lineClientMocks.getWebhookEndpoint.mockResolvedValue({
+      endpoint: 'https://worker.example.test/webhook',
+      active: state.active,
+    });
+    lineClientMocks.testWebhookEndpoint.mockResolvedValue({ success: state.testSuccess, message: 'NG' });
+
+    const res = await setupApp().request('/api/line-accounts/acc-1/webhook-endpoint', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    });
+    const body = (await res.json()) as { success: boolean; data: { status: string; warning: string } };
+
+    expect(res.status).toBe(200);
+    expect(body.success).toBe(true);
+    expect(body.data.status).toBe('fail');
+    expect(body.data.warning).toContain(warning);
+  });
+
   test('a custom target is judged against the Worker expected URL, not against itself', async () => {
     // Someone PUTs a foreign URL as the target. The channel now points there,
     // and the post-set probe must compare it with the Worker's own expected
@@ -227,5 +250,20 @@ describe('PUT /api/line-accounts/:id/webhook-endpoint (B-10)', () => {
         matches: false,
       }),
     );
+  });
+
+  test('a custom target stays an error even when the post-set read fails', async () => {
+    const customTarget = 'https://someone-else.example/webhook';
+    lineClientMocks.getWebhookEndpoint
+      .mockResolvedValueOnce({ endpoint: customTarget, active: true })
+      .mockRejectedValue({ status: 500 });
+
+    const res = await setupApp().request('/api/line-accounts/acc-1/webhook-endpoint', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: true, endpoint: customTarget }),
+    });
+
+    expect(res.status).toBe(502);
   });
 });
