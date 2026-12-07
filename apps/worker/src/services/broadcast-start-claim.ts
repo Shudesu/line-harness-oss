@@ -2,7 +2,7 @@ import type { Broadcast } from '@line-crm/db';
 
 // These fields determine the payload, audience, sender, and due-time checks.
 // Compare nullable columns with IS so legacy NULL values can still be claimed.
-const intentColumns = [
+export const broadcastIntentColumns = [
   'message_type', 'message_content', 'target_type', 'target_tag_id',
   'line_account_id', 'account_ids', 'dedup_priority', 'track_links',
   'alt_text', 'scheduled_at', 'segment_conditions',
@@ -29,8 +29,8 @@ export async function claimBroadcastStart(
   const result = await db.prepare(
     `UPDATE broadcasts SET ${assignments.join(', ')}
       WHERE id = ? AND status = ?
-        AND ${intentColumns.map(column => `${column} IS ?`).join(' AND ')}`,
+        AND ${broadcastIntentColumns.map(column => `${column} IS ?`).join(' AND ')}`,
   ).bind(...values, expected.id, expected.status,
-    ...intentColumns.map(column => expected[column] ?? null)).run();
+    ...broadcastIntentColumns.map(column => expected[column] ?? null)).run();
   return (result.meta.changes ?? 0) > 0;
 }
