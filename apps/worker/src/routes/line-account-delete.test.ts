@@ -167,6 +167,19 @@ describe('DELETE /api/line-accounts/:id', () => {
     expect(fixture.sqlite.prepare('SELECT pool_id AS id FROM entry_routes').get()).toEqual({ id: poolId });
   });
 
+  test('代表アカウントに紐づくシナリオがあれば、消さずに 409', async () => {
+    const { account } = await connect('1000000001');
+    fixture.sqlite
+      .prepare(`INSERT INTO scenarios (id, name, trigger_type, line_account_id) VALUES ('s1', 's', 'manual', ?)`)
+      .run(account.id);
+
+    const res = await remove(account.id);
+
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toContain('シナリオ');
+    expect(count('line_accounts')).toBe(1);
+  });
+
   test('代表アカウントを送信元にした下書きがあれば、消さずに 409', async () => {
     const { account } = await connect('1000000001');
     fixture.sqlite
