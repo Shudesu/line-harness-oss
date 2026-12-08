@@ -46,6 +46,19 @@ describe('validateSubmission', () => {
       { guideUrl: 'https://token@example.com/guide' },
     ]) expect(validateSubmission({ ...good, ...patch }).some(x => x.code === 'secret')).toBe(true)
   })
+  it('設定名に続くチャネルシークレットを検出する', () => {
+    const fake = '0123456789abcdef'.repeat(2)
+    for (const v of [`LINE_CHANNEL_SECRET=${fake}`, `Channel secret: ${fake}`, `チャネルシークレットは\n${fake}`]) {
+      expect(validateSubmission({ ...good, dataAccess: `${good.dataAccess} ${v}` }).some(x => x.code === 'secret')).toBe(true)
+    }
+    const named = validateSubmission({ ...good, dataAccess: `${good.dataAccess} LINE_CHANNEL_SECRET は Worker secret` })
+    expect(summarize(named).ok).toBe(true)
+  })
+  it('中身のないガイドURLは通さない', () => {
+    for (const guideUrl of ['https://', 'https://   ', 'http://example.com']) {
+      expect(validateSubmission({ ...good, guideUrl }).find(x => x.code === 'guideUrl')?.level).toBe('error')
+    }
+  })
   it('本体バージョン欠落を検出する', () => {
     expect(summarize(validateSubmission({ ...good, compatibility: 'sdk 0.24.0' })).ok).toBe(false)
   })
@@ -75,32 +88,36 @@ describe('checkRepository', () => {
     expect(summarize(f).ok).toBe(true)
   })
   const meta = { license: { spdx_id: 'MIT' }, default_branch: 'main' }
+  const api = 'https://api.github.com/repos/a/b'
+  const sha = 'c0ffee'
+  const at = (p: string) => `https://raw.githubusercontent.com/a/b/${sha}/${p}`
+  const onBranch = (url: string, map: Record<string, unknown>) =>
+    checkRepository(url, mk({ [api]: meta, [`${api}/commits/release/v1`]: { sha }, ...map }))
+  const levelOf = (f: Awaited<ReturnType<typeof checkRepository>>, code: string) => f.find(x => x.code === code)?.level
   it('URLで指定された版とフォルダを点検する', async () => {
     for (const url of [
       'https://github.com/a/b/tree/release/v1/plugin',
       'https://github.com/a/b/blob/release/v1/plugin/README.md',
     ]) {
-      const f = await checkRepository(url, mk({
-        'https://api.github.com/repos/a/b': meta,
-        'https://raw.githubusercontent.com/a/b/release/v1/plugin/README.md': '停止手順 DRY_RUN',
-      }))
-      expect(f.find(x => x.code === 'repo.readme.stop')?.level).toBe('ok')
+      const f = await onBranch(url, { [at('plugin/README.md')]: '停止手順 DRY_RUN' })
+      expect(levelOf(f, 'repo.readme.stop')).toBe('ok')
     }
   })
   it('ライセンスは指定の版・フォルダで判定する', async () => {
-    const api = 'https://api.github.com/repos/a/b'
-    const level = async (map: Record<string, unknown>) =>
-      (await checkRepository('https://github.com/a/b/tree/release/v1/plugin', mk({ [api]: meta, ...map })))
-        .find(x => x.code === 'repo.license')?.level
+    const url = 'https://github.com/a/b/tree/release/v1/plugin'
     // 既定ブランチに MIT があっても、指定の版に無ければエラー
-    expect(await level({ [`${api}/commits/release/v1`]: {} })).toBe('error')
-    // 同じ版の直下にあれば可
-    expect(await level({
-      [`${api}/commits/release/v1`]: {},
-      [`${api}/license?ref=release/v1`]: { license: { spdx_id: 'MIT' } },
-    })).toBe('ok')
+    expect(levelOf(await onBranch(url, {}), 'repo.license')).toBe('error')
+    // 同じコミットの直下にあれば可
+    expect(levelOf(await onBranch(url, { [`${api}/license?ref=${sha}`]: { license: { spdx_id: 'MIT' } } }), 'repo.license')).toBe('ok')
     // フォルダ自身の LICENSE があれば可
-    expect(await level({ 'https://raw.githubusercontent.com/a/b/release/v1/plugin/LICENSE': 'MIT' })).toBe('ok')
+    expect(levelOf(await onBranch(url, { [at('plugin/LICENSE')]: 'MIT' }), 'repo.license')).toBe('ok')
+  })
+  it('版が曖昧・存在しないURLはエラー', async () => {
+    const url = 'https://github.com/a/b/tree/release/v1/plugin'
+    for (const f of [
+      await onBranch(url, { [`${api}/commits/release`]: { sha: 'other' } }),
+      await checkRepository(url, mk({ [api]: meta })),
+    ]) expect(levelOf(f, 'repo.ref')).toBe('error')
   })
   it('版を読み取れないURLは既定ブランチで代用しない', async () => {
     const f = await checkRepository('https://github.com/a/b/releases/tag/v1', mk({ 'https://api.github.com/repos/a/b': meta }))

@@ -24,6 +24,8 @@ const SECRET_PATTERNS: Array<[string, RegExp]> = [
   ['長い英数字のトークン', /\b[A-Za-z0-9+/]{60,}={0,2}\b/],
   ['sk- 形式のAPIキー', /\bsk-[A-Za-z0-9_-]{16,}\b/],
   ['Bearer トークン', /Bearer\s+[A-Za-z0-9._-]{16,}/],
+  // チャネルシークレット(32桁の16進)は値だけでは判別できないので、設定名に続く値を拾う
+  ['LINE チャネルシークレット', /(channel[_ -]?secret|チャン?ネル\s*シークレット)[\s\S]{0,20}?(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])/i],
   ['認証情報入りのURL', /\bhttps?:\/\/[^\s/?#]*@/i],
   ['秘密鍵', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
 ]
@@ -38,10 +40,19 @@ export function isGithubUrl(u: string): boolean {
 }
 
 /**
- * refPath は /tree/ 以降の「ref/サブフォルダ」。ref に / を含むと境目を決められないが、
- * raw.githubusercontent.com が解決するので分けない。空ならリポジトリ直下（既定ブランチ）。
+ * refPath は /tree/ 以降の「ref/サブフォルダ」。境目は resolveRef で決める。
+ * 空ならリポジトリ直下（既定ブランチ）。
  * 別の版を点検してしまわないよう、それ以外の形のURLは null。
  */
+function isHttpsUrl(u: string): boolean {
+  try {
+    const p = new URL(u)
+    return p.protocol === 'https:' && p.hostname.includes('.')
+  } catch {
+    return false
+  }
+}
+
 export function parseGithubRepo(u: string): { owner: string; repo: string; refPath: string } | null {
   if (!isGithubUrl(u)) return null
   const [owner, repo, kind, ...rest] = new URL(u).pathname.split('/').filter(Boolean)
@@ -60,7 +71,7 @@ export function validateSubmission(s: Submission): Finding[] {
   need(s.summary.trim().length >= 40, 'summary', '解決する課題・できることを40字以上で書いてください（誰の何が楽になるか）')
   need(isGithubUrl(s.sourceUrl), 'sourceUrl', 'ソースURLは https://github.com/<owner>/<repo> 形式にしてください')
   need(/\b(MIT|Apache-2\.0|BSD-[23]-Clause|ISC|MPL-2\.0|GPL-3\.0)\b/i.test(s.license), 'license', 'ライセンス（MIT など）を明記してください')
-  need(/^https:\/\//.test(s.guideUrl), 'guideUrl', '導入・停止手順は https のURLで指定してください')
+  need(isHttpsUrl(s.guideUrl), 'guideUrl', '導入・停止手順は https のURLで指定してください')
   // バージョンは各コンポーネント名の直後に書かれたものだけを数える
   need(/(@line-harness\/sdk|\bsdk)[`*\s:：@=]*(バージョン)?[\s:：]*v?\d+\.\d+\.\d+/i.test(s.compatibility), 'compatibility.sdk', '動作確認した @line-harness/sdk のバージョンを書いてください')
   need(/(本体|L ?Harness|LineHarness)(\s*本体)?[`*\s:：@=（(]*(バージョン)?[\s:：]*v?\d+\.\d+/i.test(s.compatibility), 'compatibility.core', '動作確認した L Harness 本体のバージョンを書いてください')
@@ -87,25 +98,28 @@ function licenseFinding(license: License): Finding {
     : { level: 'error', code: 'repo.license', message: 'LICENSE ファイルが見つかりません' }
 }
 
-/** 指定の版のライセンスを点検する。フォルダに無ければ、同じ版のリポジトリ直下を見る。 */
-async function checkLicenseAt(api: string, refPath: string, raw: (p: string) => string, fetcher: Fetcher): Promise<Finding> {
-  for (const name of ['LICENSE', 'LICENSE.md', 'LICENSE.txt']) {
-    if ((await fetcher(raw(name))).ok) return { level: 'ok', code: 'repo.license', message: `指定の場所に ${name} があります` }
-  }
-  // ref に / を含む場合があるので、短い方から実在する ref を探す
+/**
+ * 「ref/フォルダ」をコミット1つとフォルダに解決する。ref に / を含めるので前方から全て試し、
+ * 当てはまる ref が複数あれば（タグ release とブランチ release/v1 など）推測せずエラーにする。
+ */
+async function resolveRef(api: string, refPath: string, fetcher: Fetcher): Promise<{ sha: string; dir: string } | Finding> {
   const parts = refPath.split('/')
+  const hits: Array<{ sha: string; dir: string }> = []
   for (let i = 1; i <= Math.min(parts.length, 5); i++) {
-    const ref = parts.slice(0, i).join('/')
-    const commit = await fetcher(`${api}/commits/${ref}`)
-    if (commit.ok) {
-      const res = await fetcher(`${api}/license?ref=${ref.replace(/&/g, '%26').replace(/\+/g, '%2B')}`)
-      return licenseFinding(res.ok ? ((await res.json()) as { license?: License }).license : null)
-    }
-    if (commit.status !== 404 && commit.status !== 422) {
-      return { level: 'error', code: 'repo.license', message: `ライセンスを確認できません（HTTP ${commit.status}）。時間をおいて再実行してください` }
+    const res = await fetcher(`${api}/commits/${parts.slice(0, i).join('/')}`)
+    if (res.ok) {
+      const { sha } = (await res.json()) as { sha: string }
+      hits.push({ sha, dir: parts.slice(i).map(p => `${p}/`).join('') })
+    } else if (res.status !== 404 && res.status !== 422) {
+      return { level: 'error', code: 'repo.ref', message: `指定の版を確認できません（HTTP ${res.status}）。時間をおいて再実行してください` }
     }
   }
-  return { level: 'error', code: 'repo.ref', message: '指定のブランチ・タグが見つかりません' }
+  if (hits.length === 1) return hits[0]
+  return {
+    level: 'error',
+    code: 'repo.ref',
+    message: hits.length ? 'ブランチ・タグ名が複数に当てはまります。コミットSHAを使ったURLにしてください' : '指定のブランチ・タグが見つかりません',
+  }
 }
 
 /** ソースリポジトリを読み取りだけで点検する。 */
@@ -116,14 +130,29 @@ export async function checkRepository(sourceUrl: string, fetcher: Fetcher): Prom
   const meta = await fetcher(`https://api.github.com/repos/${r.owner}/${r.repo}`)
   if (!meta.ok) return [{ level: 'error', code: 'repo', message: `リポジトリを取得できません（HTTP ${meta.status}）。非公開か存在しません` }]
   const m = (await meta.json()) as { license?: License; archived?: boolean; pushed_at?: string; default_branch?: string }
-  const at = r.refPath || (m.default_branch ?? 'main')
-  const raw = (p: string) => `https://raw.githubusercontent.com/${r.owner}/${r.repo}/${at}/${p}`
-  out.push(r.refPath
-    ? await checkLicenseAt(`https://api.github.com/repos/${r.owner}/${r.repo}`, r.refPath, raw, fetcher)
-    : licenseFinding(m.license))
-  if (m.archived) out.push({ level: 'error', code: 'repo.archived', message: 'アーカイブ済みです' })
-  if (m.pushed_at && Date.now() - Date.parse(m.pushed_at) > 180 * 86400_000) {
-    out.push({ level: 'warn', code: 'repo.stale', message: '180日以上更新がありません' })
+  const api = `https://api.github.com/repos/${r.owner}/${r.repo}`
+  let at = m.default_branch ?? 'main'
+  let dir = ''
+  if (r.refPath) {
+    const resolved = await resolveRef(api, r.refPath, fetcher)
+    if ('level' in resolved) return [...out, resolved]
+    at = resolved.sha
+    dir = resolved.dir
+  }
+  const raw = (p: string) => `https://raw.githubusercontent.com/${r.owner}/${r.repo}/${at}/${dir}${p}`
+  if (!r.refPath) {
+    out.push(licenseFinding(m.license))
+  } else {
+    let local: string | undefined
+    for (const name of ['LICENSE', 'LICENSE.md', 'LICENSE.txt']) {
+      if ((await fetcher(raw(name))).ok) { local = name; break }
+    }
+    if (local) {
+      out.push({ level: 'ok', code: 'repo.license', message: `指定の場所に ${local} があります` })
+    } else {
+      const res = await fetcher(`${api}/license?ref=${at}`)
+      out.push(licenseFinding(res.ok ? ((await res.json()) as { license?: License }).license : null))
+    }
   }
   const readme = await fetcher(raw('README.md'))
   if (!readme.ok) {

@@ -5,6 +5,7 @@ on:
     paths:
       - 'apps/web/**'
       - 'examples/plugins/**'
+      - 'packages/plugin-market-mcp/**'
       - 'packages/plugin-template/**'
       - 'packages/sdk/**'
       - 'packages/shared/**'
@@ -20,6 +21,7 @@ on:
     paths:
       - 'apps/web/**'
       - 'examples/plugins/**'
+      - 'packages/plugin-market-mcp/**'
       - 'packages/plugin-template/**'
       - 'packages/sdk/**'
       - 'packages/shared/**'
@@ -48,6 +50,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @line-crm/shared --filter @line-harness/update-engine build
       - run: pnpm exec vitest run scripts/create-plugin.test.ts scripts/plugin-tag-rules.test.ts
+      - run: pnpm --filter @line-harness/plugin-market-mcp typecheck
+      - run: pnpm --filter @line-harness/plugin-market-mcp test
+      - run: pnpm --filter @line-harness/plugin-market-mcp build
       - run: pnpm --filter web test
       - run: pnpm --filter web build
         env:
