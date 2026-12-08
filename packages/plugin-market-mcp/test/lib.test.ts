@@ -19,6 +19,27 @@ describe('validateSubmission', () => {
     const f = validateSubmission({ ...good, dataAccess: good.dataAccess + ' sk-abcdefghijklmnopqrstuv' })
     expect(f.some(x => x.code === 'secret')).toBe(true)
   })
+  it('本体が発行するキーを検出する', () => {
+    for (const prefix of ['lhk_', 'lhm_', 'lhs_']) {
+      const f = validateSubmission({ ...good, dataAccess: `${good.dataAccess} ${prefix}${'x'.repeat(43)}` })
+      expect(f.some(x => x.code === 'secret')).toBe(true)
+    }
+  })
+  it('SDKの版を本体の版として数えない', () => {
+    const f = validateSubmission({ ...good, compatibility: 'L Harness integration using @line-harness/sdk 0.24.0' })
+    expect(f.find(x => x.code === 'compatibility.core')?.level).toBe('error')
+  })
+  it('SDK名だけではSDKの版にならない', () => {
+    const f = validateSubmission({ ...good, compatibility: 'L Harness 本体 0.24.3 / @line-harness/sdk' })
+    expect(f.find(x => x.code === 'compatibility.sdk')?.level).toBe('error')
+  })
+  it('既存の申請の書き方は通る', () => {
+    for (const compatibility of [
+      'L Harness 本体 v0.24.3（build 492b8bd）\n@line-harness/sdk 0.24.0',
+      '- LineHarness: 0.24.x\n- @line-harness/sdk: 0.24.0 固定',
+      '- L Harness 本体 0.24.1\n- `@line-harness/sdk` 0.24.0',
+    ]) expect(summarize(validateSubmission({ ...good, compatibility })).ok).toBe(true)
+  })
   it('本体バージョン欠落を検出する', () => {
     expect(summarize(validateSubmission({ ...good, compatibility: 'sdk 0.24.0' })).ok).toBe(false)
   })
@@ -46,6 +67,31 @@ describe('checkRepository', () => {
     }))
     expect(f.find(x => x.code === 'repo.sdk.pin')?.level).toBe('warn')
     expect(summarize(f).ok).toBe(true)
+  })
+  const meta = { license: { spdx_id: 'MIT' }, default_branch: 'main' }
+  it('URLで指定された版とフォルダを点検する', async () => {
+    for (const url of [
+      'https://github.com/a/b/tree/release/v1/plugin',
+      'https://github.com/a/b/blob/release/v1/plugin/README.md',
+    ]) {
+      const f = await checkRepository(url, mk({
+        'https://api.github.com/repos/a/b': meta,
+        'https://raw.githubusercontent.com/a/b/release/v1/plugin/README.md': '停止手順 DRY_RUN',
+      }))
+      expect(f.find(x => x.code === 'repo.readme.stop')?.level).toBe('ok')
+    }
+  })
+  it('版を読み取れないURLは既定ブランチで代用しない', async () => {
+    const f = await checkRepository('https://github.com/a/b/releases/tag/v1', mk({ 'https://api.github.com/repos/a/b': meta }))
+    expect(summarize(f).ok).toBe(false)
+  })
+  it('完全な版指定だけを固定とみなす', async () => {
+    const level = async (v: string) => (await checkRepository('https://github.com/a/b', mk({
+      'https://api.github.com/repos/a/b': meta,
+      'https://raw.githubusercontent.com/a/b/main/package.json': { dependencies: { '@line-harness/sdk': v } },
+    }))).find(x => x.code === 'repo.sdk.pin')?.level
+    for (const v of ['0.24.x', '0.24.0 || 0.25.0', '0.24', '0.24.0 - 0.25.0']) expect(await level(v)).toBe('warn')
+    for (const v of ['0.24.0', '=0.24.0', '0.25.0-rc.1']) expect(await level(v)).toBe('ok')
   })
   it('存在しないリポジトリはエラー', async () => {
     expect(summarize(await checkRepository('https://github.com/a/b', mk({}))).ok).toBe(false)

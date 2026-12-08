@@ -19,6 +19,8 @@ export interface Finding {
 }
 
 const SECRET_PATTERNS: Array<[string, RegExp]> = [
+  // 本体が発行する機械キー(lhk_)・ログインリンク(lhm_)・セッション(lhs_)
+  ['L Harness のキー・トークン', /(?<![A-Za-z0-9])lh[kms]_[A-Za-z0-9_-]{20,}/],
   ['長い英数字のトークン', /\b[A-Za-z0-9+/]{60,}={0,2}\b/],
   ['sk- 形式のAPIキー', /\bsk-[A-Za-z0-9_-]{16,}\b/],
   ['Bearer トークン', /Bearer\s+[A-Za-z0-9._-]{16,}/],
@@ -34,11 +36,17 @@ export function isGithubUrl(u: string): boolean {
   }
 }
 
-export function parseGithubRepo(u: string): { owner: string; repo: string; path: string } | null {
+/**
+ * refPath は /tree/ 以降の「ref/サブフォルダ」。ref に / を含むと境目を決められないが、
+ * raw.githubusercontent.com が解決するので分けない。空ならリポジトリ直下（既定ブランチ）。
+ * 別の版を点検してしまわないよう、それ以外の形のURLは null。
+ */
+export function parseGithubRepo(u: string): { owner: string; repo: string; refPath: string } | null {
   if (!isGithubUrl(u)) return null
-  const parts = new URL(u).pathname.split('/').filter(Boolean)
-  const [owner, repo, kind, , ...rest] = parts
-  return { owner, repo: repo.replace(/\.git$/, ''), path: kind === 'tree' || kind === 'blob' ? rest.join('/') : '' }
+  const [owner, repo, kind, ...rest] = new URL(u).pathname.split('/').filter(Boolean)
+  if (kind === 'blob') rest.pop() // ファイルのURLは、そのフォルダを点検する
+  if (kind && ((kind !== 'tree' && kind !== 'blob') || rest.length === 0)) return null
+  return { owner, repo: repo.replace(/\.git$/, ''), refPath: rest.join('/') }
 }
 
 /** 申請文そのものの検証。公開Issueになるので秘密情報も検出する。 */
@@ -52,8 +60,9 @@ export function validateSubmission(s: Submission): Finding[] {
   need(isGithubUrl(s.sourceUrl), 'sourceUrl', 'ソースURLは https://github.com/<owner>/<repo> 形式にしてください')
   need(/\b(MIT|Apache-2\.0|BSD-[23]-Clause|ISC|MPL-2\.0|GPL-3\.0)\b/i.test(s.license), 'license', 'ライセンス（MIT など）を明記してください')
   need(/^https:\/\//.test(s.guideUrl), 'guideUrl', '導入・停止手順は https のURLで指定してください')
-  need(/@line-harness\/sdk|sdk\s*[@:]?\s*v?0\.\d+\.\d+/i.test(s.compatibility), 'compatibility.sdk', '動作確認した @line-harness/sdk のバージョンを書いてください')
-  need(/(本体|L Harness|LineHarness)[^\n]*\d+\.\d+/i.test(s.compatibility), 'compatibility.core', '動作確認した L Harness 本体のバージョンを書いてください')
+  // バージョンは各コンポーネント名の直後に書かれたものだけを数える
+  need(/(@line-harness\/sdk|\bsdk)[`*\s:：@=]*(バージョン)?[\s:：]*v?\d+\.\d+\.\d+/i.test(s.compatibility), 'compatibility.sdk', '動作確認した @line-harness/sdk のバージョンを書いてください')
+  need(/(本体|L ?Harness|LineHarness)(\s*本体)?[`*\s:：@=（(]*(バージョン)?[\s:：]*v?\d+\.\d+/i.test(s.compatibility), 'compatibility.core', '動作確認した L Harness 本体のバージョンを書いてください')
   need(/(停止|削除|残る|残りません)/.test(s.dataAccess), 'dataAccess.stop', '停止後に残るデータを書いてください')
   need(/(キー|secret|トークン|外部送信|API)/i.test(s.dataAccess), 'dataAccess.keys', '必要なキーと外部送信先を書いてください（キー自体は書かない）')
   need(s.maintainer.trim().length >= 3, 'maintainer', '作者名・サポート窓口URLを書いてください')
@@ -73,8 +82,7 @@ export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; te
 export async function checkRepository(sourceUrl: string, fetcher: Fetcher): Promise<Finding[]> {
   const out: Finding[] = []
   const r = parseGithubRepo(sourceUrl)
-  if (!r) return [{ level: 'error', code: 'repo', message: 'GitHub のURLとして読めません' }]
-  const base = r.path ? `${r.path.replace(/\/$/, '')}/` : ''
+  if (!r) return [{ level: 'error', code: 'repo', message: 'リポジトリ直下か /tree/<ブランチ・タグ>/<フォルダ> の GitHub URL にしてください' }]
   const meta = await fetcher(`https://api.github.com/repos/${r.owner}/${r.repo}`)
   if (!meta.ok) return [{ level: 'error', code: 'repo', message: `リポジトリを取得できません（HTTP ${meta.status}）。非公開か存在しません` }]
   const m = (await meta.json()) as { license?: { spdx_id?: string } | null; archived?: boolean; pushed_at?: string; default_branch?: string }
@@ -87,7 +95,8 @@ export async function checkRepository(sourceUrl: string, fetcher: Fetcher): Prom
   if (m.pushed_at && Date.now() - Date.parse(m.pushed_at) > 180 * 86400_000) {
     out.push({ level: 'warn', code: 'repo.stale', message: '180日以上更新がありません' })
   }
-  const raw = (p: string) => `https://raw.githubusercontent.com/${r.owner}/${r.repo}/${m.default_branch ?? 'main'}/${base}${p}`
+  const at = r.refPath || (m.default_branch ?? 'main')
+  const raw = (p: string) => `https://raw.githubusercontent.com/${r.owner}/${r.repo}/${at}/${p}`
   const readme = await fetcher(raw('README.md'))
   if (!readme.ok) {
     out.push({ level: 'error', code: 'repo.readme', message: 'README.md がありません' })
@@ -105,7 +114,7 @@ export async function checkRepository(sourceUrl: string, fetcher: Fetcher): Prom
     const pkg = (await pkgRes.json()) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
     const v = pkg.dependencies?.['@line-harness/sdk'] ?? pkg.devDependencies?.['@line-harness/sdk']
     if (!v) out.push({ level: 'warn', code: 'repo.sdk', message: '@line-harness/sdk への依存が見当たりません' })
-    else if (/^[\^~><*]|latest/.test(v)) out.push({ level: 'warn', code: 'repo.sdk.pin', message: `SDKが固定されていません（${v}）。0.24.0 のように固定してください` })
+    else if (!/^=?v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.test(v.trim())) out.push({ level: 'warn', code: 'repo.sdk.pin', message: `SDKが固定されていません（${v}）。0.24.0 のように固定してください` })
     else out.push({ level: 'ok', code: 'repo.sdk.pin', message: `SDKを固定しています（${v}）` })
   } else {
     out.push({ level: 'warn', code: 'repo.package', message: 'package.json がありません（Node 以外の実装なら問題ありません）' })
