@@ -40,6 +40,12 @@ describe('validateSubmission', () => {
       '- L Harness 本体 0.24.1\n- `@line-harness/sdk` 0.24.0',
     ]) expect(summarize(validateSubmission({ ...good, compatibility })).ok).toBe(true)
   })
+  it('認証情報入りのURLを検出する', () => {
+    for (const patch of [
+      { sourceUrl: 'https://user:pass@github.com/a/b' },
+      { guideUrl: 'https://token@example.com/guide' },
+    ]) expect(validateSubmission({ ...good, ...patch }).some(x => x.code === 'secret')).toBe(true)
+  })
   it('本体バージョン欠落を検出する', () => {
     expect(summarize(validateSubmission({ ...good, compatibility: 'sdk 0.24.0' })).ok).toBe(false)
   })
@@ -80,6 +86,21 @@ describe('checkRepository', () => {
       }))
       expect(f.find(x => x.code === 'repo.readme.stop')?.level).toBe('ok')
     }
+  })
+  it('ライセンスは指定の版・フォルダで判定する', async () => {
+    const api = 'https://api.github.com/repos/a/b'
+    const level = async (map: Record<string, unknown>) =>
+      (await checkRepository('https://github.com/a/b/tree/release/v1/plugin', mk({ [api]: meta, ...map })))
+        .find(x => x.code === 'repo.license')?.level
+    // 既定ブランチに MIT があっても、指定の版に無ければエラー
+    expect(await level({ [`${api}/commits/release/v1`]: {} })).toBe('error')
+    // 同じ版の直下にあれば可
+    expect(await level({
+      [`${api}/commits/release/v1`]: {},
+      [`${api}/license?ref=release/v1`]: { license: { spdx_id: 'MIT' } },
+    })).toBe('ok')
+    // フォルダ自身の LICENSE があれば可
+    expect(await level({ 'https://raw.githubusercontent.com/a/b/release/v1/plugin/LICENSE': 'MIT' })).toBe('ok')
   })
   it('版を読み取れないURLは既定ブランチで代用しない', async () => {
     const f = await checkRepository('https://github.com/a/b/releases/tag/v1', mk({ 'https://api.github.com/repos/a/b': meta }))

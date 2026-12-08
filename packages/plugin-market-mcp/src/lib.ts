@@ -24,6 +24,7 @@ const SECRET_PATTERNS: Array<[string, RegExp]> = [
   ['長い英数字のトークン', /\b[A-Za-z0-9+/]{60,}={0,2}\b/],
   ['sk- 形式のAPIキー', /\bsk-[A-Za-z0-9_-]{16,}\b/],
   ['Bearer トークン', /Bearer\s+[A-Za-z0-9._-]{16,}/],
+  ['認証情報入りのURL', /\bhttps?:\/\/[^\s/?#]*@/i],
   ['秘密鍵', /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
 ]
 
@@ -78,6 +79,35 @@ export function validateSubmission(s: Submission): Finding[] {
 
 export type Fetcher = (url: string) => Promise<{ ok: boolean; status: number; text(): Promise<string>; json(): Promise<unknown> }>
 
+type License = { spdx_id?: string } | null | undefined
+
+function licenseFinding(license: License): Finding {
+  return license?.spdx_id && license.spdx_id !== 'NOASSERTION'
+    ? { level: 'ok', code: 'repo.license', message: `ライセンス: ${license.spdx_id}` }
+    : { level: 'error', code: 'repo.license', message: 'LICENSE ファイルが見つかりません' }
+}
+
+/** 指定の版のライセンスを点検する。フォルダに無ければ、同じ版のリポジトリ直下を見る。 */
+async function checkLicenseAt(api: string, refPath: string, raw: (p: string) => string, fetcher: Fetcher): Promise<Finding> {
+  for (const name of ['LICENSE', 'LICENSE.md', 'LICENSE.txt']) {
+    if ((await fetcher(raw(name))).ok) return { level: 'ok', code: 'repo.license', message: `指定の場所に ${name} があります` }
+  }
+  // ref に / を含む場合があるので、短い方から実在する ref を探す
+  const parts = refPath.split('/')
+  for (let i = 1; i <= Math.min(parts.length, 5); i++) {
+    const ref = parts.slice(0, i).join('/')
+    const commit = await fetcher(`${api}/commits/${ref}`)
+    if (commit.ok) {
+      const res = await fetcher(`${api}/license?ref=${ref.replace(/&/g, '%26').replace(/\+/g, '%2B')}`)
+      return licenseFinding(res.ok ? ((await res.json()) as { license?: License }).license : null)
+    }
+    if (commit.status !== 404 && commit.status !== 422) {
+      return { level: 'error', code: 'repo.license', message: `ライセンスを確認できません（HTTP ${commit.status}）。時間をおいて再実行してください` }
+    }
+  }
+  return { level: 'error', code: 'repo.ref', message: '指定のブランチ・タグが見つかりません' }
+}
+
 /** ソースリポジトリを読み取りだけで点検する。 */
 export async function checkRepository(sourceUrl: string, fetcher: Fetcher): Promise<Finding[]> {
   const out: Finding[] = []
@@ -85,18 +115,16 @@ export async function checkRepository(sourceUrl: string, fetcher: Fetcher): Prom
   if (!r) return [{ level: 'error', code: 'repo', message: 'リポジトリ直下か /tree/<ブランチ・タグ>/<フォルダ> の GitHub URL にしてください' }]
   const meta = await fetcher(`https://api.github.com/repos/${r.owner}/${r.repo}`)
   if (!meta.ok) return [{ level: 'error', code: 'repo', message: `リポジトリを取得できません（HTTP ${meta.status}）。非公開か存在しません` }]
-  const m = (await meta.json()) as { license?: { spdx_id?: string } | null; archived?: boolean; pushed_at?: string; default_branch?: string }
-  out.push(
-    m.license?.spdx_id && m.license.spdx_id !== 'NOASSERTION'
-      ? { level: 'ok', code: 'repo.license', message: `ライセンス: ${m.license.spdx_id}` }
-      : { level: 'error', code: 'repo.license', message: 'LICENSE ファイルが見つかりません' },
-  )
+  const m = (await meta.json()) as { license?: License; archived?: boolean; pushed_at?: string; default_branch?: string }
+  const at = r.refPath || (m.default_branch ?? 'main')
+  const raw = (p: string) => `https://raw.githubusercontent.com/${r.owner}/${r.repo}/${at}/${p}`
+  out.push(r.refPath
+    ? await checkLicenseAt(`https://api.github.com/repos/${r.owner}/${r.repo}`, r.refPath, raw, fetcher)
+    : licenseFinding(m.license))
   if (m.archived) out.push({ level: 'error', code: 'repo.archived', message: 'アーカイブ済みです' })
   if (m.pushed_at && Date.now() - Date.parse(m.pushed_at) > 180 * 86400_000) {
     out.push({ level: 'warn', code: 'repo.stale', message: '180日以上更新がありません' })
   }
-  const at = r.refPath || (m.default_branch ?? 'main')
-  const raw = (p: string) => `https://raw.githubusercontent.com/${r.owner}/${r.repo}/${at}/${p}`
   const readme = await fetcher(raw('README.md'))
   if (!readme.ok) {
     out.push({ level: 'error', code: 'repo.readme', message: 'README.md がありません' })
