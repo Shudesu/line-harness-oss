@@ -12,7 +12,7 @@ import { api, ApiError } from '@/lib/api'
 export type WebhookAutoState =
   | { status: 'idle' }
   | { status: 'working' }
-  | { status: 'confirm' }
+  | { status: 'confirm'; empty?: boolean }
   | { status: 'ok' }
   | { status: 'incomplete'; message: string }
   | { status: 'fail'; message: string }
@@ -31,7 +31,7 @@ type WebhookResponse = { success: boolean; data?: { status?: string; warning?: s
 
 /**
  * confirm なしの 409 は「別の URL がある」とは限らない。読み取りで確かめて、
- * 未設定か同じ URL だと分かったときだけ true（確認できないときは false = 利用者に聞く）。
+ * 未設定か同じ URL だと分かったときだけ true（上書きの警告を出さない。確定の操作は利用者がする）。
  */
 export async function nothingToOverwrite(
   accountId: string,
@@ -96,8 +96,7 @@ export default function WebhookAutoSet({
       setState(res.data?.status === 'ok' ? { status: 'ok' } : { status: 'incomplete', message })
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
-        if (!confirm && await nothingToOverwrite(accountId, check)) return run(true)
-        setState({ status: 'confirm' })
+        setState({ status: 'confirm', empty: await nothingToOverwrite(accountId, check) })
         return
       }
       if (error instanceof ApiError && error.status === 403) {
@@ -114,7 +113,13 @@ export default function WebhookAutoSet({
       <p className="text-xs text-kumo-subtle">
         LINE Developers の「Messaging API設定」にある「Webhook URL」を、このシステムの URL に自動で書き換え、受信テストまで行います。
       </p>
-      {state.status === 'confirm' ? (
+      {state.status === 'confirm' && state.empty ? (
+        <Banner
+          variant="default"
+          title="Webhook URL をこのシステムの URL に設定します"
+          description="別の URL は登録されていません。よければ「設定する」を押してください。"
+        />
+      ) : state.status === 'confirm' ? (
         <Banner
           variant="alert"
           title="すでに別の Webhook URL が設定されています"
@@ -126,7 +131,7 @@ export default function WebhookAutoSet({
       {state.status === 'fail' ? <Banner variant="error" title="自動設定を完了できませんでした" description={state.message} /> : null}
       <div className="flex gap-2">
         {state.status === 'confirm' ? (
-          <Button type="button" variant="primary" onClick={() => void run(true)}>上書きして設定する</Button>
+          <Button type="button" variant="primary" onClick={() => void run(true)}>{state.empty ? '設定する' : '上書きして設定する'}</Button>
         ) : state.status === 'incomplete' ? (
           <Button type="button" variant="primary" onClick={() => void recheck(state.message)}>もう一度確認する</Button>
         ) : (

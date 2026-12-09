@@ -66,7 +66,7 @@ function setup() {
       lineAccountId,
       'https://worker.example',
     );
-  return { ...s, env, link, follow };
+  return { ...s, app, env, link, follow };
 }
 
 test('ref + tag from a referral link opened before the friend add are recorded on follow', async () => {
@@ -221,4 +221,17 @@ test('a failed friend update leaves the pending click unclaimed for a later atte
   expect(s.sqlite.prepare(`SELECT friend_id, source_url FROM ref_tracking`).all()).toEqual([
     { friend_id: null, source_url: 'liff-pending::U-new-user' },
   ]);
+}, 10_000);
+
+test('the retry after the friend add does not count the same click twice', async () => {
+  const s = setup();
+  await s.link('campaign-a');
+  await s.follow();
+  const retry = await s.app.request(
+    'https://worker.example/api/liff/link',
+    { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ idToken: 'tok', ref: 'campaign-a', afterFriendAdd: true }) },
+    s.env,
+  );
+  expect(retry.status).toBe(200);
+  expect(s.sqlite.prepare(`SELECT count(*) n FROM ref_tracking`).get()).toEqual({ n: 1 });
 }, 10_000);

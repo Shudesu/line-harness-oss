@@ -151,6 +151,8 @@ function showFriendAdd(profile: { displayName: string; pictureUrl?: string }) {
               displayName: fp.displayName,
               existingUuid: getSavedUuid(),
               ref: getRef() || undefined,
+              // 追加前に送った同じクリックの再送（サーバーは二重に数えない）
+              afterFriendAdd: true,
               igt: params.get('igt') ?? undefined,
               ig: params.get('ig') || undefined,
               iga: params.get('iga') || undefined,

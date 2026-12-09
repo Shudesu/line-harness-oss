@@ -1170,6 +1170,19 @@ liffRoutes.post('/api/liff/profile', async (c) => {
   }
 });
 
+/** 友だち追加後の再送で、同じ ref の記録がもうある（follow が保留クリックを取り込んだ）か。 */
+async function isCountedResend(
+  db: D1Database,
+  body: { ref?: string; afterFriendAdd?: boolean },
+  friendId: string,
+): Promise<boolean> {
+  if (body.afterFriendAdd !== true) return false;
+  return !!(await db
+    .prepare('SELECT 1 AS found FROM ref_tracking WHERE friend_id = ? AND ref_code = ? LIMIT 1')
+    .bind(friendId, body.ref)
+    .first());
+}
+
 // POST /api/liff/link - link friend to user UUID (public, verified via LINE ID token)
 liffRoutes.post('/api/liff/link', async (c) => {
   try {
@@ -1183,6 +1196,8 @@ liffRoutes.post('/api/liff/link', async (c) => {
       igt?: string;
       iga?: string;
       igan?: string;
+      /** 友だち追加前に送ったクリックの再送。保留分を follow が取り込み済みなら数え直さない。 */
+      afterFriendAdd?: boolean;
     }>();
 
     if (!body.idToken) {
@@ -1315,12 +1330,14 @@ liffRoutes.post('/api/liff/link', async (c) => {
       if (body.ref && !body.ref.startsWith('xh:')) {
         try {
           const route = await getEntryRouteByRefCode(db, body.ref);
-          await recordRefTracking(db, {
-            refCode: body.ref,
-            friendId: friend.id,
-            entryRouteId: route?.id ?? null,
-            sourceUrl: null,
-          });
+          if (!(await isCountedResend(db, body, friend.id))) {
+            await recordRefTracking(db, {
+              refCode: body.ref,
+              friendId: friend.id,
+              entryRouteId: route?.id ?? null,
+              sourceUrl: null,
+            });
+          }
         } catch { /* silent */ }
       }
       if (body.ref) {
@@ -1383,13 +1400,15 @@ liffRoutes.post('/api/liff/link', async (c) => {
 
       // Record ref tracking
       try {
-        const route = await getEntryRouteByRefCode(db, body.ref);
-        await recordRefTracking(db, {
-          refCode: body.ref,
-          friendId: friend.id,
-          entryRouteId: route?.id ?? null,
-          sourceUrl: null,
-        });
+        if (!(await isCountedResend(db, body, friend.id))) {
+          const route = await getEntryRouteByRefCode(db, body.ref);
+          await recordRefTracking(db, {
+            refCode: body.ref,
+            friendId: friend.id,
+            entryRouteId: route?.id ?? null,
+            sourceUrl: null,
+          });
+        }
       } catch { /* silent */ }
 
       // Apply ref attribution (tag + scenario push) for newly-linked friends

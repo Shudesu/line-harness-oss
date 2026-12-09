@@ -20,7 +20,7 @@ describe('WebhookAutoSet', () => {
     expect((await recheckWebhook('a', check({ status: 'fail', matches: true, active: false }))).state.status).toBe('incomplete')
     expect((await recheckWebhook('a', check({ status: 'fail', matches: false }))).state.status).toBe('confirm')
   })
-  it('上書き確認を省くのは、未設定か同じ URL だと読み取れたときだけ', async () => {
+  it('上書きの警告を省くのは、未設定か同じ URL だと読み取れたときだけ', async () => {
     const check = (data: { matches: boolean | null; endpoint: string }) => async () => ({ success: true, data })
     expect(await nothingToOverwrite('a', check({ matches: false, endpoint: '' }))).toBe(true)
     expect(await nothingToOverwrite('a', check({ matches: true, endpoint: 'https://w.example/webhook' }))).toBe(true)

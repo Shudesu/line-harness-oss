@@ -275,6 +275,11 @@ const DELETE_BLOCKING_REFERENCES: ReadonlyArray<readonly [table: string, column:
 const POOL_OWNER_EXTRA_REFERENCES: typeof DELETE_BLOCKING_REFERENCES = [
   ['rich_menu_groups', 'account_id', 'リッチメニュー'],
   ['tracked_links', 'line_account_id', '計測リンク'],
+  ['scenarios', 'line_account_id', 'シナリオ'],
+  ['automations', 'line_account_id', 'オートメーション'],
+  ['auto_replies', 'line_account_id', '自動応答'],
+  ['reminders', 'line_account_id', 'リマインダ'],
+  ['notification_rules', 'line_account_id', '通知ルール'],
 ];
 
 export type DeleteLineAccountResult =
