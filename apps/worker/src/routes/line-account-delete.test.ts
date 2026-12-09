@@ -167,6 +167,27 @@ describe('DELETE /api/line-accounts/:id', () => {
     expect(fixture.sqlite.prepare('SELECT pool_id AS id FROM entry_routes').get()).toEqual({ id: poolId });
   });
 
+  test('確認の直後に配信が予約されたら、代表の移し替えもアカウント削除もせず 409', async () => {
+    const first = await connect('1000000001');
+    await connect('1000000002', first.poolId);
+    const batch = fixture.db.batch.bind(fixture.db);
+    fixture.db.batch = (async (statements: D1PreparedStatement[]) => {
+      fixture.sqlite
+        .prepare(
+          `INSERT INTO broadcasts (id, title, message_type, message_content, target_type, status, line_account_id)
+           VALUES ('b1', 't', 'text', 'x', 'all', 'scheduled', ?)`,
+        )
+        .run(first.account.id);
+      return batch(statements);
+    }) as D1Database['batch'];
+
+    expect((await remove(first.account.id)).status).toBe(409);
+    expect(count('line_accounts')).toBe(2);
+    expect(
+      fixture.sqlite.prepare('SELECT active_account_id AS id FROM traffic_pools').get(),
+    ).toEqual({ id: first.account.id });
+  });
+
   test('存在しないアカウントの削除は今までどおり成功扱い（再実行できる）', async () => {
     expect((await remove('nope')).status).toBe(200);
   });

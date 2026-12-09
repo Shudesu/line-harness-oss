@@ -6,7 +6,7 @@ import { Button } from '@cloudflare/kumo/components/button'
 import { api, ApiError } from '@/lib/api'
 
 // 登録直後に「LINE Developers の Webhook URL を自動で設定する」ボタン。
-// PUT /api/line-accounts/:id/webhook-endpoint を呼ぶ。すでに別の URL があるときは 409 で止まるので、
+// PUT /api/line-accounts/:id/webhook-endpoint を呼ぶ。confirm なしは 409 で止まる。すでに別の URL があるとき（確認できないときも）は、
 // 上書きしてよいか確認してから confirm=true で再実行する（黙って上書きしない）。
 
 export type WebhookAutoState =
@@ -27,7 +27,23 @@ export function webhookResultMessage(probe: { status?: string; warning?: string;
     : 'Webhook を設定しましたが、受信テストの結果を確認できませんでした。LINE Developers で「検証」を押してください。'
 }
 
-type WebhookResponse = { success: boolean; data?: { status?: string; warning?: string; active?: boolean | null; matches?: boolean | null }; error?: string }
+type WebhookResponse = { success: boolean; data?: { status?: string; warning?: string; active?: boolean | null; matches?: boolean | null; endpoint?: string }; error?: string }
+
+/**
+ * confirm なしの 409 は「別の URL がある」とは限らない。読み取りで確かめて、
+ * 未設定か同じ URL だと分かったときだけ true（確認できないときは false = 利用者に聞く）。
+ */
+export async function nothingToOverwrite(
+  accountId: string,
+  check: (id: string) => Promise<WebhookResponse>,
+): Promise<boolean> {
+  try {
+    const res = await check(accountId)
+    return res.success && (res.data?.matches === true || (res.data?.matches === false && res.data.endpoint === ''))
+  } catch {
+    return false
+  }
+}
 
 /** 再確認は読み取りだけ。URL がほかへ変わっていたら、上書きの確認からやり直す。 */
 export async function recheckWebhook(
@@ -80,6 +96,7 @@ export default function WebhookAutoSet({
       setState(res.data?.status === 'ok' ? { status: 'ok' } : { status: 'incomplete', message })
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
+        if (!confirm && await nothingToOverwrite(accountId, check)) return run(true)
         setState({ status: 'confirm' })
         return
       }

@@ -373,18 +373,24 @@ export async function claimPendingRefClicks(
     return account === (lineAccountId ?? '');
   });
   if (mine.length === 0) return null;
-  for (const row of mine) {
-    await db
-      .prepare(`UPDATE ref_tracking SET friend_id = ?, source_url = NULL WHERE id = ? AND friend_id IS NULL`)
-      .bind(friendId, row.id)
-      .run();
-  }
   const latest = mine[0].ref_code;
-  await db
-    .prepare(
-      `UPDATE friends SET ref_code = COALESCE(ref_code, ?), last_ref_code = ?, last_ref_at = ? WHERE id = ?`,
-    )
-    .bind(latest, latest, jstNow(), friendId)
-    .run();
+  // batch は1つのトランザクション。友だち側だけ失敗して保留行が消費済みになる
+  // ことがないようにする。友だちの更新は保留行がまだ残っているうちに行い、
+  // 同時に走った claim に先を越されていたら何も変えない。
+  const results = await db.batch([
+    db
+      .prepare(
+        `UPDATE friends SET ref_code = COALESCE(ref_code, ?), last_ref_code = ?, last_ref_at = ?
+          WHERE id = ? AND EXISTS (SELECT 1 FROM ref_tracking WHERE id = ? AND friend_id IS NULL)`,
+      )
+      .bind(latest, latest, jstNow(), friendId, mine[0].id),
+    ...mine.map((row) =>
+      db
+        .prepare(`UPDATE ref_tracking SET friend_id = ?, source_url = NULL WHERE id = ? AND friend_id IS NULL`)
+        .bind(friendId, row.id),
+    ),
+  ]);
+  // 最新クリックの行を実際に取れた呼び出しだけが ref を返す（ルートのタグ付けを二重にしない）。
+  if ((results[1]?.meta.changes ?? 0) === 0) return null;
   return latest;
 }

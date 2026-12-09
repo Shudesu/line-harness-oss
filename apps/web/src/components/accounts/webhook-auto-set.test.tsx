@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { renderToString } from 'react-dom/server'
-import WebhookAutoSet, { recheckWebhook, webhookResultMessage } from './webhook-auto-set'
+import WebhookAutoSet, { nothingToOverwrite, recheckWebhook, webhookResultMessage } from './webhook-auto-set'
 
 describe('WebhookAutoSet', () => {
   it('登録直後に「Webhook を自動で設定する」ボタンを出す（⑤完了のステップ）', () => {
@@ -19,5 +19,13 @@ describe('WebhookAutoSet', () => {
     expect((await recheckWebhook('a', check({ status: 'ok', matches: true }))).state.status).toBe('ok')
     expect((await recheckWebhook('a', check({ status: 'fail', matches: true, active: false }))).state.status).toBe('incomplete')
     expect((await recheckWebhook('a', check({ status: 'fail', matches: false }))).state.status).toBe('confirm')
+  })
+  it('上書き確認を省くのは、未設定か同じ URL だと読み取れたときだけ', async () => {
+    const check = (data: { matches: boolean | null; endpoint: string }) => async () => ({ success: true, data })
+    expect(await nothingToOverwrite('a', check({ matches: false, endpoint: '' }))).toBe(true)
+    expect(await nothingToOverwrite('a', check({ matches: true, endpoint: 'https://w.example/webhook' }))).toBe(true)
+    expect(await nothingToOverwrite('a', check({ matches: false, endpoint: 'https://other.example/webhook' }))).toBe(false)
+    expect(await nothingToOverwrite('a', check({ matches: null, endpoint: '' }))).toBe(false)
+    expect(await nothingToOverwrite('a', async () => { throw new Error('network') })).toBe(false)
   })
 })

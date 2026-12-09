@@ -670,7 +670,7 @@ export const api = {
       ),
     // 読み取りだけの再確認（設定は書き換えない）。
     checkWebhookEndpoint: (id: string) =>
-      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; matches?: boolean | null }>>(
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; matches?: boolean | null; endpoint?: string }>>(
         `/api/line-accounts/${id}/webhook-endpoint`,
       ),
     create: (data: {

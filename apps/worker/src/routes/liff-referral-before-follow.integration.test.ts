@@ -212,3 +212,13 @@ test('an unassigned legacy friend still receives an existing-friend referral', a
   expect(s.sqlite.prepare(`SELECT ref_code FROM friends WHERE id = 'F-legacy'`).get()).toEqual({ ref_code: 'campaign-a' });
   expect(s.sqlite.prepare(`SELECT friend_id FROM ref_tracking`).get()).toEqual({ friend_id: 'F-legacy' });
 });
+
+test('a failed friend update leaves the pending click unclaimed for a later attempt', async () => {
+  const s = setup();
+  await s.link('campaign-a');
+  s.sqlite.exec("CREATE TRIGGER fail_ref BEFORE UPDATE OF last_ref_code ON friends BEGIN SELECT RAISE(FAIL, 'boom'); END;");
+  await s.follow();
+  expect(s.sqlite.prepare(`SELECT friend_id, source_url FROM ref_tracking`).all()).toEqual([
+    { friend_id: null, source_url: 'liff-pending::U-new-user' },
+  ]);
+}, 10_000);
