@@ -253,11 +253,137 @@ export async function updateLineAccount(
   return getLineAccountById(db, id);
 }
 
+// line_accounts を参照し、行が残っていると外部キーで削除が止まる利用者データ
+// （ON DELETE CASCADE / SET NULL の表は含めない。traffic_pools は下で別に扱う）。
+const DELETE_BLOCKING_REFERENCES: ReadonlyArray<readonly [table: string, column: string, label: string]> = [
+  ['friends', 'line_account_id', '友だち'],
+  ['bookings', 'line_account_id', '予約'],
+  ['menus', 'line_account_id', '予約メニュー'],
+  ['staff', 'line_account_id', '予約の担当者'],
+  ['events', 'line_account_id', 'イベント'],
+  ['event_bookings', 'line_account_id', 'イベント予約'],
+  ['webinars', 'account_id', 'ウェビナー'],
+  ['affiliate_links', 'line_account_id', 'アフィリエイトリンク'],
+  ['affiliate_offers', 'line_account_id', 'アフィリエイト案件'],
+  ['live_games', 'account_id', 'ライブゲーム'],
+  ['live_game_identities', 'account_id', 'ライブゲームの参加記録'],
+  ['six_games', 'account_id', 'カードゲーム'],
+];
+
+// プールの代表は今まで外部キーで必ず削除が止まっていた。削除できるようにする場合は、
+// 連鎖で消える・指定が外れる設定が残っていないことも確かめる（代表でないアカウントの挙動は変えない）。
+const POOL_OWNER_EXTRA_REFERENCES: typeof DELETE_BLOCKING_REFERENCES = [
+  ['rich_menu_groups', 'account_id', 'リッチメニュー'],
+  ['tracked_links', 'line_account_id', '計測リンク'],
+];
+
+export type DeleteLineAccountResult =
+  | { deleted: true }
+  | { deleted: false; blockers: string[] };
+
+/**
+ * アカウントを削除する。利用者データが残っている場合は何も変えず、残っている物の名前を返す。
+ *
+ * 登録 API は新しいアカウントを自動で流入プールに入れ、最初の1本は main プールの
+ * 代表（traffic_pools.active_account_id、外部キー）になる。これを片付けないと、
+ * 登録しただけのアカウントも削除できない。
+ *  - プールに他のアカウントがいれば、代表をそちらへ移す。
+ *  - 自動作成の main プールで、テナント最後のアカウント、かつ流入経路が紐付いて
+ *    いなければプールを消す（次の登録時に作り直される）。
+ *  - それ以外は利用者の設定なので消さずに止める。
+ */
 export async function deleteLineAccount(
   db: D1Database,
   id: string,
-): Promise<void> {
-  await db.prepare(`DELETE FROM line_accounts WHERE id = ?`).bind(id).run();
+): Promise<DeleteLineAccountResult> {
+  const pools = await db
+    .prepare(`SELECT id, slug, name FROM traffic_pools WHERE active_account_id = ?`)
+    .bind(id)
+    .all<{ id: string; slug: string; name: string }>();
+
+  const blockers: string[] = [];
+  const references = pools.results.length > 0
+    ? [...DELETE_BLOCKING_REFERENCES, ...POOL_OWNER_EXTRA_REFERENCES]
+    : DELETE_BLOCKING_REFERENCES;
+  for (const [table, column, label] of references) {
+    try {
+      const row = await db
+        .prepare(`SELECT 1 AS found FROM ${table} WHERE ${column} = ? LIMIT 1`)
+        .bind(id)
+        .first();
+      if (row) blockers.push(label);
+    } catch (err) {
+      // 古いスキーマに無い表は、参照も無い。
+      if (!/no such (table|column)/i.test(err instanceof Error ? err.message : String(err))) throw err;
+    }
+  }
+
+  // 配信の送信元には外部キーが無い。今回消せるようになった代表アカウントで、
+  // 予約中・送信中の配信が送信元を失わないように止める。
+  if (pools.results.length > 0) {
+    const pending = await db
+      .prepare(
+        `SELECT 1 AS found FROM broadcasts
+          WHERE status IN ('scheduled', 'sending')
+            AND (line_account_id = ?
+              OR EXISTS (SELECT 1 FROM json_each(broadcasts.account_ids) WHERE value = ?))
+          LIMIT 1`,
+      )
+      .bind(id, id)
+      .first();
+    if (pending) blockers.push('予約中・送信中の配信');
+  }
+
+  const statements: D1PreparedStatement[] = [];
+  for (const pool of pools.results) {
+    const next = await db
+      .prepare(
+        // 無効なアカウントを代表にすると流入リンクが使えなくなるので、有効なものだけ。
+        `SELECT pa.line_account_id FROM pool_accounts pa
+           JOIN line_accounts la ON la.id = pa.line_account_id
+          WHERE pa.pool_id = ? AND pa.line_account_id != ? AND pa.is_active = 1 AND la.is_active = 1
+          ORDER BY pa.created_at ASC LIMIT 1`,
+      )
+      .bind(pool.id, id)
+      .first<{ line_account_id: string }>();
+    if (next) {
+      statements.push(
+        db
+          .prepare(
+            `UPDATE traffic_pools SET active_account_id = ?, updated_at = ?
+              WHERE id = ? AND active_account_id = ?`,
+          )
+          .bind(next.line_account_id, jstNow(), pool.id, id),
+      );
+      continue;
+    }
+    const inUse =
+      pool.slug !== 'main' ||
+      (await db.prepare(`SELECT 1 AS found FROM line_accounts WHERE id != ? LIMIT 1`).bind(id).first()) ||
+      (await db.prepare(`SELECT 1 AS found FROM entry_routes WHERE pool_id = ? LIMIT 1`).bind(pool.id).first());
+    if (inUse) blockers.push(`流入プール「${pool.name}」`);
+    else {
+      // 確認後に流入経路や別アカウントが増えた場合は消さない。プールが残れば
+      // 下の削除が外部キーで失敗し、全体が戻る。
+      statements.push(
+        db
+          .prepare(
+            `DELETE FROM traffic_pools
+              WHERE id = ? AND active_account_id = ?
+                AND NOT EXISTS (SELECT 1 FROM entry_routes WHERE pool_id = traffic_pools.id)
+                AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)`,
+          )
+          .bind(pool.id, id, id),
+      );
+    }
+  }
+
+  if (blockers.length > 0) return { deleted: false, blockers };
+
+  statements.push(db.prepare(`DELETE FROM line_accounts WHERE id = ?`).bind(id));
+  // batch は1つのトランザクション。削除が失敗すればプールの変更も戻る。
+  await db.batch(statements);
+  return { deleted: true };
 }
 
 export interface UpdateLineAccountFieldsInput {
