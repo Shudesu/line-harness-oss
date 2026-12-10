@@ -286,6 +286,19 @@ describe('DELETE /api/line-accounts/:id', () => {
     expect(count('line_accounts')).toBe(1);
   });
 
+  test('account_ids 列が無い古いスキーマでも、送信元未指定の予約配信があれば最後のアカウントを消さない', async () => {
+    const { account } = await connect('1000000001');
+    fixture.sqlite.exec('ALTER TABLE broadcasts DROP COLUMN account_ids');
+    fixture.sqlite
+      .prepare("INSERT INTO broadcasts (id, title, message_type, message_content, target_type, status) VALUES ('b1', 't', 'text', 'm', 'all', 'scheduled')")
+      .run();
+
+    expect((await remove(account.id)).status).toBe(409);
+    expect(count('line_accounts')).toBe(1);
+    fixture.sqlite.exec('DELETE FROM broadcasts');
+    expect((await remove(account.id)).status).toBe(200);
+  });
+
   test('配信の確認は status の索引を使い、送信済みの履歴が増えても読む範囲は変わらない', async () => {
     for (const rows of [1, 100, 1000]) {
       fixture = sqliteD1();

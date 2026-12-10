@@ -326,14 +326,28 @@ export async function deleteLineAccount(
   // 配信の送信元には外部キーが無い。今回消せるようになった代表アカウントで、
   // 予約中・送信中の配信が送信元を失わないように止める。最後のアカウントを消すと、送信元未指定の配信が
   // 旧設定（環境変数のトークン）で送られうるので、それも止める。
-  const PENDING_BROADCAST = `SELECT 1 AS found FROM broadcasts
+  let PENDING_BROADCAST = `SELECT 1 AS found FROM broadcasts
           WHERE status IN ('scheduled', 'sending')
             AND (line_account_id = ?
               OR EXISTS (SELECT 1 FROM json_each(broadcasts.account_ids) WHERE value = ?)
               OR (line_account_id IS NULL AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)))
           LIMIT 1`;
-  if (pools.results.length > 0 && (await hasRow('broadcasts', PENDING_BROADCAST, [id, id, id]))) {
-    blockers.push('予約中・送信中の配信');
+  let pendingParams = [id, id, id];
+  if (pools.results.length > 0) {
+    let pending: boolean;
+    try {
+      pending = Boolean(await db.prepare(PENDING_BROADCAST).bind(...pendingParams).first());
+    } catch (err) {
+      if (!/no such column: (broadcasts\.)?account_ids/i.test(err instanceof Error ? err.message : String(err))) {
+        pending = await hasRow('broadcasts', PENDING_BROADCAST, pendingParams);
+      } else {
+        // 複数送信先の列が無い古いスキーマでも、送信元の列の確認は外さない。
+        PENDING_BROADCAST = PENDING_BROADCAST.replace(/\s+OR EXISTS \(SELECT 1 FROM json_each[^\n]*/, '');
+        pendingParams = [id, id];
+        pending = await hasRow('broadcasts', PENDING_BROADCAST, pendingParams);
+      }
+    }
+    if (pending) blockers.push('予約中・送信中の配信');
   }
 
   // 登録時のプール作成が失敗すると、最後の1本でも代表でないことがある。その場合も
@@ -360,7 +374,7 @@ export async function deleteLineAccount(
   if (pools.results.length > 0) {
     addGuard('rich_menu_groups', `SELECT 1 FROM rich_menu_groups WHERE account_id = ?`, [id]);
     addGuard('tracked_links', `SELECT 1 FROM tracked_links WHERE line_account_id = ?`, [id]);
-    addGuard('broadcasts', PENDING_BROADCAST.replace(/\s+LIMIT 1$/, ''), [id, id, id]);
+    addGuard('broadcasts', PENDING_BROADCAST.replace(/\s+LIMIT 1$/, ''), pendingParams);
   } else {
     addGuard('broadcasts', SENDERLESS_BROADCAST.replace(/\s+LIMIT 1$/, ''), [id, id]);
   }
