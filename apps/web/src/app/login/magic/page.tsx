@@ -1,4 +1,5 @@
 'use client';
+import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { fetchApi, setCsrfToken } from '@/lib/api';
@@ -32,7 +33,7 @@ export default function MagicLoginPage() {
   return (
     <main className="p-8">
       <p>{message}</p>
-      <a href="/login">ログイン画面へ戻る</a>
+      <Link href="/login">ログイン画面へ戻る</Link>
     </main>
   );
 }

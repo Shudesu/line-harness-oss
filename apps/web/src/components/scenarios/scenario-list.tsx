@@ -5,7 +5,7 @@ import Link from 'next/link'
 import { LightningIcon, PencilSimpleIcon, TrashIcon } from '@phosphor-icons/react'
 import { Badge } from '@cloudflare/kumo/components/badge'
 import type { BadgeVariant } from '@cloudflare/kumo/components/badge'
-import { Button, LinkButton } from '@cloudflare/kumo/components/button'
+import { Button, buttonVariants } from '@cloudflare/kumo/components/button'
 import { Dialog } from '@cloudflare/kumo/components/dialog'
 import { Empty } from '@cloudflare/kumo/components/empty'
 import { LayerCard } from '@cloudflare/kumo/components/layer-card'
@@ -99,7 +99,10 @@ export default function ScenarioList({ scenarios, onToggleActive, onDelete, load
               </div>
 
               <div className="mt-auto flex justify-end gap-2">
-                <LinkButton href={`/scenarios/detail?id=${scenario.id}`} size="sm" variant="secondary" icon={PencilSimpleIcon}>編集</LinkButton>
+                {/* next/link を使う: kumo の LinkButton は素の <a> を出すので、basePath（Cloud の /console）が付かない */}
+                <Link href={`/scenarios/detail?id=${scenario.id}`} className={`${buttonVariants({ size: 'sm', variant: 'secondary' })} flex items-center no-underline!`}>
+                  <PencilSimpleIcon aria-hidden="true" />編集
+                </Link>
                 <Button type="button" size="sm" variant="secondary-destructive" icon={TrashIcon} onClick={() => setPendingAction({ kind: 'delete', scenario })}>削除</Button>
               </div>
             </LayerCard>
