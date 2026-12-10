@@ -190,7 +190,7 @@ export default function FriendsPage() {
           <Loader size="sm" /> 友だちを読み込み中
         </LayerCard>
       ) : (
-        <FriendListTable friends={friends} allTags={allTags} onRefresh={loadFriends} />
+        <FriendListTable friends={friends} allTags={allTags} onRefresh={loadFriends} filtered={Boolean(selectedTagId || searchSubmitted || responseFilter !== 'all') || Boolean(error) || total > 0} />
       )}
 
       {!loading && total > 0 && (

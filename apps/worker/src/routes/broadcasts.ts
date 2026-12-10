@@ -1,5 +1,6 @@
-import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { claimBroadcastStart } from '../services/broadcast-start-claim.js';
+import { editBroadcastSnapshot } from '../services/broadcast-edit-snapshot.js';
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { validateMessageContent, parseMessageGroup, packMessageItems } from '@line-crm/shared';
 import { buildMessages } from '../services/message-group.js';
 import { BroadcastDeliveryError } from '../services/broadcast-delivery-error.js';
@@ -8,7 +9,6 @@ import {
   getBroadcasts,
   getBroadcastById,
   createBroadcast,
-  updateBroadcast,
   deleteBroadcast,
 } from '@line-crm/db';
 import type { Broadcast as DbBroadcast, BroadcastMessageType, BroadcastTargetType } from '@line-crm/db';
@@ -518,7 +518,7 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       statusUpdate = body.scheduledAt ? 'scheduled' : 'draft';
     }
 
-    const updated = await updateBroadcast(c.env.DB, id, {
+    const edited = await editBroadcastSnapshot(c.env.DB, existing, {
       title: body.title,
       message_type: body.messageType,
       message_content: body.messageContent,
@@ -527,45 +527,16 @@ broadcasts.put('/api/broadcasts/:id', async (c) => {
       scheduled_at: body.scheduledAt,
       ...(body.trackLinks !== undefined ? { track_links: body.trackLinks ? 1 : 0 } : {}),
       ...(statusUpdate !== undefined ? { status: statusUpdate } : {}),
+      // Saved segment conditions are part of the delivery intent: write them in
+      // the same conditional statement as the rest of the edit.
+      ...(segmentUpdate !== undefined ? { segment_conditions: segmentUpdate } : {}),
     });
 
-    // 失敗 partial dedup broadcast を draft に戻して編集 → 再送するケースで、
-    // 残っていた resume 用 state を全部クリアして fresh campaign として送り直せる
-    // ようにする。
-    // - dedup_progress: 残すと過去 partial を skip して mixed delivery 事故
-    // - success_count: 残すと recover 経路の `success_count > 0 + dedup_progress=NULL`
-    //   排除条件にひっかかって永久に stuck になる (再 lock 後 crash で復旧不可)
-    // - failed_account_ids: 過去 attempt の失敗 mark を継承するのは misleading
-    // - batch_lock_at: stale lock 跡を残さない
-    // - sent_at: 念のため NULL に戻す。getQueuedBroadcasts / recoverStalledBroadcasts は
-    //   `sent_at IS NULL` を要求するので、過去 sent 値が残ると永久 stuck の元
-    // - aggregation_unit / line_request_id: 過去送信の insight 集計参照を残さない
-    await c.env.DB.prepare(
-      `UPDATE broadcasts SET
-         dedup_progress = NULL,
-         batch_lock_at = NULL,
-         success_count = 0,
-         failed_account_ids = NULL,
-         sent_at = NULL,
-         aggregation_unit = NULL,
-         line_request_id = NULL
-       WHERE id = ?`,
-    ).bind(id).run();
-
-    if (segmentUpdate !== undefined) {
-      await c.env.DB.prepare(`UPDATE broadcasts SET segment_conditions = ? WHERE id = ?`)
-        .bind(segmentUpdate, id).run();
+    if (!edited) {
+      return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
     }
-
-    // 過去 send の insight 行を削除する。createBroadcastInsight は idempotent で
-    // 既存行があれば skip する設計のため、削除しないと再送時に新しい pending
-    // insight が作られず getPendingInsights / GET /insight が古い metrics を返し続ける。
-    await c.env.DB.prepare(
-      `DELETE FROM broadcast_insights WHERE broadcast_id = ?`,
-    ).bind(id).run();
-
-    const fresh = segmentUpdate !== undefined ? await getBroadcastById(c.env.DB, id) : updated;
-    return c.json({ success: true, data: fresh ? serializeBroadcast(fresh) : null });
+    const updated = await getBroadcastById(c.env.DB, id);
+    return c.json({ success: true, data: updated ? serializeBroadcast(updated) : null });
   } catch (err) {
     console.error('PUT /api/broadcasts/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
