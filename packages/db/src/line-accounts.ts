@@ -336,6 +336,17 @@ export async function deleteLineAccount(
     blockers.push('予約中・送信中の配信');
   }
 
+  // 登録時のプール作成が失敗すると、最後の1本でも代表でないことがある。その場合も
+  // 送信元未指定の配信は同じ理由で止める。
+  const SENDERLESS_BROADCAST = `SELECT 1 AS found FROM broadcasts
+          WHERE status IN ('scheduled', 'sending') AND line_account_id IS NULL
+            AND EXISTS (SELECT 1 FROM line_accounts WHERE id = ?)
+            AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)
+          LIMIT 1`;
+  if (pools.results.length === 0 && (await hasRow('broadcasts', SENDERLESS_BROADCAST, [id, id]))) {
+    blockers.push('予約中・送信中の配信');
+  }
+
   // 代表アカウントの変更・削除と同じ1回の書き込みの中で、外部キーが守らない参照
   // （リッチメニューの連鎖削除・計測リンクの紐付け外れ・配信予約）を再確認する。
   // 全ての文に同じ条件を付けるので、確認後に増えた場合は何も変わらない。
@@ -350,6 +361,8 @@ export async function deleteLineAccount(
     addGuard('rich_menu_groups', `SELECT 1 FROM rich_menu_groups WHERE account_id = ?`, [id]);
     addGuard('tracked_links', `SELECT 1 FROM tracked_links WHERE line_account_id = ?`, [id]);
     addGuard('broadcasts', PENDING_BROADCAST.replace(/\s+LIMIT 1$/, ''), [id, id, id]);
+  } else {
+    addGuard('broadcasts', SENDERLESS_BROADCAST.replace(/\s+LIMIT 1$/, ''), [id, id]);
   }
   const guard = guardParts.length > 0 ? ` AND ${guardParts.join(' AND ')}` : '';
 
@@ -411,7 +424,11 @@ export async function deleteLineAccount(
   statements.push(db.prepare(`DELETE FROM line_accounts WHERE id = ?${guard}`).bind(id, ...guardParams));
   // batch は1つのトランザクション。削除が失敗すればプールの変更も戻る。
   const results = await db.batch(statements);
-  if (pools.results.length > 0 && results[results.length - 1]?.meta?.changes === 0) {
+  // 0件でもアカウントが無ければ、同時に走った別の削除が先に終えただけなので成功扱い。
+  if (
+    results[results.length - 1]?.meta?.changes === 0 &&
+    (await db.prepare(`SELECT 1 AS found FROM line_accounts WHERE id = ?`).bind(id).first())
+  ) {
     // 確認のあとに参照が増えた。全ての文が同じ条件を持つので、何も変わっていない。
     return { deleted: false, blockers: ['直前に追加されたデータ（リッチメニュー・計測リンク・配信予約のいずれか）'] };
   }

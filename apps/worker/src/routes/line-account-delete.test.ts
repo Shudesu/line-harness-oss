@@ -253,6 +253,39 @@ describe('DELETE /api/line-accounts/:id', () => {
     expect(count('line_accounts')).toBe(1);
   });
 
+  test('プールが無い最後のアカウントでも、送信元未指定の予約配信があれば消さずに 409', async () => {
+    const account = await createLineAccount(fixture.db, {
+      channelId: '1000000001',
+      name: 'no-pool',
+      channelAccessToken: 'token',
+      channelSecret: 'secret',
+    });
+    const insert = "INSERT OR IGNORE INTO broadcasts (id, title, message_type, message_content, target_type, status) VALUES ('b1', 't', 'text', 'm', 'all', 'scheduled')";
+    interleave(() => void fixture.sqlite.prepare(insert).run());
+    expect((await remove(account.id)).status).toBe(409);
+    expect(count('line_accounts')).toBe(1);
+    // 事前確認の側でも止まる。
+    expect((await remove(account.id)).status).toBe(409);
+    expect((await remove('nope')).status).toBe(200);
+  });
+
+  test('同時に走った別の削除が先に終えていたら、409 ではなく成功扱い', async () => {
+    const first = await connect('1000000001');
+    await connect('1000000002', first.poolId);
+    const batch = fixture.db.batch.bind(fixture.db);
+    let raced = false;
+    fixture.db.batch = (async (statements: D1PreparedStatement[]) => {
+      if (!raced) {
+        raced = true;
+        expect((await remove(first.account.id)).status).toBe(200);
+      }
+      return batch(statements);
+    }) as D1Database['batch'];
+
+    expect((await remove(first.account.id)).status).toBe(200);
+    expect(count('line_accounts')).toBe(1);
+  });
+
   test('配信の確認は status の索引を使い、送信済みの履歴が増えても読む範囲は変わらない', async () => {
     for (const rows of [1, 100, 1000]) {
       fixture = sqliteD1();
@@ -263,18 +296,25 @@ describe('DELETE /api/line-accounts/:id', () => {
       fixture.sqlite.transaction(() => {
         for (let i = 0; i < rows; i += 1) insert.run(`b${i}`);
       })();
-      const plan = fixture.sqlite
-        .prepare(
-          `EXPLAIN QUERY PLAN SELECT 1 FROM broadcasts
-            WHERE status IN ('scheduled', 'sending')
-              AND (line_account_id = ? OR EXISTS (SELECT 1 FROM json_each(broadcasts.account_ids) WHERE value = ?)
-                OR (line_account_id IS NULL AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)))
-            LIMIT 1`,
-        )
-        .all('a', 'a', 'a')
-        .map((r) => (r as { detail: string }).detail)
-        .join('\n');
-      expect(plan).toContain('USING INDEX idx_broadcasts_status');
+      // 手書きの写しではなく、削除が実際に流す SQL を調べる。
+      const { account } = await connect('1000000001');
+      const issued: string[] = [];
+      const prepare = fixture.db.prepare.bind(fixture.db);
+      fixture.db.prepare = ((sql: string) => (issued.push(sql), prepare(sql))) as D1Database['prepare'];
+      expect((await remove(account.id)).status).toBe(200);
+
+      const broadcastSql = issued.filter((sql) => /FROM broadcasts/.test(sql));
+      // 事前確認1回と、書き込み時の再確認（プール削除・アカウント削除）。
+      expect(broadcastSql.length).toBeGreaterThanOrEqual(3);
+      for (const sql of broadcastSql) {
+        const plan = fixture.sqlite
+          .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+          .all(...Array<string>(sql.split('?').length - 1).fill('a'))
+          .map((r) => (r as { detail: string }).detail)
+          .join('\n');
+        expect(plan).toContain('idx_broadcasts_status');
+        expect(plan).not.toMatch(/SCAN broadcasts\b/);
+      }
     }
   });
 
