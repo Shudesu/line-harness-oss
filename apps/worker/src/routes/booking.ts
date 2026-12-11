@@ -19,7 +19,11 @@ import { getLineAccounts } from '@line-crm/db';
 import type { Env } from '../index.js';
 import { resolveCorsOrigin } from '../middleware/admin-auth-config.js';
 import { canTransition, nextStatus, type BookingAction } from '../services/booking-state.js';
-import { getAvailability } from '../services/availability.js';
+import {
+  claimFirstFreeStaff,
+  findAssignableStaff,
+  getSalonAvailability,
+} from '../services/staff-assignment.js';
 import {
   removeBookingFromGoogle,
   syncConfirmedBookingToGoogle,
@@ -354,7 +358,7 @@ booking.get('/api/liff/booking/availability', async (c) => {
   if ((toD.getTime() - fromD.getTime()) / 86400_000 > 28) {
     return c.json({ error: 'range_too_wide' }, 400);
   }
-  const result = await getAvailability(c.env.DB, {
+  const result = await getSalonAvailability(c.env.DB, {
     lineAccountId: accountId,
     menuId,
     staffId,
@@ -364,7 +368,7 @@ booking.get('/api/liff/booking/availability', async (c) => {
     minLeadTimeMinutes: DEFAULT_ACCOUNT_SETTINGS.min_lead_time_minutes,
     googleCredentials: googleCredentials(c.env),
   });
-  return c.json(result);
+  return c.json({ by_staff: result.by_staff, calendar_sync: result.calendar_sync });
 });
 
 booking.post('/api/liff/booking/requests', async (c) => {
@@ -443,7 +447,7 @@ booking.post('/api/liff/booking/requests', async (c) => {
   // リードタイム / 既存予約を、確定直前にもう一度突合する。
   const startJstDate = new Date(startsAt.getTime() + 9 * 3600_000).toISOString().slice(0, 10);
   const startJstHHMM = new Date(startsAt.getTime() + 9 * 3600_000).toISOString().slice(11, 16);
-  const latestAvailability = await getAvailability(c.env.DB, {
+  const latestAvailability = await getSalonAvailability(c.env.DB, {
     lineAccountId: accountId,
     menuId: body.menu_id,
     staffId: body.staff_id,
@@ -453,51 +457,59 @@ booking.post('/api/liff/booking/requests', async (c) => {
     minLeadTimeMinutes: DEFAULT_ACCOUNT_SETTINGS.min_lead_time_minutes,
     googleCredentials: googleCredentials(c.env),
   });
-  const slotMatched = latestAvailability.by_staff[0]?.slots.some(
-    (slot) => slot.date === startJstDate && slot.start === startJstHHMM,
+  // 指名なし枠は、空いている実スタッフが優先順に並ぶ。指名ありは本人のみ。
+  const candidateStaffIds = await findAssignableStaff(
+    c.env.DB,
+    latestAvailability,
+    startJstDate,
+    startJstHHMM,
   );
-  if (!slotMatched) return c.json({ error: 'slot_not_available' }, 422);
+  if (candidateStaffIds.length === 0) return c.json({ error: 'slot_not_available' }, 422);
 
   const bookingId = crypto.randomUUID();
   const nowIso = new Date().toISOString();
   // 競合チェックと INSERT を 1 ステートメントで原子化する。
   // INSERT ... SELECT WHERE NOT EXISTS パターンで、同一スタッフの overlap 行がある場合は
-  // 0 行 INSERT に落とす。changes=0 を 409 として扱う。
-  const insertResult = await c.env.DB
-    .prepare(
-      `INSERT INTO bookings
-        (id, line_account_id, friend_id, staff_id, menu_id,
-         starts_at, ends_at, block_ends_at, status,
-         customer_note, price_at_booking, requested_at)
-       SELECT ?,?,?,?,?,?,?,?,?,?,?,?
-        WHERE NOT EXISTS (
-          SELECT 1 FROM bookings
-           WHERE staff_id = ?
-             AND status IN ('requested','confirmed')
-             AND starts_at < ?
-             AND block_ends_at > ?
-        )`,
-    )
-    .bind(
-      bookingId,
-      accountId,
-      friendId,
-      body.staff_id,
-      body.menu_id,
-      startsAt.toISOString(),
-      endsAt.toISOString(),
-      blockEndsAt.toISOString(),
-      'requested' satisfies BookingStatus,
-      body.customer_note ?? null,
-      menuRow.price,
-      nowIso,
-      // NOT EXISTS subquery params
-      body.staff_id,
-      blockEndsAt.toISOString(),
-      startsAt.toISOString(),
-    )
-    .run();
-  if ((insertResult.meta?.changes ?? 0) === 0) {
+  // 0 行 INSERT に落とす。全候補で 0 行なら 409 として扱う。
+  const assignedStaffId = await claimFirstFreeStaff(candidateStaffIds, async (staffId) => {
+    const insertResult = await c.env.DB
+      .prepare(
+        `INSERT INTO bookings
+          (id, line_account_id, friend_id, staff_id, menu_id,
+           starts_at, ends_at, block_ends_at, status,
+           customer_note, price_at_booking, requested_at)
+         SELECT ?,?,?,?,?,?,?,?,?,?,?,?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM bookings
+             WHERE staff_id = ?
+               AND status IN ('requested','confirmed')
+               AND starts_at < ?
+               AND block_ends_at > ?
+          )`,
+      )
+      .bind(
+        bookingId,
+        accountId,
+        friendId,
+        staffId,
+        body.menu_id,
+        startsAt.toISOString(),
+        endsAt.toISOString(),
+        blockEndsAt.toISOString(),
+        'requested' satisfies BookingStatus,
+        body.customer_note ?? null,
+        // 価格・所要時間は顧客が選んだ枠 (body.staff_id) の提示値のまま。
+        menuRow.price,
+        nowIso,
+        // NOT EXISTS subquery params
+        staffId,
+        blockEndsAt.toISOString(),
+        startsAt.toISOString(),
+      )
+      .run();
+    return (insertResult.meta?.changes ?? 0) > 0;
+  });
+  if (!assignedStaffId) {
     const err = { error: 'slot_conflict' };
     await saveIdempotencyResponse(c.env.DB, {
       key: idemKey,
@@ -517,7 +529,7 @@ booking.post('/api/liff/booking/requests', async (c) => {
       source: 'booking',
       sourceEventId: bookingId,
       friendId,
-      metadata: { bookingType: 'salon', menuId: body.menu_id, staffId: body.staff_id },
+      metadata: { bookingType: 'salon', menuId: body.menu_id, staffId: assignedStaffId },
       occurredAt: nowIso,
     }),
   );
@@ -813,7 +825,7 @@ booking.get('/api/booking/admin/availability', async (c) => {
   if ((toD.getTime() - fromD.getTime()) / 86400_000 > 28) {
     return c.json({ error: 'range_too_wide' }, 400);
   }
-  const result = await getAvailability(c.env.DB, {
+  const result = await getSalonAvailability(c.env.DB, {
     lineAccountId: accountId,
     menuId,
     staffId,
@@ -823,7 +835,7 @@ booking.get('/api/booking/admin/availability', async (c) => {
     minLeadTimeMinutes: 0,
     googleCredentials: googleCredentials(c.env),
   });
-  return c.json(result);
+  return c.json({ by_staff: result.by_staff, calendar_sync: result.calendar_sync });
 });
 
 // Proxy booking: the operator creates a CONFIRMED booking on behalf of a
@@ -886,7 +898,7 @@ booking.post('/api/booking/admin/bookings', async (c) => {
   // Recurring-hours + Google Calendar + internal-booking validation.
   const startJstDate = new Date(startsAt.getTime() + 9 * 3600_000).toISOString().slice(0, 10);
   const startJstHHMM = new Date(startsAt.getTime() + 9 * 3600_000).toISOString().slice(11, 16);
-  const latestAvailability = await getAvailability(c.env.DB, {
+  const latestAvailability = await getSalonAvailability(c.env.DB, {
     lineAccountId: accountId,
     menuId: body.menu_id,
     staffId: body.staff_id,
@@ -896,50 +908,59 @@ booking.post('/api/booking/admin/bookings', async (c) => {
     minLeadTimeMinutes: 0,
     googleCredentials: googleCredentials(c.env),
   });
-  if (!latestAvailability.by_staff[0]?.slots.some(
-    (slot) => slot.date === startJstDate && slot.start === startJstHHMM,
-  )) {
-    return c.json({ error: 'slot_not_available' }, 422);
-  }
+  // 指名なし枠は、空いている実スタッフが優先順に並ぶ。指名ありは本人のみ。
+  const candidateStaffIds = await findAssignableStaff(
+    c.env.DB,
+    latestAvailability,
+    startJstDate,
+    startJstHHMM,
+  );
+  if (candidateStaffIds.length === 0) return c.json({ error: 'slot_not_available' }, 422);
 
   const bookingId = crypto.randomUUID();
   const nowIso = new Date().toISOString();
-  const insertResult = await c.env.DB
-    .prepare(
-      `INSERT INTO bookings
-        (id, line_account_id, friend_id, staff_id, menu_id,
-         starts_at, ends_at, block_ends_at, status,
-         customer_note, price_at_booking, requested_at, decided_at)
-       SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?
-        WHERE NOT EXISTS (
-          SELECT 1 FROM bookings
-           WHERE staff_id = ?
-             AND status IN ('requested','confirmed')
-             AND starts_at < ?
-             AND block_ends_at > ?
-        )`,
-    )
-    .bind(
-      bookingId,
-      accountId,
-      body.friend_id,
-      body.staff_id,
-      body.menu_id,
-      startsAt.toISOString(),
-      endsAt.toISOString(),
-      blockEndsAt.toISOString(),
-      'confirmed' satisfies BookingStatus,
-      body.customer_note ?? null,
-      menuRow.price,
-      nowIso,
-      nowIso,
-      // NOT EXISTS subquery params
-      body.staff_id,
-      blockEndsAt.toISOString(),
-      startsAt.toISOString(),
-    )
-    .run();
-  if ((insertResult.meta?.changes ?? 0) === 0) {
+  // 競合チェックと INSERT を 1 ステートメントで原子化する。
+  // INSERT ... SELECT WHERE NOT EXISTS パターンで、同一スタッフの overlap 行がある場合は
+  // 0 行 INSERT に落とす。全候補で 0 行なら 409 として扱う。
+  const assignedStaffId = await claimFirstFreeStaff(candidateStaffIds, async (staffId) => {
+    const insertResult = await c.env.DB
+      .prepare(
+        `INSERT INTO bookings
+          (id, line_account_id, friend_id, staff_id, menu_id,
+           starts_at, ends_at, block_ends_at, status,
+           customer_note, price_at_booking, requested_at, decided_at)
+         SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM bookings
+             WHERE staff_id = ?
+               AND status IN ('requested','confirmed')
+               AND starts_at < ?
+               AND block_ends_at > ?
+          )`,
+      )
+      .bind(
+        bookingId,
+        accountId,
+        body.friend_id,
+        staffId,
+        body.menu_id,
+        startsAt.toISOString(),
+        endsAt.toISOString(),
+        blockEndsAt.toISOString(),
+        'confirmed' satisfies BookingStatus,
+        body.customer_note ?? null,
+        menuRow.price,
+        nowIso,
+        nowIso,
+        // NOT EXISTS subquery params
+        staffId,
+        blockEndsAt.toISOString(),
+        startsAt.toISOString(),
+      )
+      .run();
+    return (insertResult.meta?.changes ?? 0) > 0;
+  });
+  if (!assignedStaffId) {
     return c.json({ error: 'slot_conflict' }, 409);
   }
 
