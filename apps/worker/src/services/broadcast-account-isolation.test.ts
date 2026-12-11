@@ -111,3 +111,20 @@ describe('tag broadcasts keep shared tags isolated by sending account', () => {
     } finally { s.sqlite.close(); }
   });
 });
+
+describe('account deletion never frees a pending broadcast to the legacy channel', () => {
+  it('blocks deleting the last account while a senderless broadcast is pending', async () => {
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('No real network allowed'));
+    const { db, sqlite } = sqliteD1();
+    sqlite.exec(schema);
+    const { createLineAccount, createTrafficPool, deleteLineAccount } = await import('@line-crm/db');
+    const account = await createLineAccount(db, { channelId: 'solo', name: 'solo', channelAccessToken: 't', channelSecret: 's' });
+    await createTrafficPool(db, { slug: 'main', name: 'メインプール', activeAccountId: account.id });
+    sqlite.exec("INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status) VALUES('b','t','text','m','all','scheduled')");
+
+    const result = await deleteLineAccount(db, account.id);
+
+    expect(result).toEqual({ deleted: false, blockers: ['予約中・送信中の配信'] });
+    expect(sqlite.prepare('SELECT COUNT(*) AS n FROM line_accounts').get()).toEqual({ n: 1 });
+  });
+});
