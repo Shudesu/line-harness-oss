@@ -277,6 +277,9 @@ const POOL_OWNER_EXTRA_REFERENCES: typeof DELETE_BLOCKING_REFERENCES = [
   ['tracked_links', 'line_account_id', '計測リンク'],
 ];
 
+// 登録 API（POST /api/line-accounts）が最初のアカウントで作る main プールの名前。
+const AUTO_MAIN_POOL_NAME = 'メインプール';
+
 export type DeleteLineAccountResult =
   | { deleted: true }
   | { deleted: false; blockers: string[] };
@@ -297,52 +300,71 @@ export async function deleteLineAccount(
   id: string,
 ): Promise<DeleteLineAccountResult> {
   const pools = await db
-    .prepare(`SELECT id, slug, name FROM traffic_pools WHERE active_account_id = ?`)
+    .prepare(`SELECT id, slug, name, is_active, created_at, updated_at FROM traffic_pools WHERE active_account_id = ?`)
     .bind(id)
-    .all<{ id: string; slug: string; name: string }>();
+    .all<{ id: string; slug: string; name: string; is_active: number; created_at: string; updated_at: string }>();
 
   const blockers: string[] = [];
   const references = pools.results.length > 0
     ? [...DELETE_BLOCKING_REFERENCES, ...POOL_OWNER_EXTRA_REFERENCES]
     : DELETE_BLOCKING_REFERENCES;
-  for (const [table, column, label] of references) {
+  // 古いスキーマに無い表は、参照も無い（書き込み時の再確認からも外す）。
+  const missing = new Set<string>();
+  const hasRow = async (table: string, sql: string, params: unknown[]): Promise<boolean> => {
     try {
-      const row = await db
-        .prepare(`SELECT 1 AS found FROM ${table} WHERE ${column} = ? LIMIT 1`)
-        .bind(id)
-        .first();
-      if (row) blockers.push(label);
+      return Boolean(await db.prepare(sql).bind(...params).first());
     } catch (err) {
-      // 古いスキーマに無い表は、参照も無い。
       if (!/no such (table|column)/i.test(err instanceof Error ? err.message : String(err))) throw err;
+      missing.add(table);
+      return false;
     }
+  };
+  for (const [table, column, label] of references) {
+    if (await hasRow(table, `SELECT 1 AS found FROM ${table} WHERE ${column} = ? LIMIT 1`, [id])) blockers.push(label);
   }
 
   // 配信の送信元には外部キーが無い。今回消せるようになった代表アカウントで、
-  // 予約中・送信中の配信が送信元を失わないように止める。
-  if (pools.results.length > 0) {
-    const pending = await db
-      .prepare(
-        `SELECT 1 AS found FROM broadcasts
+  // 予約中・送信中の配信が送信元を失わないように止める。最後のアカウントを消すと、送信元未指定の配信が
+  // 旧設定（環境変数のトークン）で送られうるので、それも止める。
+  const PENDING_BROADCAST = `SELECT 1 AS found FROM broadcasts
           WHERE status IN ('scheduled', 'sending')
             AND (line_account_id = ?
-              OR EXISTS (SELECT 1 FROM json_each(broadcasts.account_ids) WHERE value = ?))
-          LIMIT 1`,
-      )
-      .bind(id, id)
-      .first();
-    if (pending) blockers.push('予約中・送信中の配信');
+              OR EXISTS (SELECT 1 FROM json_each(broadcasts.account_ids) WHERE value = ?)
+              OR (line_account_id IS NULL AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)))
+          LIMIT 1`;
+  if (pools.results.length > 0 && (await hasRow('broadcasts', PENDING_BROADCAST, [id, id, id]))) {
+    blockers.push('予約中・送信中の配信');
   }
+
+  // 代表アカウントの変更・削除と同じ1回の書き込みの中で、外部キーが守らない参照
+  // （リッチメニューの連鎖削除・計測リンクの紐付け外れ・配信予約）を再確認する。
+  // 全ての文に同じ条件を付けるので、確認後に増えた場合は何も変わらない。
+  const guardParts: string[] = [];
+  const guardParams: string[] = [];
+  const addGuard = (table: string, sql: string, params: string[]) => {
+    if (missing.has(table)) return;
+    guardParts.push(`NOT EXISTS (${sql})`);
+    guardParams.push(...params);
+  };
+  if (pools.results.length > 0) {
+    addGuard('rich_menu_groups', `SELECT 1 FROM rich_menu_groups WHERE account_id = ?`, [id]);
+    addGuard('tracked_links', `SELECT 1 FROM tracked_links WHERE line_account_id = ?`, [id]);
+    addGuard('broadcasts', PENDING_BROADCAST.replace(/\s+LIMIT 1$/, ''), [id, id, id]);
+  }
+  const guard = guardParts.length > 0 ? ` AND ${guardParts.join(' AND ')}` : '';
+
+  // 移し先は、書き込みの文の中で選び直す（確認後に無効化・脱退されても古い候補を使わない）。
+  const CANDIDATE = `SELECT pa.line_account_id FROM pool_accounts pa
+           JOIN line_accounts la ON la.id = pa.line_account_id
+          WHERE pa.pool_id = traffic_pools.id AND pa.line_account_id != ? AND pa.is_active = 1 AND la.is_active = 1
+          ORDER BY pa.created_at ASC LIMIT 1`;
 
   const statements: D1PreparedStatement[] = [];
   for (const pool of pools.results) {
     const next = await db
       .prepare(
         // 無効なアカウントを代表にすると流入リンクが使えなくなるので、有効なものだけ。
-        `SELECT pa.line_account_id FROM pool_accounts pa
-           JOIN line_accounts la ON la.id = pa.line_account_id
-          WHERE pa.pool_id = ? AND pa.line_account_id != ? AND pa.is_active = 1 AND la.is_active = 1
-          ORDER BY pa.created_at ASC LIMIT 1`,
+        CANDIDATE.replace('traffic_pools.id', '?'),
       )
       .bind(pool.id, id)
       .first<{ line_account_id: string }>();
@@ -350,15 +372,20 @@ export async function deleteLineAccount(
       statements.push(
         db
           .prepare(
-            `UPDATE traffic_pools SET active_account_id = ?, updated_at = ?
-              WHERE id = ? AND active_account_id = ?`,
+            // updated_at は触らない（利用者の編集と区別し、自動作成のままの印にする）。
+            `UPDATE traffic_pools SET active_account_id = (${CANDIDATE})
+              WHERE id = ? AND active_account_id = ? AND EXISTS (${CANDIDATE})${guard}`,
           )
-          .bind(next.line_account_id, jstNow(), pool.id, id),
+          .bind(id, pool.id, id, id, ...guardParams),
       );
       continue;
     }
+    // 自動作成のまま手を加えていない main プール（登録 API が作る名前・有効・未更新）
+    // だけを片付ける。名前や稼働状態を変えたプールは利用者の設定なので消さない。
+    const autoCreated =
+      pool.slug === 'main' && pool.name === AUTO_MAIN_POOL_NAME && pool.is_active === 1 && pool.created_at === pool.updated_at;
     const inUse =
-      pool.slug !== 'main' ||
+      !autoCreated ||
       (await db.prepare(`SELECT 1 AS found FROM line_accounts WHERE id != ? LIMIT 1`).bind(id).first()) ||
       (await db.prepare(`SELECT 1 AS found FROM entry_routes WHERE pool_id = ? LIMIT 1`).bind(pool.id).first());
     if (inUse) blockers.push(`流入プール「${pool.name}」`);
@@ -370,19 +397,24 @@ export async function deleteLineAccount(
           .prepare(
             `DELETE FROM traffic_pools
               WHERE id = ? AND active_account_id = ?
+                AND slug = 'main' AND name = ? AND is_active = 1 AND created_at = updated_at
                 AND NOT EXISTS (SELECT 1 FROM entry_routes WHERE pool_id = traffic_pools.id)
-                AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)`,
+                AND NOT EXISTS (SELECT 1 FROM line_accounts WHERE id != ?)${guard}`,
           )
-          .bind(pool.id, id, id),
+          .bind(pool.id, id, AUTO_MAIN_POOL_NAME, id, ...guardParams),
       );
     }
   }
 
   if (blockers.length > 0) return { deleted: false, blockers };
 
-  statements.push(db.prepare(`DELETE FROM line_accounts WHERE id = ?`).bind(id));
+  statements.push(db.prepare(`DELETE FROM line_accounts WHERE id = ?${guard}`).bind(id, ...guardParams));
   // batch は1つのトランザクション。削除が失敗すればプールの変更も戻る。
-  await db.batch(statements);
+  const results = await db.batch(statements);
+  if (pools.results.length > 0 && results[results.length - 1]?.meta?.changes === 0) {
+    // 確認のあとに参照が増えた。全ての文が同じ条件を持つので、何も変わっていない。
+    return { deleted: false, blockers: ['直前に追加されたデータ（リッチメニュー・計測リンク・配信予約のいずれか）'] };
+  }
   return { deleted: true };
 }
 
