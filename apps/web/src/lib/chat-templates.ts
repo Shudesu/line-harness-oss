@@ -26,6 +26,7 @@ export function filterInsertableTemplates<T extends InsertableTemplate>(template
 /**
  * 入力中の文面のカーソル位置 (選択範囲があればその部分) にテンプレートの本文を入れる。
  * 挿入後のカーソル位置 (本文の直後) もあわせて返す。位置は文面の長さに丸める。
+ * textarea は改行を LF として数えるので、CRLF を LF に揃えてから位置を計算する。
  */
 export function insertTemplateText(
   current: string,
@@ -33,12 +34,15 @@ export function insertTemplateText(
   selectionStart: number,
   selectionEnd: number,
 ): { value: string; cursor: number } {
-  const clamp = (n: number) => Math.min(Math.max(n, 0), current.length)
+  const toLf = (value: string) => value.replace(/\r\n?/g, '\n')
+  const base = toLf(current)
+  const inserted = toLf(text)
+  const clamp = (n: number) => Math.min(Math.max(n, 0), base.length)
   const start = clamp(Math.min(selectionStart, selectionEnd))
   const end = clamp(Math.max(selectionStart, selectionEnd))
   return {
-    value: current.slice(0, start) + text + current.slice(end),
-    cursor: start + text.length,
+    value: base.slice(0, start) + inserted + base.slice(end),
+    cursor: start + inserted.length,
   }
 }
 

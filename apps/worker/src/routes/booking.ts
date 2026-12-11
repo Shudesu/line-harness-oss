@@ -31,7 +31,6 @@ import {
 } from '../services/booking-idempotency.js';
 import { sendBookingNotification } from '../services/booking-notifier.js';
 import { insertConfirmationReminders } from '../services/booking-confirm.js';
-import { cancelMeetConsultation } from '../services/meet-consultation-reminders.js';
 import { attachTagAndFireSideEffects } from '../services/friend-tag-attach.js';
 import {
   DEFAULT_ACCOUNT_SETTINGS,
@@ -1644,10 +1643,10 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const b = await c.req.json<{ action: BookingAction }>();
   const row = await c.env.DB
     .prepare(
-      `SELECT id, status, starts_at, external_event_id FROM bookings WHERE id = ? AND line_account_id = ?`,
+      `SELECT id, status, starts_at FROM bookings WHERE id = ? AND line_account_id = ?`,
     )
     .bind(id, accountId)
-    .first<{ id: string; status: BookingStatus; starts_at: string; external_event_id: string | null }>();
+    .first<{ id: string; status: BookingStatus; starts_at: string }>();
   if (!row) return c.json({ error: 'not_found' }, 404);
   if (!canTransition(row.status, b.action)) {
     return c.json({ error: 'invalid_transition' }, 409);
@@ -1655,14 +1654,36 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const next = nextStatus(row.status, b.action);
   // 条件付き UPDATE: 同時 PATCH の race を防ぐ。changes=0 のときは別オペレータが先に
   // 状態を変えたので 409 を返し、副作用（reminders 作成・通知）は走らせない。
-  const updateResult = await c.env.DB
-    .prepare(
-      `UPDATE bookings SET status = ?, decided_at = ?,
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
-        WHERE id = ? AND status = ?`,
-    )
-    .bind(next, new Date().toISOString(), id, row.status)
-    .run();
+  const db = c.env.DB;
+  const decidedAt = new Date().toISOString();
+  const updateBooking = db.prepare(
+    `UPDATE bookings SET status = ?, decided_at = ?,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
+       WHERE id = ? AND status = ?`,
+  ).bind(next, decidedAt, id, row.status);
+  const isCancellation = next === 'cancelled' || next === 'expired';
+  // Read the current event link inside the transaction. Guard each reminder
+  // update with the same transition condition, then change the booking last.
+  const currentBooking = 'SELECT external_event_id FROM bookings WHERE id = ? AND status = ?';
+  const updateResult = isCancellation
+    ? (await db.batch([
+      db.prepare(
+        `UPDATE booking_reminders SET status='cancelled'
+          WHERE booking_id = ? AND status = 'pending' AND EXISTS (${currentBooking})`,
+      ).bind(id, id, row.status),
+      db.prepare(
+        `UPDATE meet_consultation_reminders SET status='cancelled', updated_at=?
+          WHERE consultation_id = (
+            SELECT id FROM meet_consultations WHERE external_event_id = (${currentBooking})
+          ) AND status IN ('pending','failed')`,
+      ).bind(decidedAt, id, row.status),
+      db.prepare(
+        `UPDATE meet_consultations SET status='cancelled', updated_at=?
+          WHERE external_event_id = (${currentBooking})`,
+      ).bind(decidedAt, id, row.status),
+      updateBooking,
+    ]))[3]
+    : await updateBooking.run();
   if ((updateResult.meta?.changes ?? 0) === 0) {
     return c.json({ error: 'concurrent_update' }, 409);
   }
@@ -1689,24 +1710,7 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
         console.error('booking notify (rejected) failed:', err),
       ),
     );
-  } else if (next === 'cancelled' || next === 'expired') {
-    await c.env.DB
-      .prepare(
-        `UPDATE booking_reminders SET status='cancelled' WHERE booking_id = ? AND status = 'pending'`,
-      )
-      .bind(id)
-      .run();
-    // オートウェビナーの即時予約は、予約の Google Calendar 予定 (external_event_id)
-    // に Meet 個別相談とそのリマインドを紐づけている。予約だけ取り消すと相談が
-    // confirmed のまま残り、取り消した相談の Meet 参加リンクが送られ続けるため、
-    // 相談とリマインドも一緒に取り消す。
-    if (row.external_event_id) {
-      try {
-        await cancelMeetConsultation(c.env.DB, row.external_event_id);
-      } catch (error) {
-        console.error('Meet consultation cancel failed:', error);
-      }
-    }
+  } else if (isCancellation) {
     c.executionCtx.waitUntil(
       removeBookingFromGoogle(c.env.DB, googleCredentials(c.env), id).catch((error) =>
         console.error('Google Calendar delete failed:', error),
