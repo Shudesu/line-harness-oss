@@ -11,6 +11,7 @@ import {
   updateScenarioStep,
   deleteScenarioStep,
   enrollFriendInScenario,
+  scenarioAllowedForFriendAccount,
   getFriendById,
   computeNextDeliveryAt,
 } from '@line-crm/db';
@@ -903,6 +904,10 @@ scenarios.post('/api/scenarios/:id/enroll/:friendId', async (c) => {
     }
     if (!friend) {
       return c.json({ success: false, error: 'Friend not found' }, 404);
+    }
+
+    if (!(await scenarioAllowedForFriendAccount(db, friendId, scenario.line_account_id))) {
+      return c.json({ success: false, error: 'Scenario belongs to a different LINE account' }, 409);
     }
 
     const enrollment = await enrollFriendInScenario(db, friendId, scenarioId);

@@ -69,7 +69,12 @@ export interface ImmediatePushOptions {
    * is released so the cron delivers by push on schedule. messages_log
    * rows are stamped delivery_type='reply' automatically.
    */
-  reply?: { client: Pick<LineClient, 'replyMessage'>; replyToken: string };
+  reply?: {
+    client: Pick<LineClient, 'replyMessage'>;
+    replyToken: string;
+    /** Account behind `client`; null when the webhook matched no account row. */
+    lineAccountId?: string | null;
+  };
   /**
    * Skip the 60s messages_log duplicate probe. The follow-webhook friend_add
    * path sets this to preserve its historical semantics: a re-follow within
@@ -85,6 +90,30 @@ export interface ImmediatePushOptions {
    * cascade. Omitted = the event starts a fresh dispatch.
    */
   dispatch?: TagAutomationDispatch;
+}
+
+type SenderAccount = Awaited<ReturnType<typeof getLineAccountById>>;
+
+/**
+ * 送信に使うアカウント。
+ * friend 自身 → 呼び出し側が指定したチャネル → テナントに1本しか無ければその行。
+ * ここで ID を取りこぼすと「正しいチャネルから送られたのに LIFF リンクだけ
+ * 持ち主不明」になり、その友だちがグローバルの LIFF 同意画面へ飛ぶ
+ * （Codex review round 1 の指摘）。トークンと装飾で同じ行を使うのが要点。
+ */
+async function resolveSendAccount(
+  db: D1Database,
+  ctx: ImmediatePushContext,
+  friendAccountId: string | null | undefined,
+  ctxAccount: Awaited<ReturnType<typeof getLineAccountByChannelId>>,
+) {
+  const friendOwnAccount = friendAccountId
+    ? await getLineAccountById(db, friendAccountId)
+    : null;
+  return (
+    (ctx.accountChannelId ? ctxAccount : friendOwnAccount ?? ctxAccount) ??
+    (await resolveDefaultLineAccount(db))
+  );
 }
 
 /**
@@ -143,6 +172,53 @@ export async function pushImmediateFirstStep(
     // this an entry route pointing at a deactivated campaign would still
     // instant-push its first step.
     if (!scenarioRow.is_active) return false;
+    // Cross-account guard: never instant-push a scenario owned by one account
+    // out of another account's bot. The sender is the caller-verified channel
+    // when there is one (LIFF/OAuth can run before the follow webhook rebinds
+    // the friend row), otherwise the friend's own account. A UUID-linked friend
+    // elsewhere does not help here: this call pushes to `friendId`. The check
+    // precedes claim/enroll, and covers 'every-click' re-pushes too.
+    const scenarioAccountId = scenarioRow.line_account_id;
+    // For a bound scenario this exact row is also what the send below uses, so
+    // a concurrent follow rebinding the friend row cannot swap the sender.
+    let boundSender: SenderAccount = null;
+    if (scenarioAccountId) {
+      const owner = await getLineAccountById(db, scenarioAccountId);
+      // A reply goes out through the webhook's client, so the webhook's account
+      // is the sender whatever the friend row says. Otherwise resolve it the
+      // way the push below does.
+      let senderId: string | null = options?.reply?.lineAccountId ?? null;
+      let resolved: SenderAccount = null;
+      if (!options?.reply || options.reply.lineAccountId === undefined) {
+        const [friendRow, ctxRow] = await Promise.all([
+          getFriendById(db, friendId),
+          ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
+        ]);
+        resolved = await resolveSendAccount(db, ctx, friendRow?.line_account_id, ctxRow);
+        senderId = resolved?.id ?? null;
+      }
+      // No account means the default token is used: allow it only when that
+      // token is the scenario account's own.
+      const ownsSender = senderId
+        ? senderId === scenarioAccountId
+        : owner?.channel_access_token === ctx.defaultAccessToken;
+      if (!ownsSender) {
+        console.error(
+          `[immediate-first-step] cross-account push blocked: scenario=${scenarioId} ` +
+            `(account=${scenarioAccountId}) sender=${senderId ?? 'default token'} friend=${friendId}`,
+        );
+        return false;
+      }
+      boundSender = resolved ?? owner;
+      // Without its own token the send below would fall back to another bot's.
+      if (!options?.reply && !boundSender?.channel_access_token?.trim()) {
+        console.error(
+          `[immediate-first-step] scenario account has no access token: scenario=${scenarioId} ` +
+            `account=${scenarioAccountId}`,
+        );
+        return false;
+      }
+    }
     const steps = scenarioRow.steps;
     if (!steps[0]) return false;
 
@@ -316,7 +392,10 @@ export async function pushImmediateFirstStep(
       if (await isRecentDuplicate()) return false;
 
       // INSERT OR IGNORE — null on re-clicks (already enrolled), still push.
-      const enrollment = await enrollFriendInScenario(db, friendId, scenarioId);
+      // The guard above proved the sender is the scenario's own account.
+      const enrollment = scenarioAccountId
+        ? await enrollFriendInScenario(db, friendId, scenarioId, { senderAccountId: scenarioAccountId })
+        : await enrollFriendInScenario(db, friendId, scenarioId);
       const row = enrollment ?? (await lookupEnrollment());
       if (row && row.current_step_order < firstStep.step_order) {
         // This click owes step 1 to the enrollment — join the claim protocol
@@ -360,17 +439,10 @@ export async function pushImmediateFirstStep(
       resolveStepContent(db, firstStep),
       ctx.accountChannelId ? getLineAccountByChannelId(db, ctx.accountChannelId) : null,
     ]);
-    // 送信に使うアカウントを、変数展開・装飾より前に1回だけ決める。
-    // friend 自身 → 呼び出し側が指定したチャネル → テナントに1本しか無ければその行。
-    // ここで ID を取りこぼすと「正しいチャネルから送られたのに LIFF リンクだけ
-    // 持ち主不明」になり、その友だちがグローバルの LIFF 同意画面へ飛ぶ
-    // （Codex review round 1 の指摘）。トークンと装飾で同じ行を使うのが要点。
-    const friendOwnAccount = friend.line_account_id
-      ? await getLineAccountById(db, friend.line_account_id)
-      : null;
-    const sendAccount =
-      (ctx.accountChannelId ? ctxAccount : friendOwnAccount ?? ctxAccount) ??
-      (await resolveDefaultLineAccount(db));
+    // 送信に使うアカウントを、変数展開・装飾より前に1回だけ決める（resolveSendAccount）。
+    const sendAccount = scenarioAccountId
+      ? boundSender
+      : await resolveSendAccount(db, ctx, friend.line_account_id, ctxAccount);
 
     const expanded = expandVariables(
       resolved.messageContent,
@@ -391,7 +463,9 @@ export async function pushImmediateFirstStep(
       resolved.messageType,
       expanded,
       ctx.workerUrl,
-      { lineAccountId: friend.line_account_id ?? sendAccount?.id ?? null, friendId },
+      // A bound scenario's links belong to its own account even while the
+      // friend row still points elsewhere.
+      { lineAccountId: scenarioAccountId ?? friend.line_account_id ?? sendAccount?.id ?? null, friendId },
     );
     const sentMessages = buildMessages(decorated.messageType, decorated.content, buildMessage);
 
