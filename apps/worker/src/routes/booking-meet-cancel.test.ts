@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, test } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { LineClient } from '@line-crm/line-sdk';
 import { readFileSync } from 'node:fs';
 import { URL as NodeURL } from 'node:url';
 import { Hono } from 'hono';
@@ -44,12 +45,15 @@ function seed(sqlite: Database.Database, externalEventId: string | null) {
 async function cancelBooking(db: D1Database) {
   const app = new Hono();
   app.route('/', booking);
-  return app.request(
+  const backgroundTasks: Promise<unknown>[] = [];
+  const response = await app.request(
     `/api/booking/admin/requests/booking-1?account_id=${ACCOUNT}`,
     { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'cancel' }) },
     { DB: db },
-    { waitUntil: () => {}, passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext,
+    { waitUntil: (task: Promise<unknown>) => backgroundTasks.push(task), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext,
   );
+  await Promise.all(backgroundTasks);
+  return response;
 }
 
 describe('PATCH /api/booking/admin/requests/:id cancel', () => {
@@ -57,8 +61,14 @@ describe('PATCH /api/booking/admin/requests/:id cancel', () => {
   let sqlite: Database.Database;
 
   beforeEach(() => {
+    vi.spyOn(LineClient.prototype, 'pushMessage').mockResolvedValue(undefined);
     ({ db, sqlite } = sqliteD1());
     sqlite.exec(readFileSync(new NodeURL('../../../../packages/db/bootstrap.sql', import.meta.url), 'utf8'));
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    sqlite.close();
   });
 
   test('cancels the linked Meet consultation and its pending reminders', async () => {
@@ -83,12 +93,20 @@ describe('PATCH /api/booking/admin/requests/:id cancel', () => {
       .toEqual([{ status: 'cancelled' }]);
   });
 
-  test('still cancels a booking that has no calendar event', async () => {
+  test('notifies the customer once when staff cancel a confirmed booking without a calendar event', async () => {
     seed(sqlite, null);
 
     const res = await cancelBooking(db);
 
     expect(res.status).toBe(200);
     expect(sqlite.prepare('SELECT status FROM bookings WHERE id = ?').get('booking-1')).toEqual({ status: 'cancelled' });
+
+    const retry = await cancelBooking(db);
+    expect(retry.status).toBe(409);
+    expect(LineClient.prototype.pushMessage).toHaveBeenCalledTimes(1);
+    expect(LineClient.prototype.pushMessage).toHaveBeenCalledWith('U-meet', [{
+      type: 'text',
+      text: 'お店の都合により、ご予約がキャンセルされました。\nメニュー: consultation\n担当: Staff\n日時: 2026-08-10 19:00',
+    }]);
   });
 });

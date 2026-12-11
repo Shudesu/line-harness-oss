@@ -259,7 +259,7 @@ async function resolveFriendId(
 async function notifyForBooking(
   db: D1Database,
   bookingId: string,
-  kind: 'requested' | 'approved' | 'rejected',
+  kind: 'requested' | 'approved' | 'rejected' | 'cancelled',
 ): Promise<void> {
   const row = await db
     .prepare(
@@ -1712,6 +1712,13 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
         console.error('Google Calendar delete failed:', error),
       ),
     );
+    if (next === 'cancelled') {
+      c.executionCtx.waitUntil(
+        notifyForBooking(c.env.DB, id, 'cancelled').catch((err) =>
+          console.error('booking notify (cancelled) failed:', err),
+        ),
+      );
+    }
   }
 
   return c.json({ status: next });
