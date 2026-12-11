@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { enqueueFollowingMileageMilestones, getMileageSummaryForFriend } from '../src/mileage.js';
+import { enqueueFollowingMileageMilestones, getMileageSummaryForFriend, postMileageEntry } from '../src/mileage.js';
 
 type Query = { sql: string; params: unknown[] };
 async function capture(friend: string): Promise<Query[]> {
@@ -63,4 +63,32 @@ it('keeps the caught-up follow-milestone job at a fixed SQL count and linear in 
   expect(report.unit).toBe('sqlite_vm_instructions_not_d1_rows');
   expect(report.caught_up.map((r: { scale: number }) => r.scale)).toEqual([1, 100, 1000]);
   console.info('milestone-cost-report', JSON.stringify(report));
+}, 130_000);
+
+it('keeps the referral duplicate check independent of the introducer history', async () => {
+  const queries: Query[] = [];
+  const db = { prepare(sql: string) { return { bind(...params: unknown[]) {
+    return {
+      async run() { queries.push({ sql, params }); return { success: true }; },
+      async first() { return { id: 'synthetic' }; },
+    };
+  } }; } } as unknown as D1Database;
+  await postMileageEntry(db, {
+    beneficiaryFriendId: 'target', beneficiaryUserId: 'target-user', mileageRuleId: 'rule-1',
+    entryType: 'grant', amount: 50, reason: 'Synthetic', source: 'test',
+    idempotencyKey: 'rule:rule-1:referrer:user:target-user:referred:user:newcomer',
+    metadata: { ruleId: 'rule-1', beneficiaryType: 'referrer',
+      referredFriendId: 'newcomer-friend', referredUserId: 'newcomer' },
+  });
+  // Program bootstrap plus one guarded insert.
+  expect(queries).toHaveLength(2);
+  const result = spawnSync('python3', [fileURLToPath(new URL('./helpers/referral-cost-probe.py', import.meta.url))], {
+    input: JSON.stringify({ schema: readFileSync(new URL('../bootstrap.sql', import.meta.url), 'utf8'),
+      query: queries[1] }), encoding: 'utf8', timeout: 120_000, maxBuffer: 2_000_000,
+  });
+  expect(result.error, result.stderr).toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
+  const report = JSON.parse(result.stdout);
+  expect(report.introducer_history.map((r: { scale: number }) => r.scale)).toEqual([1, 100, 1000]);
+  console.info('referral-cost-report', JSON.stringify(report));
 }, 130_000);
