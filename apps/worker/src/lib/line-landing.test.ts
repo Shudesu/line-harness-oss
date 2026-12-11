@@ -15,7 +15,7 @@ describe('LINE landing presentation', () => {
 
   it.each(['iPhone', 'iPad', 'iPod'])('offers the iOS long-press hint on %s', (ua) => {
     const html = renderLineMobileLanding(ua, TARGET, '/r/campaign/help');
-    expect(html).toContain('<p class="msg">LINE で開く</p>');
+    expect(html).toContain('<p class="msg">友達追加して始める</p>');
     expect(html).toContain(`href="${TARGET}"`);
     expect(html).toContain('<strong>長押し</strong>');
     expect(html).toContain('href="/r/campaign/help"');
@@ -23,6 +23,7 @@ describe('LINE landing presentation', () => {
 
   it('keeps the Android intent and HTTPS fallback', () => {
     const html = renderLineMobileLanding('Android Mobile', TARGET);
+    expect(html).toContain('<p class="msg">LINE で開く</p>');
     expect(html).toContain('href="intent://liff.line.me/1234-Test?ref=campaign#Intent;');
     expect(html).toContain('package=jp.naver.line.android;');
     expect(html).toContain(`S.browser_fallback_url=${encodeURIComponent(TARGET)};end`);

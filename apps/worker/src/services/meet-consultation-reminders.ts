@@ -23,17 +23,6 @@ export interface MeetReminderDeliveryOptions {
   proxyDispatch?: HarnessProxyDispatch;
 }
 
-interface MeetConsultationRow {
-  id: string;
-  external_event_id: string;
-  friend_id: string;
-  title: string;
-  starts_at: string;
-  ends_at: string;
-  meet_url: string;
-  status: 'confirmed' | 'cancelled' | 'completed';
-}
-
 interface DueMeetReminderRow {
   id: string;
   consultation_id: string;
@@ -122,23 +111,48 @@ export async function registerMeetConsultation(
     .first<{ id: string }>();
   if (!friend) throw new Error('friend not found or not following');
 
-  const existing = await db
-    .prepare('SELECT * FROM meet_consultations WHERE external_event_id = ?')
-    .bind(input.externalEventId)
-    .first<MeetConsultationRow>();
-  const consultationId = existing?.id ?? crypto.randomUUID();
   const normalizedStart = start.toISOString();
   const normalizedEnd = end.toISOString();
-  const scheduleChanged = Boolean(
-    existing &&
-    (existing.friend_id !== input.friendId ||
-      existing.starts_at !== normalizedStart ||
-      existing.ends_at !== normalizedEnd ||
-      existing.meet_url !== input.meetUrl),
-  );
   const nowIso = now.toISOString();
+  const schedules = calculateMeetReminderSchedule(normalizedStart, now);
+  const expectedKinds = new Set(schedules.map((item) => item.kind));
 
-  await db
+  // 変更の判定と書き込みは1つの D1 batch（トランザクション）の中で行う。batch の外で
+  // 読んだ値に頼ると、同じ予定の並行した変更でリマインドだけが古いまま残る。
+  // 判定には更新前の相談を使うので、既存リマインドの更新は相談の upsert より先に並べる。
+  const statements: D1PreparedStatement[] = [];
+  for (const item of schedules) {
+    // id は送信時の X-Line-Retry-Key でもある。日程・宛先・Meet URL が変わったのに
+    // 同じ id のまま送ると、LINE は 24時間以内の同じキーを受理済み (409) として扱い、
+    // 新しい内容は届かないまま sent になる。内容が変わるときは新しい id を振る。
+    // 送る内容を決めるのは宛先・開始日時・Meet URL だけ。終了時刻は本文にも送信時刻にも
+    // 使わないので、終了時刻だけの変更では送信済みのリマインドを作り直さない。
+    statements.push(db
+      .prepare(
+        `UPDATE meet_consultation_reminders
+            SET id=?, scheduled_at=?, status='pending', retry_count=0, sent_at=NULL,
+                last_error=NULL, updated_at=?
+          WHERE kind=? AND consultation_id=(
+            SELECT id FROM meet_consultations
+             WHERE external_event_id=? AND (friend_id<>? OR starts_at<>? OR meet_url<>?))`,
+      )
+      .bind(
+        crypto.randomUUID(), item.scheduledAt, nowIso, item.kind,
+        input.externalEventId, input.friendId, normalizedStart, input.meetUrl,
+      ));
+    // 内容が同じまま取り消し → 再登録した場合は、二重送信を防ぐため id を保つ。
+    statements.push(db
+      .prepare(
+        `UPDATE meet_consultation_reminders
+            SET scheduled_at=?, status='pending', retry_count=0, sent_at=NULL,
+                last_error=NULL, updated_at=?
+          WHERE kind=? AND status='cancelled'
+            AND consultation_id=(SELECT id FROM meet_consultations WHERE external_event_id=?)`,
+      )
+      .bind(item.scheduledAt, nowIso, item.kind, input.externalEventId));
+  }
+
+  statements.push(db
     .prepare(
       `INSERT INTO meet_consultations
         (id, external_event_id, friend_id, title, starts_at, ends_at, meet_url, status, created_at, updated_at)
@@ -153,7 +167,7 @@ export async function registerMeetConsultation(
          updated_at=excluded.updated_at`,
     )
     .bind(
-      consultationId,
+      crypto.randomUUID(),
       input.externalEventId,
       input.friendId,
       input.title,
@@ -162,58 +176,38 @@ export async function registerMeetConsultation(
       input.meetUrl,
       nowIso,
       nowIso,
-    )
-    .run();
+    ));
 
-  const schedules = calculateMeetReminderSchedule(normalizedStart, now);
-  const expectedKinds = new Set(schedules.map((item) => item.kind));
   for (const item of schedules) {
-    const reminder = await db
+    statements.push(db
       .prepare(
-        'SELECT id, status FROM meet_consultation_reminders WHERE consultation_id = ? AND kind = ?',
+        `INSERT INTO meet_consultation_reminders
+          (id, consultation_id, kind, scheduled_at, status, retry_count, created_at, updated_at)
+         SELECT ?, id, ?, ?, 'pending', 0, ?, ? FROM meet_consultations WHERE external_event_id=?
+         ON CONFLICT(consultation_id, kind) DO NOTHING`,
       )
-      .bind(consultationId, item.kind)
-      .first<{ id: string; status: string }>();
-    if (!reminder) {
-      await db
-        .prepare(
-          `INSERT INTO meet_consultation_reminders
-            (id, consultation_id, kind, scheduled_at, status, retry_count, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)`,
-        )
-        .bind(crypto.randomUUID(), consultationId, item.kind, item.scheduledAt, nowIso, nowIso)
-        .run();
-    } else if (scheduleChanged || reminder.status === 'cancelled') {
-      // id は送信時の X-Line-Retry-Key でもある。日程・宛先・Meet URL が変わったのに
-      // 同じ id のまま送ると、LINE は 24時間以内の同じキーを受理済み (409) として扱い、
-      // 新しい内容は届かないまま sent になる。内容が変わるときは新しい id を振る。
-      // 内容が同じまま取り消し → 再登録した場合は、二重送信を防ぐため id を保つ。
-      await db
-        .prepare(
-          `UPDATE meet_consultation_reminders
-              SET id=?, scheduled_at=?, status='pending', retry_count=0, sent_at=NULL,
-                  last_error=NULL, updated_at=?
-            WHERE id=?`,
-        )
-        .bind(scheduleChanged ? crypto.randomUUID() : reminder.id, item.scheduledAt, nowIso, reminder.id)
-        .run();
-    }
+      .bind(crypto.randomUUID(), item.kind, item.scheduledAt, nowIso, nowIso, input.externalEventId));
   }
 
   // 直前への日程変更などで不要になった種類は送らない。
   for (const kind of ['day_before', 'hour_before'] as const) {
     if (expectedKinds.has(kind)) continue;
-    await db
+    statements.push(db
       .prepare(
         `UPDATE meet_consultation_reminders
             SET status='cancelled', updated_at=?
-          WHERE consultation_id=? AND kind=? AND status IN ('pending','failed')`,
+          WHERE kind=? AND status IN ('pending','failed')
+            AND consultation_id=(SELECT id FROM meet_consultations WHERE external_event_id=?)`,
       )
-      .bind(nowIso, consultationId, kind)
-      .run();
+      .bind(nowIso, kind, input.externalEventId));
   }
+  await db.batch(statements);
 
-  return { id: consultationId, reminders: schedules };
+  const saved = await db
+    .prepare('SELECT id FROM meet_consultations WHERE external_event_id = ?')
+    .bind(input.externalEventId)
+    .first<{ id: string }>();
+  return { id: saved!.id, reminders: schedules };
 }
 
 export async function cancelMeetConsultation(
@@ -247,6 +241,10 @@ export async function processDueMeetConsultationReminders(
   options: MeetReminderDeliveryOptions,
 ): Promise<{ sent: number; failed: number }> {
   const nowIso = options.now.toISOString();
+  // 紐づく予約が取り消し済みなら送らない。Meet 作成中の取り消しでは、
+  // 予約取消後に相談が登録されることがある。
+  // 予約に紐づく予定の ID は予約 ID（UUID）からハイフンを除いたもの
+  // （booking-calendar-sync）。ID を組み戻して主キーで1行だけ読む。
   const due = await db
     .prepare(
       `SELECT r.id, r.consultation_id, r.kind, r.retry_count,
@@ -263,6 +261,16 @@ export async function processDueMeetConsultationReminders(
           AND c.starts_at > ?
           AND f.is_following = 1
           AND la.is_active = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM bookings b
+             WHERE b.id = substr(c.external_event_id, 1, 8) || '-' ||
+                          substr(c.external_event_id, 9, 4) || '-' ||
+                          substr(c.external_event_id, 13, 4) || '-' ||
+                          substr(c.external_event_id, 17, 4) || '-' ||
+                          substr(c.external_event_id, 21)
+               AND b.external_event_id = c.external_event_id
+               AND b.status IN ('cancelled', 'expired')
+          )
         ORDER BY r.scheduled_at ASC
         LIMIT 100`,
     )
