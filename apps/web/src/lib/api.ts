@@ -35,6 +35,7 @@ import type {
   PoolAccount,
 } from '@line-crm/shared'
 import { getApiBase } from './api-base'
+import type { ChatFriendInfoSettings } from './chat-friend-info'
 
 /** Per-account delivery-health snapshot for the dashboard cards. */
 export type AccountDeliveryHealth = {
@@ -621,6 +622,14 @@ export const api = {
       fetchApi<{ success: boolean; error?: string }>('/api/account-settings/tracked-link-base-url', {
         method: 'PUT',
         body: JSON.stringify({ value }),
+      }),
+    /** 個別チャットの「友だち詳細」に表示するメタ情報・タグ (全アカウント共通) */
+    getChatFriendInfo: () =>
+      fetchApi<ApiResponse<ChatFriendInfoSettings>>('/api/account-settings/chat-friend-info'),
+    updateChatFriendInfo: (settings: ChatFriendInfoSettings) =>
+      fetchApi<ApiResponse<ChatFriendInfoSettings>>('/api/account-settings/chat-friend-info', {
+        method: 'PUT',
+        body: JSON.stringify(settings),
       }),
   },
 

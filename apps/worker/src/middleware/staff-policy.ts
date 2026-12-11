@@ -10,6 +10,7 @@ export function staffRolePolicy(env: StaffPolicyEnv = {}): StaffRolePolicy {
 export const STAFF_READ_ROUTES = [
   "/api/auth/passkeys",
   "/api/admin/extensions",
+  "/api/account-settings/chat-friend-info",
   "/api/auth/session",
   "/api/auto-replies",
   "/api/auto-replies/:id",
