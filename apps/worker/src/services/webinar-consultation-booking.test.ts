@@ -36,6 +36,7 @@ interface DbOptions {
     meet_url: string | null;
   } | null;
   insertChanges?: number;
+  statusAfterProvisioning?: string;
 }
 
 function fakeDb(options: DbOptions = {}): D1Database {
@@ -57,6 +58,9 @@ function fakeDb(options: DbOptions = {}): D1Database {
         }
         if (sql.includes('SELECT ends_at, external_event_id')) {
           return { ends_at: '2026-08-20T01:15:00.000Z', external_event_id: 'event-existing' };
+        }
+        if (sql.includes('SELECT status FROM bookings')) {
+          return { status: options.statusAfterProvisioning ?? 'confirmed' };
         }
         if (sql.includes('SELECT f.line_user_id')) {
           return { line_user_id: 'U123', channel_access_token: 'line-token' };
@@ -210,6 +214,17 @@ describe('bookWebinarConsultation', () => {
     })).rejects.toBeInstanceOf(WebinarConsultationError);
     const prepare = db.prepare as unknown as ReturnType<typeof vi.fn>;
     expect(prepare.mock.calls.some(([sql]) => String(sql).includes("status='cancelled'"))).toBe(true);
+    expect(mocks.pushViaHarnessProxy).not.toHaveBeenCalled();
+  });
+
+  test('Meet作成中に取り消された予約は相談と予定を後始末し、確定通知を送らない', async () => {
+    await expect(bookWebinarConsultation(fakeDb({ statusAfterProvisioning: 'cancelled' }), {
+      ...base,
+      startsAt: '2026-08-20T01:00:00.000Z',
+      proxyBaseUrl: 'https://worker.example.com',
+    })).rejects.toBeInstanceOf(WebinarConsultationError);
+    expect(mocks.cancelMeetConsultation).toHaveBeenCalledWith(expect.anything(), 'event-1', base.now);
+    expect(mocks.removeBookingFromGoogle).toHaveBeenCalled();
     expect(mocks.pushViaHarnessProxy).not.toHaveBeenCalled();
   });
 
