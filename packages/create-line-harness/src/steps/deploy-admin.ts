@@ -112,8 +112,11 @@ export async function deployAdmin(
           { tty: true },
         );
         projectSpinner.start("Pages プロジェクト準備中...");
-      } else {
-        // Already exists, that's fine
+      } else if (
+        !(error instanceof WranglerError && /already exists/i.test(`${error.message}\n${error.stderr}`))
+      ) {
+        projectSpinner.stop("Pages プロジェクト作成失敗");
+        throw error;
       }
     }
     projectSpinner.stop("Pages プロジェクト準備完了");
