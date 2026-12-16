@@ -18,6 +18,7 @@ import { api } from '@/lib/api'
 import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
 import CcPromptButton from '@/components/cc-prompt-button'
+import { findMissingActionParam, friendlyAutomationError } from './automation-form-guidance'
 import { summarizeAutomationActions } from './automation-action-summary'
 
 type AutomationEventType = 'friend_add' | 'tag_change' | 'score_threshold' | 'cv_fire' | 'message_received' | 'postback_received' | 'calendar_booked'
@@ -78,7 +79,7 @@ const initialForm: CreateFormState = {
   name: '',
   description: '',
   eventType: 'friend_add',
-  actionsJson: '[\n  {\n    "type": "add_tag",\n    "params": {}\n  }\n]',
+  actionsJson: '[\n  {\n    "type": "add_tag",\n    "params": { "tagId": "" }\n  }\n]',
   conditionsJson: '{}',
   priority: 0,
 }
@@ -180,6 +181,11 @@ export default function AutomationsPage() {
       return
     }
 
+    const missing = Array.isArray(parsedActions) ? findMissingActionParam(parsedActions) : null
+    if (missing) {
+      setFormError(missing)
+      return
+    }
     setSaving(true)
     setFormError('')
     try {
@@ -196,7 +202,7 @@ export default function AutomationsPage() {
         setForm({ ...initialForm })
         await loadAutomations()
       } else {
-        setFormError(res.error)
+        setFormError(friendlyAutomationError(res.error))
       }
     } catch {
       setFormError('作成に失敗しました')
@@ -210,7 +216,7 @@ export default function AutomationsPage() {
     setError('')
     try {
       const response = await api.automations.update(automation.id, { isActive: !automation.isActive })
-      if (!response.success) setError(response.error)
+      if (!response.success) setError(friendlyAutomationError(response.error))
       else await loadAutomations()
     } catch {
       setError('ステータスの変更に失敗しました')
@@ -233,7 +239,7 @@ export default function AutomationsPage() {
         await updateActive(pendingAction.automation)
       } else {
         const response = await api.automations.delete(pendingAction.automation.id)
-        if (!response.success) setError(response.error)
+        if (!response.success) setError(friendlyAutomationError(response.error))
         else await loadAutomations()
       }
       setPendingAction(null)
@@ -345,7 +351,7 @@ export default function AutomationsPage() {
               rows={6}
               value={form.actionsJson}
               onValueChange={(value) => setForm({ ...form, actionsJson: value })}
-              description="複数の処理を配列で指定します。"
+              description={'まず "tagId" に、付けたいタグのIDを入れてください（タグ画面で確認できます）。'}
             />
             <InputArea
               label="条件（JSON）"
@@ -360,7 +366,7 @@ export default function AutomationsPage() {
               value={form.priority}
               onChange={(event) => setForm({ ...form, priority: Number.parseInt(event.target.value, 10) || 0 })}
             />
-            {formError ? <Banner size="sm" variant="error" title="作成できません" description={formError} /> : null}
+            {formError ? <Banner size="sm" variant="error" title="まず、ここを直してください" description={formError} /> : null}
             <div className="flex justify-end gap-2">
               <Dialog.Close render={(props) => <Button {...props} type="button" variant="secondary" disabled={saving}>キャンセル</Button>} />
               <Button type="submit" variant="primary" icon={LightningIcon} loading={saving}>作成</Button>
