@@ -154,7 +154,9 @@ function AccountSwitcher() {
           </div>
           <CaretDownIcon className={`ml-auto shrink-0 text-kumo-subtle transition-transform ${open ? 'rotate-180' : ''}`} size={16} />
         </DropdownMenu.Trigger>
-        <DropdownMenu.Content align="start" className="min-w-56">
+        {/* Kumo forwards style to the Positioner, but className to the inner Popup.
+            The portalled Positioner must sit above the mobile sidebar (z-50). */}
+        <DropdownMenu.Content align="start" className="min-w-56" style={{ zIndex: 60 }}>
           <DropdownMenu.Group>
             <DropdownMenu.Label>切り替えるLINEアカウント</DropdownMenu.Label>
             {accounts.map((account) => {
