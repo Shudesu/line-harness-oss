@@ -108,8 +108,8 @@ export default function LoginPage() {
         {passkeyEnabled&&<Button className="w-full mb-4" disabled={loading} onClick={()=>void loginWithPasskey()}>パスキーでログイン</Button>}
         {magicEnabled&&<div className="mb-4 space-y-2"><Input type="email" aria-label="メールアドレス" value={email} onChange={e=>setEmail(e.target.value)} placeholder="メールアドレス"/><Button disabled={loading||!email} onClick={()=>void requestMagic()}>ログイン用リンクを送る</Button>{notice&&<p>{notice}</p>}</div>}
         {accessLogin && <a className="block border rounded p-3 mb-4 text-center" href={accessLogin}>Cloudflare Access でログイン</a>}
-        {keyMode==='break-glass' && <Banner variant="alert" title="緊急復旧用ログイン">オーナーの現在のAPIキーのみ利用でき、セッションは最大1時間です。</Banner>}
-        {keyMode==='disabled' && <Banner variant="secondary" title="APIキーでのログインは無効です">設定された本人認証からログインしてください。外部連携のAPIキーは引き続き利用できます。</Banner>}
+        {keyMode==='break-glass' && <Banner variant="alert" title="緊急復旧用ログイン" description="オーナーの現在のAPIキーのみ利用でき、セッションは最大1時間です。" />}
+        {keyMode==='disabled' && <Banner variant="secondary" title="APIキーでのログインは無効です" description="設定された本人認証からログインしてください。外部連携のAPIキーは引き続き利用できます。" />}
         {keyMode!=='disabled' && <form onSubmit={handleLogin}>
           <div className="mb-4">
             <Input
