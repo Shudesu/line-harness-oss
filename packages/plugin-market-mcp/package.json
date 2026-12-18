@@ -1,0 +1,26 @@
+{
+  "name": "@line-harness/plugin-market-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that lets AI agents check and submit plugins to the L Harness Plugin Market",
+  "type": "module",
+  "bin": { "line-harness-plugin-market-mcp": "./dist/index.js" },
+  "main": "./dist/index.js",
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --root ../.. packages/plugin-market-mcp"
+  },
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.0.0"
+  }
+}

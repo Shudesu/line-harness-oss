@@ -61,6 +61,8 @@ API URLは**自分のL Harness本体**を指定し、LINE送信を `api.line.me`
 
 [掲載申請フォーム](https://github.com/Shudesu/line-harness-oss/issues/new?template=plugin-submission.yml)から、ソースURL・導入手順・ライセンス・動作確認したバージョン・利用データを記載して申請します。申請は公開Issueになるので、APIキーや顧客データは記載しないでください。
 
+AIエージェントから申請する場合は [MCPで申請する](./submit-with-agent.md) を使うと、点検から申請までを自動で進められます。
+
 掲載は申請後の確認を経てカタログへ追加します。カタログは `apps/web/src/lib/plugin-catalog.ts` で管理し、本体のリリースに同梱します。第三者製の拡張を自動実行する仕組みはありません。
 
 β版は個別セットアップ方式です。ワンクリック導入・課金・自動更新・第三者プラグインの実行隔離は含まれません。公式の稼働プラグイン、開発用テンプレート、SDK、MCPを区別して掲載します。
