@@ -31,4 +31,6 @@ apps/worker/dist/
 .claude/launch.json
 
 .pnpm-store/
+playwright-report/
+test-results/
 __pycache__/

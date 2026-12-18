@@ -6,7 +6,8 @@
     "dev": "next dev --port 3001",
     "build": "next build",
     "start": "next start",
-    "test": "vitest run --config vitest.config.ts"
+    "test": "vitest run --config vitest.config.ts",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@cloudflare/kumo": "2.12.0",
@@ -24,6 +25,7 @@
     "@simplewebauthn/browser": "14.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.66.0",
     "@tailwindcss/postcss": "^4.0.0",
     "@types/node": "25.5.0",
     "@types/react": "^19.0.0",

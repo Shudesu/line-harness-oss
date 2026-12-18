@@ -53,6 +53,8 @@ jobs:
         env:
           NEXT_BASE_PATH: /console
           NEXT_PUBLIC_API_URL: https://example.invalid
+      - run: pnpm --filter web exec playwright install --with-deps chromium webkit
+      - run: pnpm --filter web test:e2e
   plugin-starters:
     runs-on: ubuntu-latest
     strategy:
