@@ -57,8 +57,8 @@ interface TagRow {
 }
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? ''
-// 軌道の LP。?r=経路コード で開くと、LP の LINE 登録ボタンがその経路の友だち追加になる
-const LP_LINK_BASE = 'https://asakatsu.kidou.co/?r='
+// NORMITY の LP（normity.jp/join）。?r=経路コード で開くと、LP の LINE 登録ボタンがその経路の友だち追加になる
+const LP_LINK_BASE = 'https://normity.jp/join?r='
 // 経路リンクで付けられるタグ（流入の印）の名前の頭
 function inflowTagPrefix(intern: boolean) {
   return intern ? 'ズ_流入_' : '軌_流入_'
