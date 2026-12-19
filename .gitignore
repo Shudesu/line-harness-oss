@@ -34,3 +34,7 @@ apps/worker/dist/
 playwright-report/
 test-results/
 __pycache__/
+
+# Local rollout state (snapshots/receipts) must never be committed
+.local/
+personal-rollout-report/
