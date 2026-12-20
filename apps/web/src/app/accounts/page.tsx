@@ -13,6 +13,7 @@ import { LayerCard } from '@cloudflare/kumo/components/layer-card'
 import { Loader } from '@cloudflare/kumo/components/loader'
 import { Switch } from '@cloudflare/kumo/components/switch'
 import { api, ApiError } from '@/lib/api'
+import { accountSaveFailure } from '@/lib/account-save-error'
 import { useAccount } from '@/contexts/account-context'
 import Header from '@/components/layout/header'
 import CcPromptButton from '@/components/cc-prompt-button'
@@ -237,8 +238,8 @@ export default function AccountsPage() {
         return
       }
       await reloadAccounts()
-    } catch {
-      setError('状態を更新できませんでした')
+    } catch (err) {
+      setError(accountSaveFailure(err).message)
     } finally {
       setTogglingId(null)
     }
