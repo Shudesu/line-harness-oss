@@ -4,6 +4,7 @@ import {
   getTags,
   getTagsWithCounts,
   createTag,
+  updateTag,
   deleteTag,
   updateTagMileageSettings,
   enqueueHistoricTagMileage,
@@ -114,6 +115,45 @@ tags.post('/api/tags', async (c) => {
       return c.json({ success: false, error: 'tag name already exists' }, 409);
     }
     console.error('POST /api/tags error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// PUT /api/tags/:id - rename and/or recolor a tag in place.
+// References use the tag id, so friend assignments and automation/scenario/
+// rich-menu settings keep working after a rename. Omitted fields are kept.
+tags.put('/api/tags/:id', async (c) => {
+  try {
+    const body = await c.req.json<{ name?: unknown; color?: unknown }>();
+
+    const update: { name?: string; color?: string } = {};
+    if (body.name !== undefined) {
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name) {
+        return c.json({ success: false, error: 'name must be a non-empty string' }, 400);
+      }
+      update.name = name;
+    }
+    if (body.color !== undefined) {
+      const color = typeof body.color === 'string' ? body.color.trim() : '';
+      if (!color) {
+        return c.json({ success: false, error: 'color must be a non-empty string' }, 400);
+      }
+      update.color = color;
+    }
+    if (update.name === undefined && update.color === undefined) {
+      return c.json({ success: false, error: 'name or color is required' }, 400);
+    }
+
+    const tag = await updateTag(c.env.DB, c.req.param('id'), update);
+    if (!tag) return c.json({ success: false, error: 'Not found' }, 404);
+    return c.json({ success: true, data: serializeTag(tag) });
+  } catch (err) {
+    // tags.name has a UNIQUE constraint — surface duplicates as 409, not 500
+    if (err instanceof Error && err.message.includes('UNIQUE constraint')) {
+      return c.json({ success: false, error: 'tag name already exists' }, 409);
+    }
+    console.error('PUT /api/tags/:id error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });

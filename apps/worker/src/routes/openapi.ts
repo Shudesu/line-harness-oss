@@ -443,6 +443,13 @@ const spec = {
       },
     },
     '/api/tags/{id}': {
+      put: {
+        tags: ['Tags'],
+        summary: 'タグ名・色の変更（ID参照は維持）',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: { content: { 'application/json': { schema: { type: 'object', properties: { name: { type: 'string' }, color: { type: 'string' } } } } } },
+        responses: { '200': { description: 'Tag updated' }, '400': { description: 'name or color is required' }, '404': { description: 'Not found' }, '409': { description: 'Tag name already exists' } },
+      },
       delete: {
         tags: ['Tags'],
         summary: 'タグ削除',
