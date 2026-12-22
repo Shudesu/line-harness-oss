@@ -219,6 +219,12 @@ export interface TemplateUsages {
     keyword: string
     lineAccountId: string | null
   }>
+  automations: Array<{
+    id: string
+    name: string
+    eventType: string
+    isActive: boolean
+  }>
   scenarioSteps: Array<{
     scenarioId: string
     scenarioName: string

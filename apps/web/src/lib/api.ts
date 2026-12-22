@@ -901,7 +901,7 @@ export const api = {
         messageContent: string;
         usedBy: {
           autoReplies: Array<{ id: string; keyword: string; matchType: 'exact' | 'contains'; lineAccountId: string | null }>;
-          automations: Array<{ id: string; name: string; eventType: string }>;
+          automations: Array<{ id: string; name: string; eventType: string; isActive: boolean }>;
         };
         createdAt: string;
         updatedAt: string;
@@ -923,6 +923,7 @@ export const api = {
     usages: (id: string) =>
       fetchApi<ApiResponse<{
         autoReplies: Array<{ id: string; keyword: string; lineAccountId: string | null }>;
+        automations: Array<{ id: string; name: string; eventType: string; isActive: boolean }>;
         scenarioSteps: Array<{ scenarioId: string; scenarioName: string; stepId: string; stepOrder: number }>;
       }>>(`/api/templates/${id}/usages`),
   },
