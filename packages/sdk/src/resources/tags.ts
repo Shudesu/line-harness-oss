@@ -1,5 +1,5 @@
 import type { HttpClient } from '../http.js'
-import type { ApiResponse, Tag, CreateTagInput } from '../types.js'
+import type { ApiResponse, Tag, CreateTagInput, UpdateTagInput } from '../types.js'
 
 export class TagsResource {
   constructor(private readonly http: HttpClient) {}
@@ -11,6 +11,11 @@ export class TagsResource {
 
   async create(input: CreateTagInput): Promise<Tag> {
     const res = await this.http.post<ApiResponse<Tag>>('/api/tags', input)
+    return res.data
+  }
+
+  async update(id: string, input: UpdateTagInput): Promise<Tag> {
+    const res = await this.http.put<ApiResponse<Tag>>(`/api/tags/${id}`, input)
     return res.data
   }
 
