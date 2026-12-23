@@ -60,7 +60,7 @@ templates.get('/api/templates/:id', async (c) => {
   }
 });
 
-// GET /api/templates/:id/usages — auto_replies + scenario_steps での使用箇所
+// GET /api/templates/:id/usages — auto_replies + automations + scenario_steps での使用箇所
 templates.get('/api/templates/:id/usages', async (c) => {
   try {
     const templateId = c.req.param('id');
@@ -73,12 +73,7 @@ templates.get('/api/templates/:id/usages', async (c) => {
       return c.json({ success: false, error: 'Template not found' }, 404);
     }
 
-    const autoRepliesResult = await c.env.DB
-      .prepare(
-        `SELECT id, keyword, line_account_id FROM auto_replies WHERE template_id = ?`,
-      )
-      .bind(templateId)
-      .all<{ id: string; keyword: string; line_account_id: string | null }>();
+    const usage = await getTemplateUsage(c.env.DB, templateId);
 
     const scenarioStepsResult = await c.env.DB
       .prepare(
@@ -100,11 +95,12 @@ templates.get('/api/templates/:id/usages', async (c) => {
     return c.json({
       success: true,
       data: {
-        autoReplies: autoRepliesResult.results.map((r) => ({
+        autoReplies: usage.autoReplies.map((r) => ({
           id: r.id,
           keyword: r.keyword,
-          lineAccountId: r.line_account_id ?? null,
+          lineAccountId: r.lineAccountId,
         })),
+        automations: usage.automations,
         scenarioSteps: scenarioStepsResult.results.map((r) => ({
           scenarioId: r.scenario_id,
           scenarioName: r.scenario_name,
