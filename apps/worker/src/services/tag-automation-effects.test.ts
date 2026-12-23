@@ -319,7 +319,7 @@ describe('tag automation side effects with real SQLite and mocked LINE transport
       });
       await processStepDeliveries(s.db, new LineClient('wrong-synthetic-default'));
       expect(s.requests).toEqual([]);
-      expect(s.sqlite.prepare('SELECT status FROM friend_scenarios').all()).toEqual([{ status: 'paused' }]);
+      expect(s.sqlite.prepare('SELECT status FROM friend_scenarios').all()).toEqual([]);
     } finally { s.sqlite.close(); }
   });
 });

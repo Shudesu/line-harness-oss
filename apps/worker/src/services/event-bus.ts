@@ -18,6 +18,8 @@ import {
   normalizeAutomationAction,
   removeTagFromFriend,
   enrollFriendInScenario,
+  getScenarioAccountId,
+  scenarioAllowedForFriendAccount,
   jstNow,
   getFriendScore,
   getCompletedIdempotencyKeys,
@@ -397,9 +399,18 @@ export async function executeAction(
       await removeTagFromFriend(db, friendId!, action.params.tagId);
       break;
 
-    case 'start_scenario':
-      await enrollFriendInScenario(db, friendId!, action.params.scenarioId);
+    case 'start_scenario': {
+      const { scenarioId } = action.params;
+      // null covers both "already enrolled" (fine) and the cross-account guard,
+      // which the automation log must not record as a success.
+      if (!(await enrollFriendInScenario(db, friendId!, scenarioId))) {
+        const accountId = await getScenarioAccountId(db, scenarioId);
+        if (!(await scenarioAllowedForFriendAccount(db, friendId!, accountId))) {
+          throw new Error('Scenario belongs to a different LINE account');
+        }
+      }
       break;
+    }
 
     case 'send_message': {
       if (!lineAccessToken || !friendId) throw new Error('LINE account credentials are unavailable for this action');
