@@ -10,6 +10,7 @@ modes.
 | Operation | owner | admin | staff in strict mode |
 |---|---|---|---|
 | Friend/chat/conversation/inbox reads | yes | yes | yes |
+| Chat friend-info display settings (`/api/account-settings/chat-friend-info`) | read/write | read/write | read only |
 | Individual reply, loading indicator, image upload | yes | yes | yes |
 | Friend tags and metadata, chat notes/status | yes | yes | yes |
 | Template/auto-reply reads | yes | yes | yes |

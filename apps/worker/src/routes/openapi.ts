@@ -72,6 +72,28 @@ const spec = {
           createdAt: { type: 'string', format: 'date-time' },
         },
       },
+      ChatFriendInfoSettings: {
+        type: 'object',
+        description: '個別チャットの「友だち詳細」に表示するメタ情報とタグ。表示を整えるための設定で、権限の代わりではない（非表示の値も友だち API から取得できる）。',
+        properties: {
+          metadataMode: { type: 'string', enum: ['all', 'selected'], default: 'all', description: "'all' はすべてのメタ情報を表示（既定）。'selected' は metadataFields の項目だけを並び順どおりに表示" },
+          metadataFields: {
+            type: 'array',
+            maxItems: 50,
+            items: {
+              type: 'object',
+              properties: {
+                key: { type: 'string', maxLength: 100, description: 'friends.metadata のトップレベルのキー' },
+                label: { type: 'string', maxLength: 50, description: '表示名。空ならキーをそのまま表示' },
+              },
+              required: ['key'],
+            },
+          },
+          showEmptyMetadata: { type: 'boolean', default: false, description: "'selected' のとき、値が無い項目も「-」として表示する" },
+          tagMode: { type: 'string', enum: ['all', 'selected'], default: 'all', description: "'all' はすべてのタグを表示（既定）。'selected' は tagIds のタグだけを表示" },
+          tagIds: { type: 'array', maxItems: 500, items: { type: 'string', maxLength: 100 } },
+        },
+      },
       Scenario: {
         type: 'object',
         properties: {
@@ -430,6 +452,28 @@ const spec = {
           { name: 'limit', in: 'query', required: false, schema: { type: 'integer', default: 100, maximum: 500 } },
         ],
         responses: { '200': { description: 'Scheduled messages with friendDisplayName' } },
+      },
+    },
+    '/api/account-settings/chat-friend-info': {
+      get: {
+        tags: ['Friends'],
+        summary: '個別チャットの「友だち詳細」に表示するメタ情報・タグの設定を取得（未設定なら既定値＝すべて表示）',
+        responses: {
+          '200': {
+            description: 'Settings',
+            content: { 'application/json': { schema: { type: 'object', properties: { success: { type: 'boolean' }, data: { $ref: '#/components/schemas/ChatFriendInfoSettings' } } } } },
+          },
+        },
+      },
+      put: {
+        tags: ['Friends'],
+        summary: '個別チャットの「友だち詳細」に表示するメタ情報・タグを設定（owner/admin のみ。省略した項目は既定値）',
+        requestBody: { content: { 'application/json': { schema: { $ref: '#/components/schemas/ChatFriendInfoSettings' } } } },
+        responses: {
+          '200': { description: 'Saved; returns the normalized settings' },
+          '400': { description: 'Invalid settings' },
+          '403': { description: 'owner/admin only' },
+        },
       },
     },
     // ── Tags ────────────────────────────────────────────────────────────────
