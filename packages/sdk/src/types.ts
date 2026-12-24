@@ -497,6 +497,7 @@ export interface CreateAutoReplyInput {
   responseType?: string
   responseContent: string
   lineAccountId?: string | null
+  isActive?: boolean
 }
 
 export interface UpdateAutoReplyInput {
