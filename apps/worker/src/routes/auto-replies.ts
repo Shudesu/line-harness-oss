@@ -158,6 +158,7 @@ autoReplies.post('/api/auto-replies', async (c) => {
       responseContent?: string;
       templateId?: string | null;
       lineAccountId?: string | null;
+      isActive?: boolean;
     }>();
 
     if (!body.keyword) {
@@ -190,6 +191,7 @@ autoReplies.post('/api/auto-replies', async (c) => {
       responseContent: resolvedResponseContent,
       templateId: body.templateId ?? null,
       lineAccountId: body.lineAccountId ?? null,
+      isActive: body.isActive,
     });
 
     return c.json({ success: true, data: serializeAutoReply(item) }, 201);
