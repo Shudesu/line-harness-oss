@@ -25,6 +25,7 @@ import type { Message } from '@line-crm/line-sdk';
 import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
 import { getQuotaUsage, quotaEnabled, type QuotaEnv } from './quota.js';
 import { fireEvent } from './event-bus.js';
+import { stepDeliveryRetryKeyFor } from './step-delivery-retry-key.js';
 
 /**
  * Replace template variables in message content.
@@ -418,7 +419,13 @@ async function processSingleDelivery(
     const { LineClient: LC } = await import('@line-crm/line-sdk');
     deliveryClient = new LC(account.channel_access_token);
   }
-  await deliveryClient.pushMessage(friend.line_user_id, messages);
+  // Stable across retries of this scheduled delivery, so a push LINE already
+  // accepted (response lost → stuck-delivery recovery → re-run) is not
+  // delivered twice. Shared with the instant first-step push.
+  // Logs land under the friend actually messaged; count the enrolled friend's
+  // too so the instant first-step push (which logs under it) derives the same key.
+  const retryKey = await stepDeliveryRetryKeyFor(db, fs.id, [fs.friend_id, friend.id], currentStep.id);
+  await deliveryClient.pushMessage(friend.line_user_id, messages, retryKey);
 
   // Log what we actually pushed: variables expanded, URLs auto-tracked, AND
   // any cleanEmptyNodes() mutation or parse-failure text fallback applied by
