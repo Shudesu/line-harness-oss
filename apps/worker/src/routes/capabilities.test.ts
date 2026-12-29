@@ -46,6 +46,9 @@ describe('GET /api/capabilities', () => {
     expect(body.data.harness_version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(body.data.api_version).toBe(1);
     expect(body.data.features).toContain('friends');
+    expect(body.data.features).toContain('journey-state-v1');
+    expect(body.data.endpoints.journeyAccounts).toBe('/api/journey/accounts');
+    expect(body.data.endpoints.journeyFriend).toBe('/api/journey/friends/:id');
     expect(body.data.features).toContain('broadcasts');
     expect(body.data.features).toContain('staff');
     expect(body.data.min_app_version).toBeDefined();

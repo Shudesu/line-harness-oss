@@ -28,6 +28,7 @@ import { authMiddleware } from './middleware/auth.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
 import { webhook } from './routes/webhook.js';
 import { friends } from './routes/friends.js';
+import { journeyState } from './routes/journey-state.js';
 import { friendScheduledMessages } from './routes/friend-scheduled-messages.js';
 import { tags } from './routes/tags.js';
 import { scenarios } from './routes/scenarios.js';
@@ -245,6 +246,7 @@ app.use('*', authMiddleware);
 // Mount route groups — MVP & Round 2
 app.route('/', webhook);
 app.route('/', friends);
+app.route('/', journeyState);
 app.route('/', friendScheduledMessages);
 app.route('/', tags);
 app.route('/', scenarios);
