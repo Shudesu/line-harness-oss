@@ -196,6 +196,39 @@ const spec = {
     },
   },
   paths: {
+    '/api/journey/accounts': {
+      get: {
+        tags: ['Journey'], summary: '顧客状態の読取に使うLINEアカウント一覧',
+        description: 'CRM認証必須（read または write 権限の連携キー、または人の owner/admin のみ。send/admin だけのキー・範囲指定キー・一般スタッフは403）。version=1、最大100件のid/name/activeのみ。秘密情報・顧客本文なし。no-store。外部API呼出しなし。',
+        responses: {
+          '200': { description: '{ success: true, data: { version: 1, accounts: [{ id, name, active }] } }' },
+          '401': { description: 'Authentication required' },
+          '403': { description: 'Key lacks read scope' },
+          '409': { description: 'More than 100 accounts; no partial result' },
+          '503': { description: 'State unavailable' },
+        },
+      },
+    },
+    '/api/journey/friends/{id}': {
+      get: {
+        tags: ['Journey'], summary: '指定LINEアカウントの友だち状態を観測',
+        description: 'CRM認証必須（read または write 権限の連携キー、または人の owner/admin のみ。send/admin だけのキー・範囲指定キー・一般スタッフは403）。no-store。既存のworkspace内LINE共通ID・保存済みIGペア・指定タグのみ。画像推定なし。別アカウントのタグを合算しない。タグ不在は未購入の証明ではなく、観測結果は配信許可ではない。',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,200}$' } },
+          { name: 'lineAccountId', in: 'query', required: true, schema: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,200}$' } },
+          { name: 'excludeTagId', in: 'query', style: 'form', explode: true, schema: { type: 'array', maxItems: 20, uniqueItems: true, items: { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,200}$' } } },
+        ],
+        responses: {
+          '200': { description: 'version=1, observedAt（Unix ms）, subject, following, accountActive, links, tags（present/absent/unknown_tag）, exclusion（exclude/review/no_matching_tag; selected_friend_only）, purchase=unknown, authorizationToSend=false。docs/journey-state.md参照。' },
+          '400': { description: 'Invalid account/friend/tag query' },
+          '401': { description: 'Authentication required' },
+          '403': { description: 'Key lacks read/write scope, or caller is not a human owner/admin' },
+          '404': { description: 'Friend missing or belongs to another account' },
+          '503': { description: 'State unavailable, including incompatible schema' },
+        },
+      },
+    },
+
     '/api/auth/migrate-keys': {
       post: {
         summary: 'Owner: hash up to 25 existing staff keys',
