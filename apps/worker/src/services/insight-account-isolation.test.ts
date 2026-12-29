@@ -27,7 +27,7 @@ function setup(kind: 'broadcast' | 'unit', state: 'active' | 'inactive' | 'missi
     // fixture data so the wrong channel would visibly contaminate the ledger.
     const ownAccount = new Headers(init?.headers).get('Authorization') === 'Bearer token-a';
     const overview = { delivered: 40, uniqueImpression: ownAccount ? 30 : 99, uniqueClick: 5 };
-    return new Response(JSON.stringify(kind === 'broadcast' ? { overview } : { messages: [overview] }), {
+    return new Response(JSON.stringify(kind === 'broadcast' ? { overview } : { overview, messages: [{ seq: 1 }] }), {
       status: 200, headers: { 'Content-Type': 'application/json' },
     });
   });
