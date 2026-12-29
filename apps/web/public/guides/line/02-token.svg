@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 450" role="img" font-family="Hiragino Sans, Noto Sans JP, sans-serif" font-size="14">
+<rect width="800" height="450" fill="#eef0f4"/>
+<rect x="8" y="8" width="784" height="434" rx="10" fill="#fff" stroke="#c9ced6"/>
+<rect x="8" y="8" width="784" height="34" rx="10" fill="#f1f3f6"/><rect x="8" y="30" width="784" height="12" fill="#f1f3f6"/>
+<circle cx="26" cy="25" r="5" fill="#ff5f57"/><circle cx="44" cy="25" r="5" fill="#febc2e"/><circle cx="62" cy="25" r="5" fill="#28c840"/>
+<rect x="86" y="15" width="690" height="20" rx="10" fill="#fff" stroke="#d5d9e0"/><text x="100" y="30" fill="#555" font-size="12">developers.line.biz/console/channel/…</text>
+<rect x="8" y="42" width="150" height="400" fill="#f7f8fa"/>
+<text x="22" y="66" fill="#777" font-weight="400" font-size="13">プロバイダー</text>
+<text x="22" y="94" fill="#111" font-weight="700" font-size="13">チャネル</text>
+<text x="22" y="122" fill="#777" font-weight="400" font-size="13">Insight</text>
+<text x="178" y="72" font-size="18" font-weight="700" fill="#111">Messaging API チャネル</text>
+<text x="178" y="104" font-size="13" fill="#777" font-weight="400">チャネル基本設定</text>
+<text x="314" y="104" font-size="13" fill="#0a7a3d" font-weight="700">Messaging API設定</text>
+<rect x="314" y="110" width="220" height="3" fill="#0a7a3d"/>
+<text x="548" y="104" font-size="13" fill="#777" font-weight="400">役割</text>
+<line x1="170" y1="113" x2="780" y2="113" stroke="#e1e4ea"/>
+<text x="178" y="158" fill="#444" font-size="13">Webhook URL</text>
+<rect x="400" y="140" width="340" height="28" rx="5" fill="#f3f4f7" stroke="#d5d9e0"/><text x="410" y="159" fill="#9aa0aa" font-size="13">https://（Harness が発行する URL）</text>
+<text x="178" y="214" fill="#444" font-size="13">チャネルアクセストークン（長期）</text>
+<rect x="400" y="196" width="120" height="28" rx="6" fill="#0a7a3d"/><text x="460" y="215" fill="#fff" text-anchor="middle" font-size="13">発行</text>
+<rect x="394" y="190" width="132" height="40" rx="8" fill="none" stroke="#e5302a" stroke-width="3"/>
+<circle cx="394" cy="190" r="13" fill="#e5302a"/><text x="394" y="195" fill="#fff" font-weight="700" text-anchor="middle" font-size="14">3</text>
+<text x="400" y="244" fill="#777" font-size="12">発行すると、ここに長い文字列が表示されます（再発行で旧トークンは無効）</text>
+<rect x="8" y="416" width="784" height="26" fill="#fff6dd"/><text x="400" y="434" text-anchor="middle" fill="#8a6100" font-size="12">図解（仮置き）：実際の画面とは見た目が少し違います。赤枠の場所を探してください。</text>
+</svg>

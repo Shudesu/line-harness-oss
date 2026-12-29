@@ -41,6 +41,11 @@ describe('insertTemplateText', () => {
     expect(insertTemplateText('', 'こんにちは', 0, 0)).toEqual({ value: 'こんにちは', cursor: 5 })
   })
 
+  it('normalizes CRLF so the cursor matches the textarea positions', () => {
+    expect(insertTemplateText('', 'a\r\nb', 0, 0)).toEqual({ value: 'a\nb', cursor: 3 })
+    expect(insertTemplateText('a\r\nb', '中', 2, 2)).toEqual({ value: 'a\n中b', cursor: 3 })
+  })
+
   it('inserts at the caret and keeps the text around it', () => {
     expect(insertTemplateText('前後', '中', 1, 1)).toEqual({ value: '前中後', cursor: 2 })
   })

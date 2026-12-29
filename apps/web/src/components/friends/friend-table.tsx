@@ -5,6 +5,7 @@ import type { Tag } from '@line-crm/shared'
 import type { FriendWithTags } from '@/lib/api'
 import { api } from '@/lib/api'
 import TagBadge from './tag-badge'
+import { friendTagFailure } from './friend-tag-error'
 import { Banner } from '@cloudflare/kumo/components/banner'
 import { Button } from '@cloudflare/kumo/components/button'
 import { Empty } from '@cloudflare/kumo/components/empty'
@@ -40,8 +41,10 @@ export default function FriendTable({ friends, allTags, onRefresh }: FriendTable
       setAddingTagForFriend(null)
       setSelectedTagId('')
       onRefresh()
-    } catch {
-      setError('タグの追加に失敗しました')
+    } catch (err) {
+      const failure = friendTagFailure(err, '追加')
+      setError(failure.message)
+      if (failure.shouldRefresh) onRefresh()
     } finally {
       setLoading(false)
     }
@@ -53,8 +56,10 @@ export default function FriendTable({ friends, allTags, onRefresh }: FriendTable
     try {
       await api.friends.removeTag(friendId, tagId)
       onRefresh()
-    } catch {
-      setError('タグの削除に失敗しました')
+    } catch (err) {
+      const failure = friendTagFailure(err, '削除')
+      setError(failure.message)
+      if (failure.shouldRefresh) onRefresh()
     } finally {
       setLoading(false)
     }

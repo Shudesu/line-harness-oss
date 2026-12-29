@@ -1,12 +1,13 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { XIcon } from '@phosphor-icons/react'
 import { Banner } from '@cloudflare/kumo/components/banner'
 import { Button } from '@cloudflare/kumo/components/button'
 import { Dialog } from '@cloudflare/kumo/components/dialog'
 import { Input } from '@cloudflare/kumo/components/input'
 import { api } from '@/lib/api'
+import { accountSaveFailure } from '@/lib/account-save-error'
 import {
   AccountFormSections,
   emptyAccountFormState,
@@ -56,12 +57,20 @@ export default function AccountEditModal({
   })
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  // サーバーエラーのあとは数秒だけ保存を止める（短い間の連打を防ぐ）
+  const [wait, setWait] = useState(0)
+  useEffect(() => {
+    if (wait <= 0) return
+    const t = setTimeout(() => setWait((w) => w - 1), 1000)
+    return () => clearTimeout(t)
+  }, [wait])
 
   const update = (partial: Partial<AccountFormState>) =>
     setState((s) => ({ ...s, ...partial }))
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (wait > 0) return
     setSaving(true)
     setError('')
 
@@ -121,8 +130,10 @@ export default function AccountEditModal({
       } else {
         setError(res.error || '保存に失敗しました')
       }
-    } catch {
-      setError('保存に失敗しました')
+    } catch (err) {
+      const failure = accountSaveFailure(err)
+      setError(failure.message)
+      setWait(failure.waitSeconds)
     } finally {
       setSaving(false)
     }
@@ -163,7 +174,7 @@ export default function AccountEditModal({
 
           <div className="flex justify-end gap-2 border-t border-kumo-line pt-4">
             <Button type="button" variant="secondary" disabled={saving} onClick={onClose}>キャンセル</Button>
-            <Button type="submit" variant="primary" loading={saving}>保存</Button>
+            <Button type="submit" variant="primary" loading={saving} disabled={wait > 0}>{wait > 0 ? `${wait}秒後に保存できます` : '保存'}</Button>
           </div>
         </form>
       </Dialog>

@@ -2,13 +2,14 @@
 
 import { useEffect, useState } from 'react'
 import {
-  getCurrentVersion,
+  getCurrentVersionCached,
   getManifest,
   detectFork,
   findLatestUpgrade,
   type ReleaseEntry,
 } from '@/lib/update-client'
 import { UpdateButton } from './update-button'
+import { DEV_BUNDLE_VERSION } from '@/lib/app-version'
 
 type Status =
   | { kind: 'loading' }
@@ -20,7 +21,8 @@ const updateBannerEnabled = process.env.NEXT_PUBLIC_UPDATE_BANNER_ENABLED !== 'f
 
 // inject-version を通さないビルド (自前 CI/CD やローカル dev) のバージョン placeholder。
 // この場合「manifest に無い」のは当たり前なので fork 警告バナーは出さない。
-const DEV_VERSION = '0.0.0-dev'
+// 定数の出所は `@/lib/app-version`（フッターの版解決と同じ意味の値を二重定義しない）。
+const DEV_VERSION = DEV_BUNDLE_VERSION
 
 export const MANUAL_UPDATE_GUIDE_URL =
   'https://github.com/Shudesu/line-harness-oss/blob/main/docs/wiki/26-Manual-Update.md'
@@ -34,7 +36,8 @@ export function UpdateBanner() {
     let cancelled = false
     ;(async () => {
       try {
-        const current = await getCurrentVersion()
+        // sidebar のフッター版と同じ応答を共有する（同じ口を2回叩かない）。
+        const current = await getCurrentVersionCached()
         if (cancelled) return
         // バージョン未埋め込みビルドでは manifest 照合自体が無意味なので
         // バナーを出さない (自前デプロイ運用では正常な状態)。

@@ -105,13 +105,18 @@ export async function getFriendByLineUserIdForAccount(
   db: D1Database,
   lineUserId: string,
   lineAccountId: string | null,
+  options?: { accountMatch: 'exact' | 'or-unassigned' },
 ): Promise<Friend | null> {
-  if (lineAccountId) {
+  if (lineAccountId || options) {
     const scoped = await db
-      .prepare(`SELECT * FROM friends WHERE line_user_id = ? AND line_account_id = ?`)
-      .bind(lineUserId, lineAccountId)
+      .prepare(
+        `SELECT * FROM friends WHERE line_user_id = ?
+         AND (line_account_id IS ? OR (? AND line_account_id IS NULL))
+         ORDER BY line_account_id IS NULL LIMIT 1`,
+      )
+      .bind(lineUserId, lineAccountId, options?.accountMatch === 'or-unassigned' ? 1 : 0)
       .first<Friend>();
-    if (scoped) return scoped;
+    if (scoped || options) return scoped;
   }
   return getFriendByLineUserId(db, lineUserId);
 }

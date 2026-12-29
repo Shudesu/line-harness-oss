@@ -6,8 +6,17 @@ import { addTestBannerToFlex } from "./test-banner.js";
 export function registerSendMessage(server: McpServer): void {
   server.tool(
     "send_message",
-    "Send a text, image, or flex message to a specific friend. Use messageType 'image' for standalone image messages, 'flex' for rich card layouts.",
+    "Send a text, image, or flex message to a specific friend. Use messageType 'image' for standalone image messages, 'flex' for rich card layouts. Reuse the same idempotencyKey and arguments when retrying a lost reply; without a key, retries can duplicate messages.",
     {
+      idempotencyKey: z
+        .string()
+        .trim()
+        .min(1)
+        .max(255)
+        .optional()
+        .describe(
+          "Stable key for one intended send, retained per friend by the API. Reuse it with unchanged arguments on retries; use a new key only for a new intended send. If delivery requires review, check delivery instead of changing the key.",
+        ),
       friendId: z.string().describe("The friend's ID to send the message to"),
       content: z
         .string()
@@ -40,7 +49,15 @@ export function registerSendMessage(server: McpServer): void {
         ),
     },
     { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-    async ({ friendId, content, messageType, altText, isTest, trackLinks }) => {
+    async ({
+      friendId,
+      content,
+      messageType,
+      altText,
+      isTest,
+      trackLinks,
+      idempotencyKey,
+    }) => {
       try {
         const client = getClient();
 
@@ -63,7 +80,7 @@ export function registerSendMessage(server: McpServer): void {
           finalContent,
           messageType,
           altText,
-          { trackLinks },
+          { trackLinks, idempotencyKey },
         );
         return {
           content: [

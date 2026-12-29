@@ -836,3 +836,71 @@ describe('GET /api/line-accounts monthly send stat', () => {
     }
   });
 });
+
+describe('POST /api/line-accounts/verify-credentials', () => {
+  const good = {
+    channelId: '1234567890',
+    channelSecret: '0123456789abcdef0123456789abcdef',
+    channelAccessToken: 'T'.repeat(120),
+  };
+  const post = (app: ReturnType<typeof setupApp>, body: unknown) =>
+    app.request('/api/line-accounts/verify-credentials', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  afterEach(() => vi.unstubAllGlobals());
+
+  test('形式不正は 400 bad_format（LINE を叩かない）', async () => {
+    const f = vi.fn();
+    vi.stubGlobal('fetch', f);
+    const res = await post(setupApp(), { ...good, channelSecret: 'short' });
+    expect(res.status).toBe(400);
+    expect((await res.json() as { reason: string }).reason).toBe('bad_format');
+    expect(f).not.toHaveBeenCalled();
+  });
+  test('token が 401 → token_invalid', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 401 })));
+    const res = await post(setupApp(), good);
+    expect((await res.json() as { reason: string }).reason).toBe('token_invalid');
+  });
+  test('secret/ID 不一致 → secret_mismatch', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ displayName: 'Bot' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('{}', { status: 400 })));
+    const res = await post(setupApp(), good);
+    expect((await res.json() as { reason: string }).reason).toBe('secret_mismatch');
+  });
+  test('両方通れば success と表示名（値は返さない）', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ userId: 'U1', displayName: 'Bot', basicId: '@abc' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('{"access_token":"x"}', { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ userId: 'U1' }), { status: 200 })));
+    const res = await post(setupApp(), good);
+    const json = await res.json() as { success: boolean; data: { displayName: string } };
+    expect(json.success).toBe(true);
+    expect(json.data.displayName).toBe('Bot');
+    expect(JSON.stringify(json)).not.toContain(good.channelSecret);
+  });
+  test('別チャネルの値を混ぜた → credentials_mismatch', async () => {
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ userId: 'U1', displayName: 'A' }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('{"access_token":"x"}', { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ userId: 'U2' }), { status: 200 })));
+    const res = await post(setupApp(), good);
+    expect((await res.json() as { reason: string }).reason).toBe('credentials_mismatch');
+  });
+  test('JSON null は 400 bad_format（500にしない）', async () => {
+    const res = await post(setupApp(), null);
+    expect(res.status).toBe(400);
+  });
+  test('通信失敗 → network', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('x')));
+    const res = await post(setupApp(), good);
+    expect((await res.json() as { reason: string }).reason).toBe('network');
+  });
+  test('staff は 403', async () => {
+    const res = await post(setupApp('staff'), good);
+    expect(res.status).toBe(403);
+  });
+});

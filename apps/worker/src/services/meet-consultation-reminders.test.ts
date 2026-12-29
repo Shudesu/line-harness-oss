@@ -168,6 +168,56 @@ describe('registerMeetConsultation', () => {
     expect(after.map((r) => r.id)).toEqual(before.map((r) => r.id));
   });
 
+  it('keeps the consultation unchanged when updating the reminders fails', async () => {
+    const { db, sqlite, reminders } = setup();
+    await registerMeetConsultation(db, input, now);
+    const before = reminders();
+    sqlite.exec(`CREATE TRIGGER fail_reminder BEFORE UPDATE ON meet_consultation_reminders
+                 BEGIN SELECT RAISE(ABORT, 'temporary failure'); END`);
+
+    await expect(registerMeetConsultation(db, {
+      ...input,
+      startsAt: '2026-08-11T10:00:00.000Z',
+      endsAt: '2026-08-11T11:00:00.000Z',
+    }, now)).rejects.toThrow('temporary failure');
+
+    expect(sqlite.prepare('SELECT starts_at FROM meet_consultations').get())
+      .toEqual({ starts_at: input.startsAt });
+    expect(reminders()).toEqual(before);
+  });
+
+  it('keeps reminders in step with the consultation when two changes run concurrently', async () => {
+    const { db, sqlite, reminders } = setup();
+    await registerMeetConsultation(db, input, now);
+    const change = (day: string) => registerMeetConsultation(db, {
+      ...input,
+      startsAt: `${day}T10:00:00.000Z`,
+      endsAt: `${day}T11:00:00.000Z`,
+    }, now);
+
+    await Promise.all([change('2026-08-11'), change('2026-08-12')]);
+
+    const { starts_at } = sqlite.prepare('SELECT starts_at FROM meet_consultations').get() as { starts_at: string };
+    const startMs = Date.parse(starts_at);
+    expect(reminders().map((r) => [r.kind, r.scheduled_at, r.status])).toEqual([
+      ['day_before', new Date(startMs - 24 * 3_600_000).toISOString(), 'pending'],
+      ['hour_before', new Date(startMs - 3_600_000).toISOString(), 'pending'],
+    ]);
+  });
+
+  it('does not resend reminders when only the end time changes', async () => {
+    const { db, sqlite, reminders } = setup();
+    await registerMeetConsultation(db, input, now);
+    sqlite.prepare("UPDATE meet_consultation_reminders SET status='sent'").run();
+    const before = reminders();
+
+    await registerMeetConsultation(db, { ...input, endsAt: '2026-08-10T11:30:00.000Z' }, now);
+
+    expect(reminders()).toEqual(before);
+    expect(sqlite.prepare('SELECT ends_at FROM meet_consultations').get())
+      .toEqual({ ends_at: '2026-08-10T11:30:00.000Z' });
+  });
+
   it('does not touch reminders when the same schedule is registered again', async () => {
     const { db, sqlite, reminders } = setup();
     await registerMeetConsultation(db, input, now);

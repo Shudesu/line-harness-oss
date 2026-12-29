@@ -33,7 +33,11 @@ export async function attachTagAndFireSideEffects(
   friendId: string,
   tagId: string,
   push?: ImmediatePushContext,
-  options?: { lineAccountId?: string | null; dispatch?: TagAutomationDispatch },
+  options?: {
+    lineAccountId?: string | null;
+    fallbackChannelId?: string | null;
+    dispatch?: TagAutomationDispatch;
+  },
 ): Promise<{ added: boolean }> {
   const dispatch = options?.dispatch ?? createTagAutomationDispatch();
   const effectKey = tagChangeKey(friendId, tagId, 'add');
@@ -44,6 +48,15 @@ export async function attachTagAndFireSideEffects(
     // assigns the friend. An assigned friend's own account remains authoritative.
     const account = await resolveTagEventAccount(db, friendId, options?.lineAccountId, push?.accountChannelId);
     eventAccountId = account.accountId;
+  } else if (options?.fallbackChannelId) {
+    // Immediate delivery may precede the follow webhook. Resolve the channel
+    // here so a newly assigned friend account takes precedence.
+    try {
+      const account = await resolveTagEventAccount(db, friendId, undefined, options.fallbackChannelId);
+      eventAccountId = account.accountId;
+    } catch (err) {
+      console.warn('Tag event account unresolved, using the friend default:', err);
+    }
   }
   const assignedAt = jstNow();
   const result = await db

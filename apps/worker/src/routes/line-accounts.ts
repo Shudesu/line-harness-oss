@@ -131,6 +131,73 @@ async function fetchBotProfile(accessToken: string): Promise<{ displayName?: str
   }
 }
 
+// POST /api/line-accounts/verify-credentials — 接続前の実接続テスト（何も保存しない）。
+// 貼り付けた 3 点を LINE に当てて、どれが違うかを理由コードで返す。
+// 値はログにも応答にも出さない。メッセージ送信ではないので api.line.me 直接でよい
+// （送信は LINE API プロキシ経由のルール: docs/LINE-API-PROXY.md）。
+lineAccounts.post('/api/line-accounts/verify-credentials', requireRole('owner'), async (c) => {
+  let body: { channelId?: unknown; channelSecret?: unknown; channelAccessToken?: unknown };
+  try {
+    const parsed: unknown = await c.req.json();
+    if (typeof parsed !== 'object' || parsed === null) throw new Error('not an object');
+    body = parsed as typeof body;
+  } catch {
+    return c.json({ success: false, reason: 'bad_format' }, 400);
+  }
+  const clean = (v: unknown) => (typeof v === 'string' ? v.replace(/[\s\u3000]+/g, '') : '');
+  const channelId = clean(body.channelId);
+  const channelSecret = clean(body.channelSecret);
+  const token = clean(body.channelAccessToken);
+  if (!/^\d{8,12}$/.test(channelId) || !/^[0-9a-fA-F]{32}$/.test(channelSecret) || token.length < 100) {
+    return c.json({ success: false, reason: 'bad_format' }, 400);
+  }
+  try {
+    // 1) token: bot/info が 200 なら有効（表示名も返る）
+    const info = await fetch('https://api.line.me/v2/bot/info', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (info.status === 401 || info.status === 403) {
+      return c.json({ success: false, reason: 'token_invalid' });
+    }
+    if (!info.ok) return c.json({ success: false, reason: 'network' });
+    const bot = (await info.json()) as { userId?: string; displayName?: string; basicId?: string; pictureUrl?: string };
+
+    // 2) Channel ID + secret の組: ステートレス token の発行が通れば一致
+    // https://developers.line.biz/en/reference/messaging-api/#issue-stateless-channel-access-token
+    const issued = await fetch('https://api.line.me/oauth2/v3/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'client_credentials',
+        client_id: channelId,
+        client_secret: channelSecret,
+      }),
+    });
+    if (issued.status === 400 || issued.status === 401) {
+      return c.json({ success: false, reason: 'secret_mismatch' });
+    }
+    if (!issued.ok) return c.json({ success: false, reason: 'network' });
+
+    // 3) 同じチャネルの値か: ID+secret で発行した token と貼られた長期 token が同じ Bot を指すか
+    const issuedBody = (await issued.json().catch(() => null)) as { access_token?: string } | null;
+    if (!issuedBody?.access_token) return c.json({ success: false, reason: 'network' });
+    const info2 = await fetch('https://api.line.me/v2/bot/info', {
+      headers: { Authorization: `Bearer ${issuedBody.access_token}` },
+    });
+    if (!info2.ok) return c.json({ success: false, reason: 'network' });
+    const bot2 = (await info2.json()) as { userId?: string; basicId?: string };
+    const sameBot = bot.userId && bot2.userId ? bot.userId === bot2.userId : (bot.basicId ?? '') === (bot2.basicId ?? '');
+    if (!sameBot) return c.json({ success: false, reason: 'credentials_mismatch' });
+
+    return c.json({
+      success: true,
+      data: { displayName: bot.displayName ?? null, basicId: bot.basicId ?? null, pictureUrl: bot.pictureUrl ?? null },
+    });
+  } catch {
+    return c.json({ success: false, reason: 'network' });
+  }
+});
+
 // GET /api/line-accounts - list all (with LINE profile + stats)
 lineAccounts.get('/api/line-accounts', async (c) => {
   try {
@@ -387,7 +454,11 @@ lineAccounts.put('/api/line-accounts/:id/webhook-endpoint', requireRole('owner')
     if (!outcome.ok && outcome.requiresConfirm) {
       return c.json({ success: false, requiresConfirm: true, error: outcome.error, data: { expectedUrl } }, 409);
     }
-    if (!outcome.ok) {
+    // URL の書き込みは済んでいて「Webhookの利用」がオフ・受信テスト未成功なだけなら、
+    // サーバー障害ではない。probe の status と warning で次の手を伝える。
+    // この Worker 以外を指定した・向いた場合と、書き込み自体の失敗は 502 のまま。
+    // 指定先は、直後の読み取りに失敗して matches が分からなくてもリクエストで判定できる。
+    if (!outcome.ok && (target !== expectedUrl || !outcome.probe || outcome.probe.matches === false)) {
       return c.json({ success: false, error: outcome.error ?? 'Webhook endpoint update failed' }, 502);
     }
     return c.json({ success: true, data: outcome.probe });
@@ -1031,10 +1102,26 @@ lineAccounts.put('/api/line-accounts/:id', requireRole('owner'), async (c) => {
 // DELETE /api/line-accounts/:id - delete
 lineAccounts.delete('/api/line-accounts/:id', requireRole('owner'), async (c) => {
   try {
-    await deleteLineAccount(c.env.DB, c.req.param('id')!);
+    const result = await deleteLineAccount(c.env.DB, c.req.param('id')!);
+    if (!result.deleted) {
+      return c.json(
+        {
+          success: false,
+          error: `このアカウントには${result.blockers.join('・')}が残っているため削除できません。使わない場合は、削除せずに「無効」にしてください。`,
+        },
+        409,
+      );
+    }
     return c.json({ success: true, data: null });
   } catch (err) {
     console.error('DELETE /api/line-accounts/:id error:', err);
+    // 上の確認に無い参照が残っていた場合も、再試行では直らないので理由を返す。
+    if (/FOREIGN KEY constraint failed/i.test(err instanceof Error ? err.message : String(err))) {
+      return c.json(
+        { success: false, error: 'このアカウントに紐づくデータが残っているため削除できません。使わない場合は、削除せずに「無効」にしてください。' },
+        409,
+      );
+    }
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });

@@ -69,6 +69,7 @@ export interface TemplateUsage {
     id: string;
     name: string;
     eventType: string;
+    isActive: boolean;
   }>;
 }
 
@@ -91,14 +92,14 @@ export async function getTemplateUsage(db: D1Database, templateId: string): Prom
   // SQL LIKE で "%\"template_id\":\"<id>\"%" を投げると D1 SQLite の
   // "pattern too complex" 上限に当たるので JS 処理にしている。
   const autRes = await db
-    .prepare(`SELECT id, name, event_type, actions FROM automations ORDER BY created_at DESC`)
-    .all<{ id: string; name: string; event_type: string; actions: string }>();
-  const matchedAutomations: Array<{ id: string; name: string; event_type: string }> = [];
+    .prepare(`SELECT id, name, event_type, actions, is_active FROM automations ORDER BY created_at DESC`)
+    .all<{ id: string; name: string; event_type: string; actions: string; is_active: number }>();
+  const matchedAutomations: Array<{ id: string; name: string; event_type: string; is_active: number }> = [];
   for (const r of autRes.results ?? []) {
     try {
       const actions = JSON.parse(r.actions) as Array<{ params?: { template_id?: string } }>;
       if (actions.some((a) => a.params?.template_id === templateId)) {
-        matchedAutomations.push({ id: r.id, name: r.name, event_type: r.event_type });
+        matchedAutomations.push({ id: r.id, name: r.name, event_type: r.event_type, is_active: r.is_active });
       }
     } catch {
       // ignore malformed
@@ -116,6 +117,7 @@ export async function getTemplateUsage(db: D1Database, templateId: string): Prom
       id: r.id,
       name: r.name,
       eventType: r.event_type,
+      isActive: Boolean(r.is_active),
     })),
   };
 }

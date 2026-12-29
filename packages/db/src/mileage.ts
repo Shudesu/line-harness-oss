@@ -1437,7 +1437,7 @@ export async function processPendingMileageEvents(
 
   const due = await db
     .prepare(
-      `SELECT q.engagement_event_id
+      `SELECT q.engagement_event_id, q.attempts, q.updated_at
          FROM mileage_event_queue q
         WHERE q.status IN ('pending','failed')
           AND q.attempts < 5
@@ -1449,18 +1449,22 @@ export async function processPendingMileageEvents(
         LIMIT ?`,
     )
     .bind(now, limit)
-    .all<{ engagement_event_id: string }>();
+    .all<{ engagement_event_id: string; attempts: number; updated_at: string }>();
 
   const result: MileageQueueResult = { claimed: 0, processed: 0, failed: 0, granted: 0 };
   for (const item of due.results) {
+    // Attempts is the claim version, but a requeue may reset it to zero, so the
+    // number alone can repeat. The claim also requires the row to be unchanged
+    // since selection (updated_at), and result writes match processing_started_at.
     const claim = await db
       .prepare(
         `UPDATE mileage_event_queue
             SET status = 'processing', attempts = attempts + 1,
                 processing_started_at = ?, updated_at = ?, last_error = NULL
-          WHERE engagement_event_id = ? AND status IN ('pending','failed')`,
+          WHERE engagement_event_id = ? AND status IN ('pending','failed') AND attempts = ?
+            AND updated_at = ?`,
       )
-      .bind(now, now, item.engagement_event_id)
+      .bind(now, now, item.engagement_event_id, item.attempts, item.updated_at)
       .run();
     if ((claim.meta?.changes ?? 0) === 0) continue;
     result.claimed += 1;
@@ -1492,30 +1496,34 @@ export async function processPendingMileageEvents(
         occurredAt: event.occurred_at,
       }, historicalClaim);
       result.granted += projection.granted.length;
-      result.processed += 1;
-      await db
+      // processed/failed count only result writes this attempt committed;
+      // granted stays as-is because ledger entries are already written.
+      const completed = await db
         .prepare(
           `UPDATE mileage_event_queue
               SET status = 'processed', processed_at = ?, processing_started_at = NULL,
                   updated_at = ?, last_error = NULL
-            WHERE engagement_event_id = ?`,
+            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?
+              AND processing_started_at = ?`,
         )
-        .bind(now, now, event.id)
+        .bind(now, now, event.id, item.attempts + 1, now)
         .run();
+      result.processed += completed.meta?.changes ?? 0;
     } catch (error) {
-      result.failed += 1;
       const message = (error instanceof Error ? error.message : String(error)).slice(0, 500);
-      await db
+      const recorded = await db
         .prepare(
           `UPDATE mileage_event_queue
               SET status = 'failed', processing_started_at = NULL,
                   available_at = CASE WHEN available_at = '${LEGACY_MILEAGE_HOLD}' THEN available_at
                     ELSE datetime(?, '+' || MIN(attempts * 5, 60) || ' minutes') END,
                   updated_at = ?, last_error = ?
-            WHERE engagement_event_id = ?`,
+            WHERE engagement_event_id = ? AND status = 'processing' AND attempts = ?
+              AND processing_started_at = ?`,
         )
-        .bind(now, now, message, item.engagement_event_id)
+        .bind(now, now, message, item.engagement_event_id, item.attempts + 1, now)
         .run();
+      result.failed += recorded.meta?.changes ?? 0;
     }
   }
   return result;

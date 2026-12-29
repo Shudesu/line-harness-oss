@@ -31,4 +31,10 @@ apps/worker/dist/
 .claude/launch.json
 
 .pnpm-store/
+playwright-report/
+test-results/
 __pycache__/
+
+# Local rollout state (snapshots/receipts) must never be committed
+.local/
+personal-rollout-report/

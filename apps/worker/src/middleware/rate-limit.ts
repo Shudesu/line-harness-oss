@@ -17,6 +17,12 @@ import { safeDecode } from '../utils/safe-decode.js';
 
 interface RateLimitEntry {
   timestamps: number[];
+  /**
+   * Longest window this bucket has been checked with. Buckets share one store
+   * but not one window (1 minute for the API, 1 hour for magic links), so the
+   * periodic prune must keep each bucket's own history.
+   */
+  windowMs: number;
 }
 
 const store = new Map<string, RateLimitEntry>();
@@ -24,12 +30,12 @@ const store = new Map<string, RateLimitEntry>();
 const PRUNE_INTERVAL = 60_000;
 let lastPrune = Date.now();
 
-function prune(windowMs: number): void {
+function prune(): void {
   const now = Date.now();
   if (now - lastPrune < PRUNE_INTERVAL) return;
   lastPrune = now;
-  const cutoff = now - windowMs;
   for (const [key, entry] of store) {
+    const cutoff = now - entry.windowMs;
     entry.timestamps = entry.timestamps.filter((t) => t > cutoff);
     if (entry.timestamps.length === 0) store.delete(key);
   }
@@ -39,12 +45,14 @@ function check(key: string, max: number, windowMs: number): { ok: boolean; remai
   const now = Date.now();
   const cutoff = now - windowMs;
 
-  prune(windowMs);
+  prune();
 
   let entry = store.get(key);
   if (!entry) {
-    entry = { timestamps: [] };
+    entry = { timestamps: [], windowMs };
     store.set(key, entry);
+  } else if (windowMs > entry.windowMs) {
+    entry.windowMs = windowMs;
   }
 
   entry.timestamps = entry.timestamps.filter((t) => t > cutoff);

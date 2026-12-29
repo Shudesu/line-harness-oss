@@ -5,8 +5,15 @@ import { getClient } from "../client.js";
 export function registerBroadcast(server: McpServer): void {
   server.tool(
     "broadcast",
-    "Send a broadcast message to all friends, a specific tag group, or a filtered segment. Creates and immediately sends the broadcast.",
+    "Send a broadcast message to all friends, a specific tag group, or a filtered segment. Creates and immediately sends the broadcast. Reuse the same idempotencyKey and arguments when retrying a lost reply; without a key, retries can duplicate broadcasts.",
     {
+      idempotencyKey: z
+        .string()
+        .uuid()
+        .optional()
+        .describe(
+          "UUID for one intended broadcast, shared across the API database. Reuse it with unchanged arguments on retries; use a new UUID only for a new intended broadcast. Keep the broadcast record to preserve deduplication. URL tracking can make a retry return a conflict even with unchanged arguments; check broadcast status after errors and never switch to a new key to retry an uncertain send.",
+        ),
       title: z
         .string()
         .describe("Internal title for this broadcast (not shown to users)"),
@@ -65,6 +72,7 @@ export function registerBroadcast(server: McpServer): void {
       altText,
       accountId,
       trackLinks,
+      idempotencyKey,
     }) => {
       try {
         const client = getClient();
@@ -144,13 +152,20 @@ export function registerBroadcast(server: McpServer): void {
             lineAccountId: accountId,
             altText,
             trackLinks,
+            idempotencyKey,
           });
 
           try {
-            const result = await client.broadcasts.sendToSegment(
-              broadcast.id,
-              parsedConditions,
-            );
+            // A keyed create replays the current record. Never start it again
+            // after the API has already accepted or completed the send.
+            const result =
+              idempotencyKey &&
+              (broadcast.status === "sending" || broadcast.status === "sent")
+                ? broadcast
+                : await client.broadcasts.sendToSegment(
+                    broadcast.id,
+                    parsedConditions,
+                  );
             return {
               content: [
                 {
@@ -164,7 +179,11 @@ export function registerBroadcast(server: McpServer): void {
               ],
             };
           } catch (sendError) {
-            await client.broadcasts.delete(broadcast.id).catch(() => {});
+            // A failed response may hide an accepted send. Deleting the keyed
+            // record would erase deduplication and let a retry create it again.
+            if (!idempotencyKey) {
+              await client.broadcasts.delete(broadcast.id).catch(() => {});
+            }
             throw sendError;
           }
         }
@@ -181,11 +200,14 @@ export function registerBroadcast(server: McpServer): void {
           lineAccountId: accountId,
           altText,
           trackLinks,
+          idempotencyKey,
         });
 
-        const result = scheduledAt
-          ? broadcast
-          : await client.broadcasts.send(broadcast.id);
+        const result =
+          scheduledAt ||
+          (idempotencyKey && (broadcast.status === "sending" || broadcast.status === "sent"))
+            ? broadcast
+            : await client.broadcasts.send(broadcast.id);
 
         return {
           content: [

@@ -207,8 +207,11 @@ export default function EditRouteModal({
           <p className="text-xs text-kumo-subtle">OFF にするとアカウント標準シナリオは抑止され、このリンクの設定だけが流れます。</p>
 
         {warning && (
-          <Banner variant="alert" title="配信されない設定です" description={warning}>
-            <div className="mt-2">
+          <Banner
+            variant="alert"
+            title="配信されない設定です"
+            description={warning}
+            action={
               <Button
                 type="button"
                 size="xs"
@@ -219,8 +222,8 @@ export default function EditRouteModal({
               >
                 それでも保存
               </Button>
-            </div>
-          </Banner>
+            }
+          />
         )}
         </div>
 

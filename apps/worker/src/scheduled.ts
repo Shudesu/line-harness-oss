@@ -23,7 +23,7 @@ import { logRetentionDays } from './services/log-retention.js';
 import { sendEventBookingNotification } from './services/event-booking-notifier.js';
 import { sendBookingNotification } from './services/booking-notifier.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
-import { lineProxy } from './routes/line-proxy.js';
+import { dispatchLineProxyLocally } from './services/local-line-proxy.js';
 import type { Env } from './index.js';
 
 /**
@@ -162,7 +162,7 @@ async function runScheduled(
       now: new Date(),
       proxyBaseUrl:
         env.WORKER_PUBLIC_URL ?? 'https://your-worker.your-subdomain.workers.dev',
-      proxyDispatch: (request) => Promise.resolve(lineProxy.fetch(request, env, ctx)),
+      proxyDispatch: (request) => dispatchLineProxyLocally(request, env, ctx),
     });
     if (result.sent + result.failed > 0) {
       console.log(`[meet-consultation-reminders] sent=${result.sent} failed=${result.failed}`);
@@ -183,7 +183,7 @@ async function runScheduled(
           env.WORKER_PUBLIC_URL ?? 'https://your-worker.your-subdomain.workers.dev',
         defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN,
         defaultLiffId: liffMatch?.[1] ?? null,
-        proxyDispatch: (request) => Promise.resolve(lineProxy.fetch(request, env, ctx)),
+        proxyDispatch: (request) => dispatchLineProxyLocally(request, env, ctx),
       },
     );
     if (result.sent + result.failed > 0) {
@@ -203,7 +203,7 @@ async function runScheduled(
         env.WORKER_PUBLIC_URL ?? 'https://your-worker.your-subdomain.workers.dev',
       defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN,
       defaultLiffId: liffMatch?.[1] ?? null,
-      proxyDispatch: (request) => Promise.resolve(lineProxy.fetch(request, env, ctx)),
+      proxyDispatch: (request) => dispatchLineProxyLocally(request, env, ctx),
     });
     if (result.sent + result.failed > 0) {
       console.log(`[webinar-followups] sent=${result.sent} failed=${result.failed}`);

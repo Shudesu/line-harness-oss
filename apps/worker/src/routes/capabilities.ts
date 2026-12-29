@@ -31,6 +31,7 @@ export const FEATURES = [
   'line-cross-link',
   'x-cross-link',
   'ig-cross-link',
+  'journey-state-v1',
 ] as const;
 
 export const capabilities = createAuthorizedRouter<Env>();
@@ -57,6 +58,8 @@ capabilities.get('/api/capabilities', async (c) => {
         staffMe: '/api/staff/me',
         lineAccounts: '/api/line-accounts',
         friends: '/api/friends',
+        journeyAccounts: '/api/journey/accounts',
+        journeyFriend: '/api/journey/friends/:id',
         broadcasts: '/api/broadcasts',
         scenarios: '/api/scenarios',
         trackedLinks: '/api/tracked-links',

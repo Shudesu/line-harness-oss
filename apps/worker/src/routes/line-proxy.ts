@@ -1,8 +1,7 @@
 import { timingSafeEqualString } from '@line-crm/shared';
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { staffRouteAllowed } from '../middleware/staff-policy.js';
-import { requireAccess } from '../middleware/auth.js';
-import { Hono } from 'hono';
+import { authenticateApiToken, requireAccess } from '../middleware/auth.js';
 import type { Context } from 'hono';
 import { LineClient } from '@line-crm/line-sdk';
 import type { Message } from '@line-crm/line-sdk';
@@ -16,7 +15,6 @@ import {
   jstNow,
 } from '@line-crm/db';
 import type { Friend, LineAccount } from '@line-crm/db';
-import { authenticateApiToken } from '../middleware/auth.js';
 import { messageToLogPayload } from '../services/step-delivery.js';
 import type { Env } from '../index.js';
 import {
@@ -59,7 +57,10 @@ import {
  *   特定できないため転送のみ (reply token は webhook 受信者=worker しか持たない
  *   ので実運用では到達しない)。narrowcast は宛先が確定しないため転送のみ。
  */
-const lineProxy = createAuthorizedRouter<Env>();
+export const lineProxy = createLineProxy('http');
+
+// Only the exported in-process dispatcher can reach this router.
+const localLineProxy = createLineProxy('local');
 
 // LINE message payloads are small (multicast: 500 recipients + 5 messages).
 // 1 MiB matches the webhook body cap and bounds memory before upstream fetch.
@@ -155,7 +156,6 @@ function asMessages(value: unknown): Message[] {
  * or the env default token. Returns a Response on auth/validation failure.
  */
 async function resolveCaller(c: Context<Env>, token: string): Promise<ResolvedCaller | Response> {
-  const denied = await requireAccess(c); if (denied) return denied;
   const accounts = await getLineAccounts(c.env.DB);
   const active = accounts.filter((a) => a.is_active);
 
@@ -596,7 +596,12 @@ async function notifyUpstreamPlanQuota429(
   }
 }
 
-function proxyHandler(prefix: string, upstreamBase: string, logSends: boolean) {
+function proxyHandler(
+  prefix: string,
+  upstreamBase: string,
+  logSends: boolean,
+  dispatch: 'http' | 'local',
+) {
   return async (c: Context<Env>): Promise<Response> => {
     const url = new URL(c.req.url);
     const encodedPath = url.pathname.slice(prefix.length);
@@ -614,6 +619,11 @@ function proxyHandler(prefix: string, upstreamBase: string, logSends: boolean) {
 
     const token = bearerToken(c.req.header('Authorization'));
     if (!token) return c.json(AUTH_FAILED, 401);
+
+    if (dispatch === 'http') {
+      const denied = await requireAccess(c);
+      if (denied) return denied;
+    }
 
     // Resolve the token to a known channel or harness key. Unknown tokens are
     // rejected so the worker cannot be used as an open relay.
@@ -903,7 +913,17 @@ function proxyHandler(prefix: string, upstreamBase: string, logSends: boolean) {
   };
 }
 
-lineProxy.all('/line-api/*', proxyHandler('/line-api', 'https://api.line.me', true));
-lineProxy.all('/line-api-data/*', proxyHandler('/line-api-data', 'https://api-data.line.me', false));
+function createLineProxy(dispatch: 'http' | 'local') {
+  const router = createAuthorizedRouter<Env>();
+  router.all('/line-api/*', proxyHandler('/line-api', 'https://api.line.me', true, dispatch));
+  router.all('/line-api-data/*', proxyHandler('/line-api-data', 'https://api-data.line.me', false, dispatch));
+  return router;
+}
 
-export { lineProxy };
+export function dispatchLineProxyLocally(
+  request: Request,
+  env: Env['Bindings'],
+  executionCtx?: ExecutionContext,
+): Promise<Response> {
+  return Promise.resolve(localLineProxy.fetch(request, env, executionCtx));
+}

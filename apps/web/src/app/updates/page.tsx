@@ -70,21 +70,28 @@ export default function UpdatesPage() {
       <Link href="/news" className="mb-6 block rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-sm font-medium text-emerald-800">新機能を知る：アップデートニュース →</Link>
       {state.kind === 'loading' && <LayerCard className="p-8"><Loader className="mx-auto" /></LayerCard>}
       {state.kind === 'unconfigured' && (
-        <Banner className="mb-4" variant="secondary" title="オーナーでログインしてください">
-          履歴の閲覧にはオーナーのセッションが必要です。
-          <br />
-          自動アップデートは <code className="text-xs">create-line-harness</code>{' '}
-          でセットアップした環境で利用できます。自前でデプロイしている場合は{' '}
-          <a
-            className="underline"
-            href={MANUAL_UPDATE_GUIDE_URL}
-            target="_blank"
-            rel="noreferrer"
-          >
-            手動アップデートガイド
-          </a>{' '}
-          をご覧ください。
-        </Banner>
+        <Banner
+          className="mb-4"
+          variant="secondary"
+          title="オーナーでログインしてください"
+          description={
+            <>
+              履歴の閲覧にはオーナーのセッションが必要です。
+              <br />
+              自動アップデートは <code className="text-xs">create-line-harness</code>{' '}
+              でセットアップした環境で利用できます。自前でデプロイしている場合は{' '}
+              <a
+                className="underline"
+                href={MANUAL_UPDATE_GUIDE_URL}
+                target="_blank"
+                rel="noreferrer"
+              >
+                手動アップデートガイド
+              </a>{' '}
+              をご覧ください。
+            </>
+          }
+        />
       )}
       {state.kind === 'error' && (
         <Banner className="mb-4" variant="alert" title="履歴を取得できませんでした" description={`${state.message}。時間をおいて再読み込みしてください。`} />

@@ -10,6 +10,7 @@ import { Select } from '@cloudflare/kumo/components/select'
 import type { Tag } from '@line-crm/shared'
 import type { FriendListItem } from '@/lib/api'
 import { api } from '@/lib/api'
+import { friendTagFailure } from './friend-tag-error'
 import FriendListRow from './friend-list-row'
 import TagBadge from './tag-badge'
 
@@ -17,9 +18,14 @@ interface Props {
   friends: FriendListItem[]
   allTags: Tag[]
   onRefresh: () => void
+  /**
+   * false にするのは「絞り込みなしで正常に取得でき、総件数が 0」と確認できたときだけ。
+   * そのときだけ「まだ友だちがいない」と案内する（取得失敗や別ページの空表示では出さない）。
+   */
+  filtered?: boolean
 }
 
-export default function FriendListTable({ friends, allTags, onRefresh }: Props) {
+export default function FriendListTable({ friends, allTags, onRefresh, filtered = true }: Props) {
   // Inline tag-management expander. The row's primary click navigates to
   // /chats; tag editing stays available here as a secondary action because
   // the chats page's FriendInfoSidebar currently only displays tags (no
@@ -47,8 +53,10 @@ export default function FriendListTable({ friends, allTags, onRefresh }: Props) 
       setAddingTagForFriend(null)
       setSelectedTagId('')
       onRefresh()
-    } catch {
-      setError('タグの追加に失敗しました')
+    } catch (err) {
+      const failure = friendTagFailure(err, '追加')
+      setError(failure.message)
+      if (failure.shouldRefresh) onRefresh()
     } finally {
       setLoading(false)
     }
@@ -60,8 +68,10 @@ export default function FriendListTable({ friends, allTags, onRefresh }: Props) 
     try {
       await api.friends.removeTag(friendId, tagId)
       onRefresh()
-    } catch {
-      setError('タグの削除に失敗しました')
+    } catch (err) {
+      const failure = friendTagFailure(err, '削除')
+      setError(failure.message)
+      if (failure.shouldRefresh) onRefresh()
     } finally {
       setLoading(false)
     }
@@ -69,7 +79,9 @@ export default function FriendListTable({ friends, allTags, onRefresh }: Props) 
 
   if (friends.length === 0) {
     return (
-      <Empty size="sm" title="友だちが見つかりません" description="検索条件や絞り込みを変更してお試しください。" />
+      filtered
+        ? <Empty size="sm" title="友だちが見つかりません" description="検索条件や絞り込みを変更してお試しください。" />
+        : <Empty size="sm" title="まだ友だちがいません" description="LINE公式アカウントを自分のLINEで友だち追加すると、数秒後にここへ表示されます。表示されないときは、LINE Official Account Manager の「設定」→「応答設定」で Webhook がオンになっているか確認してください。" />
     )
   }
 
