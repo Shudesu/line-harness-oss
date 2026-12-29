@@ -16,6 +16,20 @@ import {
 } from '@line-crm/db';
 import type { LineClient, Message } from '@line-crm/line-sdk';
 import { addJitter, sleep } from './stealth.js';
+import { createBroadcastRetryKey } from './broadcast-retry-key.js';
+
+/**
+ * X-Line-Retry-Key for one reminder step of one registration.
+ *
+ * A registration (friend_reminders row) delivers each step at most once, so
+ * the pair is enough — no time component. The key stays the same when the
+ * cron retries a push whose response was lost (LINE accepted it, but nothing
+ * was recorded), and when two overlapping cron runs both pick up the step:
+ * LINE answers 409 to the second push instead of delivering it again.
+ */
+export function createReminderRetryKey(friendReminderId: string, reminderStepId: string): Promise<string> {
+  return createBroadcastRetryKey('reminder-step', friendReminderId, reminderStepId);
+}
 
 export async function processReminderDeliveries(
   db: D1Database,
@@ -51,26 +65,31 @@ export async function processReminderDeliveries(
 
       for (const step of fr.steps) {
         const messages = buildMessages(step.message_type, step.message_content, buildMessage);
-        await deliveryClient.pushMessage(friend.line_user_id, messages);
+        const retryKey = await createReminderRetryKey(fr.id, step.id);
+        await deliveryClient.pushMessage(friend.line_user_id, messages, retryKey);
 
-        // Mark as delivered AFTER successful send.
-        // INSERT OR IGNORE prevents duplicate records if parallel workers both sent.
-        // Prefer possible duplicate send over silent message loss on crash.
+        // Mark as delivered AFTER successful send (a 409 for an already
+        // accepted retry key counts as success). Prefer a retried send over
+        // silent message loss on crash — the retry key above makes LINE drop
+        // the duplicate.
+        // One batch: the delivery row and the log row land together, and the
+        // log row is written only when THIS run inserted the delivery row, so
+        // an overlapping cron run that also got here does not log twice.
         const lockId = crypto.randomUUID();
-        await db
-          .prepare(`INSERT OR IGNORE INTO friend_reminder_deliveries (id, friend_reminder_id, reminder_step_id) VALUES (?, ?, ?)`)
-          .bind(lockId, fr.id, step.id)
-          .run();
-
-        // メッセージログに記録
         const logId = crypto.randomUUID();
-        await db
-          .prepare(
-            `INSERT INTO messages_log (id, friend_id, direction, message_type, content, source, created_at)
-             VALUES (?, ?, 'outgoing', ?, ?, 'reminder', ?)`,
-          )
-          .bind(logId, friend.id, step.message_type, step.message_content, jstNow())
-          .run();
+        await db.batch([
+          db
+            .prepare(`INSERT OR IGNORE INTO friend_reminder_deliveries (id, friend_reminder_id, reminder_step_id) VALUES (?, ?, ?)`)
+            .bind(lockId, fr.id, step.id),
+          // メッセージログに記録（この実行が配信記録を入れたときだけ）
+          db
+            .prepare(
+              `INSERT INTO messages_log (id, friend_id, direction, message_type, content, source, created_at)
+               SELECT ?, ?, 'outgoing', ?, ?, 'reminder', ?
+               WHERE EXISTS (SELECT 1 FROM friend_reminder_deliveries WHERE id = ?)`,
+            )
+            .bind(logId, friend.id, step.message_type, step.message_content, jstNow(), lockId),
+        ]);
       }
 
       // 全ステップ配信済みかチェック
