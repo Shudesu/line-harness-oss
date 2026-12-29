@@ -829,9 +829,9 @@ describe('X-Line-Retry-Key — shared with the cron (OSS #533)', () => {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
     expect(sent).toBe(true);
-    expect(lineClientMock.pushMessage.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs-1', 'step-1', 0));
-    const count = calls.find((c) => c.sql.includes('COUNT(*) AS n FROM messages_log'));
-    expect(count?.args).toEqual(['friend-1', 'step-1']);
+    expect(lineClientMock.pushMessage.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs-1', 'step-1', null));
+    const lookup = calls.find((c) => c.sql.includes('SELECT id, created_at FROM messages_log'));
+    expect(lookup?.args).toEqual(['friend-1', expect.any(String), 'step-1']);
   });
 
   it('keys the step it actually sends when a condition skips step 1', async () => {
@@ -847,7 +847,7 @@ describe('X-Line-Retry-Key — shared with the cron (OSS #533)', () => {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
     expect(sent).toBe(true);
-    expect(lineClientMock.pushMessage.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs-1', 'step-2', 0));
+    expect(lineClientMock.pushMessage.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs-1', 'step-2', null));
   });
 
   it('uses the same key again after a failed push (nothing was logged)', async () => {

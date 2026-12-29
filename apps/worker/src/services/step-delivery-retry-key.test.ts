@@ -11,16 +11,16 @@ const UUID_V5 = /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 
 describe('createStepDeliveryRetryKey', () => {
   it('is stable for the same delivery and UUID-shaped', async () => {
-    const a = await createStepDeliveryRetryKey('fs-1', 'step-1', 0);
-    expect(await createStepDeliveryRetryKey('fs-1', 'step-1', 0)).toBe(a);
+    const a = await createStepDeliveryRetryKey('fs-1', 'step-1', null);
+    expect(await createStepDeliveryRetryKey('fs-1', 'step-1', null)).toBe(a);
     expect(a).toMatch(UUID_V5);
   });
 
-  it('changes with the enrollment, the step, and the number of earlier deliveries', async () => {
-    const base = await createStepDeliveryRetryKey('fs-1', 'step-1', 0);
-    expect(await createStepDeliveryRetryKey('fs-2', 'step-1', 0)).not.toBe(base);
-    expect(await createStepDeliveryRetryKey('fs-1', 'step-2', 0)).not.toBe(base);
-    expect(await createStepDeliveryRetryKey('fs-1', 'step-1', 1)).not.toBe(base);
+  it('changes with the enrollment, the step, and the previous delivery', async () => {
+    const base = await createStepDeliveryRetryKey('fs-1', 'step-1', null);
+    expect(await createStepDeliveryRetryKey('fs-2', 'step-1', null)).not.toBe(base);
+    expect(await createStepDeliveryRetryKey('fs-1', 'step-2', null)).not.toBe(base);
+    expect(await createStepDeliveryRetryKey('fs-1', 'step-1', 'log-1')).not.toBe(base);
   });
 });
 
@@ -62,9 +62,9 @@ describe('processStepDeliveries — accepted push whose response failed (OSS #53
             return stmt;
           },
           first: async () => {
-            if (sql.includes('COUNT(*) AS n FROM messages_log')) {
-              const stepId = args[args.length - 1];
-              return { n: loggedSteps.filter((s) => s === stepId).length };
+            if (sql.includes('SELECT id, created_at FROM messages_log')) {
+              const n = loggedSteps.lastIndexOf(args[2] as string);
+              return n < 0 ? null : { id: `log-${n}`, created_at: '2026-01-01T00:00:00.000+09:00' };
             }
             if (sql.includes('FROM friend_tags')) return null;
             if (sql.includes('FROM friends')) {
@@ -154,7 +154,7 @@ describe('processStepDeliveries — accepted push whose response failed (OSS #53
     const [firstKey, secondKey] = line.push.mock.calls.map((c) => c[2]);
     expect(firstKey).toMatch(UUID_V5);
     expect(secondKey).toBe(firstKey);
-    expect(firstKey).toBe(await createStepDeliveryRetryKey('fs1', 'step-1', 0));
+    expect(firstKey).toBe(await createStepDeliveryRetryKey('fs1', 'step-1', null));
     expect(line.delivered).toEqual(['U1']);
     expect(loggedSteps).toEqual(['step-1']);
   });
@@ -182,6 +182,6 @@ describe('processStepDeliveries — accepted push whose response failed (OSS #53
     const { db } = dueEnrollmentDb({ currentStepOrder: 1 });
     const line = acceptThen500Line();
     await tick(db, line.client);
-    expect(line.push.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs1', 'step-2', 0));
+    expect(line.push.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs1', 'step-2', null));
   });
 });

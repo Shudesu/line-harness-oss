@@ -1,3 +1,4 @@
+import { toJstString } from '@line-crm/db';
 import { createBroadcastRetryKey } from './broadcast-retry-key.js';
 
 /**
@@ -12,40 +13,57 @@ import { createBroadcastRetryKey } from './broadcast-retry-key.js';
  * (pushImmediateFirstStep) must derive the SAME key: a failed instant push
  * releases its claim and the cron takes the step over.
  *
- * `priorDeliveries` is how many times this step was already logged as sent to
- * the friend (see countLoggedStepDeliveries). messages_log is written only
- * after a successful push, so it does not move between a failed attempt and
- * its retry, but it does move once the step has really been delivered — a
- * next_step_on_false jump back to an earlier step therefore gets a new key
- * and is not dropped by LINE. The schedule (next_delivery_at) is deliberately
- * not part of the key: the cron may re-schedule a step before retrying it
- * (condition skips), and in elapsed mode a revisit can land on the very same
- * time.
+ * `previousLogId` is the latest messages_log row for this step (see
+ * findPreviousStepDelivery). messages_log is written only after a successful
+ * push, so it does not change between a failed attempt and its retry, but it
+ * does once the step has really been delivered — a next_step_on_false jump
+ * back to an earlier step therefore gets a new key and is not dropped by LINE.
+ * A row id is used rather than a row count because log retention deletes old
+ * rows, which would let a count return to an earlier value. The schedule
+ * (next_delivery_at) is deliberately not part of the key: the cron may
+ * re-schedule a step before retrying it (condition skips), and in elapsed mode
+ * a revisit can land on the very same time.
  */
 export function createStepDeliveryRetryKey(
   enrollmentId: string,
   stepId: string,
-  priorDeliveries: number,
+  previousLogId: string | null,
 ): Promise<string> {
-  return createBroadcastRetryKey('scenario-step', enrollmentId, stepId, String(priorDeliveries));
+  return createBroadcastRetryKey('scenario-step', enrollmentId, stepId, previousLogId ?? '');
 }
 
-/** Outgoing messages_log rows for this step and any of the given friends. */
-export async function countLoggedStepDeliveries(
+/**
+ * How far back an earlier delivery matters. LINE remembers a retry key for
+ * 24 hours, so an older delivery cannot collide with the next one.
+ */
+export const RETRY_KEY_LOOKBACK_MS = 48 * 60 * 60_000;
+
+/**
+ * Id of the latest recent outgoing messages_log row for this step and any of
+ * the given friends. The time bound keeps the read to each friend's recent
+ * messages (idx_messages_log_friend_direction_created), not the whole history.
+ */
+export async function findPreviousStepDelivery(
   db: D1Database,
   friendIds: string[],
   stepId: string,
-): Promise<number> {
-  const ids = [...new Set(friendIds)];
-  const row = await db
-    .prepare(
-      `SELECT COUNT(*) AS n FROM messages_log
-       WHERE friend_id IN (${ids.map(() => '?').join(', ')})
-         AND scenario_step_id = ? AND direction = 'outgoing'`,
-    )
-    .bind(...ids, stepId)
-    .first<{ n: number }>();
-  return Number(row?.n ?? 0);
+  now: Date = new Date(),
+): Promise<string | null> {
+  const since = toJstString(new Date(now.getTime() - RETRY_KEY_LOOKBACK_MS));
+  let latest: { id: string; created_at: string } | null = null;
+  for (const friendId of new Set(friendIds)) {
+    const row = await db
+      .prepare(
+        `SELECT id, created_at FROM messages_log
+         WHERE friend_id = ? AND direction = 'outgoing' AND created_at >= ?
+           AND scenario_step_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .bind(friendId, since, stepId)
+      .first<{ id: string; created_at: string }>();
+    if (row && (!latest || row.created_at > latest.created_at)) latest = row;
+  }
+  return latest?.id ?? null;
 }
 
 /** Retry key for delivering `stepId` of `enrollmentId` now. */
@@ -55,6 +73,6 @@ export async function stepDeliveryRetryKeyFor(
   friendIds: string[],
   stepId: string,
 ): Promise<string> {
-  const prior = await countLoggedStepDeliveries(db, friendIds, stepId);
-  return createStepDeliveryRetryKey(enrollmentId, stepId, prior);
+  const previous = await findPreviousStepDelivery(db, friendIds, stepId);
+  return createStepDeliveryRetryKey(enrollmentId, stepId, previous);
 }
