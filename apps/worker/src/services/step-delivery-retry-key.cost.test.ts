@@ -39,6 +39,19 @@ it('keeps the key across log retention and changes it after a real delivery', as
   sqlite.close();
 });
 
+it('gives the same answer across a retry of a two-day revisit', async () => {
+  const { db, sqlite } = sqliteD1();
+  sqlite.exec(schema);
+  sqlite.exec('PRAGMA foreign_keys=OFF');
+  sqlite.exec(`INSERT INTO messages_log(id,friend_id,direction,message_type,content,scenario_step_id,created_at)
+    VALUES ('prev','f','outgoing','text','synthetic','step','2026-12-28T12:00:30.000+09:00')`);
+  // Attempt just under 48h after the previous log, retry just over it.
+  const attempt = await findPreviousStepDelivery(db, ['f'], 'step', new Date('2026-12-30T12:00:00+09:00'));
+  const retry = await findPreviousStepDelivery(db, ['f'], 'step', new Date('2026-12-30T12:10:00+09:00'));
+  expect(retry).toBe(attempt);
+  sqlite.close();
+});
+
 // Records the SQL the real function issues, then measures that exact SQL with
 // 1x/100x/1000x old history. VM instructions are not D1 rows.
 it('does not read more as the friend history grows', async () => {

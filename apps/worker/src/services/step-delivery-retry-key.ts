@@ -34,8 +34,14 @@ export function createStepDeliveryRetryKey(
 /**
  * How far back an earlier delivery matters. LINE remembers a retry key for
  * 24 hours, so an older delivery cannot collide with the next one.
+ *
+ * Deliberately not a whole number of days: a log that crosses this bound
+ * between a failed attempt and its retry changes the key. Day-based schedules
+ * revisit a step at about 24h / 48h after the previous log, so the bound sits
+ * away from both. Closing that gap for every schedule would need the key to be
+ * stored with the enrollment.
  */
-export const RETRY_KEY_LOOKBACK_MS = 48 * 60 * 60_000;
+export const RETRY_KEY_LOOKBACK_MS = 47.5 * 60 * 60_000;
 
 /**
  * Id of the latest recent outgoing messages_log row for this step and any of
