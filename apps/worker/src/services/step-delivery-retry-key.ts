@@ -1,4 +1,3 @@
-import { toJstString } from '@line-crm/db';
 import { createBroadcastRetryKey } from './broadcast-retry-key.js';
 
 /**
@@ -49,7 +48,10 @@ export async function findPreviousStepDelivery(
   stepId: string,
   now: Date = new Date(),
 ): Promise<string | null> {
-  const since = toJstString(new Date(now.getTime() - RETRY_KEY_LOOKBACK_MS));
+  // Same JST shape as messages_log.created_at, so a string compare is safe.
+  const since = new Date(now.getTime() + 9 * 60 * 60_000 - RETRY_KEY_LOOKBACK_MS)
+    .toISOString()
+    .slice(0, 23);
   let latest: { id: string; created_at: string } | null = null;
   for (const friendId of new Set(friendIds)) {
     const row = await db
