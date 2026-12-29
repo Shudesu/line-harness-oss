@@ -30,6 +30,8 @@ const reads = [
   '/api/conversion-points',
   '/api/users',
   '/api/users/:id',
+  '/api/journey/accounts',
+  '/api/journey/friends/:id',
 ];
 const sends = [
   ['POST', '/api/friends/:id/messages'],
