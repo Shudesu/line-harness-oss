@@ -73,6 +73,7 @@ describe('processWebinarFollowups', () => {
             return { results: [] };
           },
           async first() {
+            if (sql.includes('SELECT 1 AS enabled')) return { enabled: 1 };
             if (sql.includes('SELECT id, retry_key, status FROM webinar_followups')) {
               return { id: 'followup-1', retry_key: 'retry-1', status: 'pending' };
             }
@@ -103,5 +104,25 @@ describe('processWebinarFollowups', () => {
       sql: expect.stringContaining("last_error = 'not_following'"),
       values: ['2026-08-10T20:00:00+09:00', 'followup-1'],
     }));
+  });
+
+  test('有効な設定があるときだけ onActive を呼ぶ（スケジューラが毎分のままを照会なしで知るため）', async () => {
+    const db = (enabled: boolean) => ({
+      prepare(sql: string) {
+        const st = {
+          bind: () => st,
+          all: async () => ({ results: [] }),
+          first: async () => (enabled && sql.includes('SELECT 1 AS enabled') ? { enabled: 1 } : null),
+          run: async () => ({ success: true }),
+        };
+        return st;
+      },
+    }) as unknown as D1Database;
+    const onActive = vi.fn();
+    const options = { proxyBaseUrl: 'https://proxy.example.com', defaultAccessToken: 'token', defaultLiffId: 'liff-1', onActive };
+    await processWebinarFollowups(db(false), options);
+    expect(onActive).not.toHaveBeenCalled();
+    await processWebinarFollowups(db(true), options);
+    expect(onActive).toHaveBeenCalledTimes(1);
   });
 });

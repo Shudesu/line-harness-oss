@@ -10,6 +10,11 @@ export type WebinarFollowupOptions = {
   defaultAccessToken: string;
   defaultLiffId: string | null;
   proxyDispatch?: HarnessProxyDispatch;
+  /**
+   * 有効な追客設定があったときに呼ぶ（読み取りを増やさずにスケジューラへ「毎分のまま」を
+   * 伝えるため。durable-objects/scheduler-wake.ts の noteStaysOnMinuteTicks）。
+   */
+  onActive?: () => void;
 };
 
 type FollowupKind = 'after_30m' | 'after_24h';
@@ -373,6 +378,12 @@ export async function processWebinarFollowups(
   db: D1Database,
   options: WebinarFollowupOptions,
 ): Promise<{ sent: number; failed: number }> {
+  // Most ticks have no enabled campaigns. One indexed probe replaces all six scans.
+  const enabled = await db.prepare(
+    'SELECT 1 AS enabled FROM webinar_followup_configs WHERE is_active = 1 LIMIT 1',
+  ).first();
+  if (!enabled) return { sent: 0, failed: 0 };
+  try { options.onActive?.(); } catch { /* 合図の失敗で追客を止めない */ }
   const now = jstNow();
   const due = [
     ...(await candidates(db, 'after_30m', now)).map((candidate) => ({ candidate, kind: 'after_30m' as const })),

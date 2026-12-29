@@ -236,15 +236,34 @@ export async function cancelMeetConsultation(
   return true;
 }
 
+/**
+ * 送れる相手かどうか（c=meet_consultations, f=friends, la=line_accounts）。
+ * アイドル判定（scheduler-probe.ts）も同じ条件を使う。送れない行だけが残っている環境を
+ * 毎分起こさないため、条件を変えるときはここだけを直す。
+ *
+ * 紐づく予約が取り消し済みなら送らない。Meet 作成中の取り消しでは、
+ * 予約取消後に相談が登録されることがある。
+ * 予約に紐づく予定の ID は予約 ID（UUID）からハイフンを除いたもの
+ * （booking-calendar-sync）。ID を組み戻して主キーで1行だけ読む。
+ */
+export const MEET_REMINDER_RECIPIENT_OK = `f.is_following = 1
+          AND la.is_active = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM bookings b
+             WHERE b.id = substr(c.external_event_id, 1, 8) || '-' ||
+                          substr(c.external_event_id, 9, 4) || '-' ||
+                          substr(c.external_event_id, 13, 4) || '-' ||
+                          substr(c.external_event_id, 17, 4) || '-' ||
+                          substr(c.external_event_id, 21)
+               AND b.external_event_id = c.external_event_id
+               AND b.status IN ('cancelled', 'expired')
+          )`;
+
 export async function processDueMeetConsultationReminders(
   db: D1Database,
   options: MeetReminderDeliveryOptions,
 ): Promise<{ sent: number; failed: number }> {
   const nowIso = options.now.toISOString();
-  // 紐づく予約が取り消し済みなら送らない。Meet 作成中の取り消しでは、
-  // 予約取消後に相談が登録されることがある。
-  // 予約に紐づく予定の ID は予約 ID（UUID）からハイフンを除いたもの
-  // （booking-calendar-sync）。ID を組み戻して主キーで1行だけ読む。
   const due = await db
     .prepare(
       `SELECT r.id, r.consultation_id, r.kind, r.retry_count,
@@ -259,18 +278,7 @@ export async function processDueMeetConsultationReminders(
           AND r.scheduled_at <= ?
           AND c.status = 'confirmed'
           AND c.starts_at > ?
-          AND f.is_following = 1
-          AND la.is_active = 1
-          AND NOT EXISTS (
-            SELECT 1 FROM bookings b
-             WHERE b.id = substr(c.external_event_id, 1, 8) || '-' ||
-                          substr(c.external_event_id, 9, 4) || '-' ||
-                          substr(c.external_event_id, 13, 4) || '-' ||
-                          substr(c.external_event_id, 17, 4) || '-' ||
-                          substr(c.external_event_id, 21)
-               AND b.external_event_id = c.external_event_id
-               AND b.status IN ('cancelled', 'expired')
-          )
+          AND ${MEET_REMINDER_RECIPIENT_OK}
         ORDER BY r.scheduled_at ASC
         LIMIT 100`,
     )
