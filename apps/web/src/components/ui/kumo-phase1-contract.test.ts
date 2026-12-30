@@ -72,6 +72,7 @@ const migratedFiles = [
   '../webinars/webinar-form.tsx',
   '../users/users-filters.tsx',
   '../chats/friend-info-sidebar.tsx',
+  '../chats/friend-info-display-settings.tsx',
   '../prompt-modal.tsx',
   '../cc-prompt-button.tsx',
   '../layout/update-banner.tsx',
