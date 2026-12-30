@@ -51,6 +51,7 @@ export interface CreateAutoReplyInput {
   responseContent: string;
   templateId?: string | null;
   lineAccountId?: string | null;
+  isActive?: boolean;
 }
 
 export async function createAutoReply(
@@ -65,7 +66,7 @@ export async function createAutoReply(
       `INSERT INTO auto_replies
          (id, keyword, match_type, response_type, response_content,
           template_id, line_account_id, is_active, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
@@ -75,6 +76,7 @@ export async function createAutoReply(
       input.responseContent,
       input.templateId ?? null,
       input.lineAccountId ?? null,
+      input.isActive === undefined || input.isActive ? 1 : 0,
       now,
     )
     .run();
