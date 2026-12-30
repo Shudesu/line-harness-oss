@@ -8,6 +8,6 @@ export default defineConfig({
     globals: false,
     // mcp-server は独自の vitest 設定を持たないので、ここで拾って CI
     // （scripts-tests ジョブ）で必ず回るようにする。
-    include: ['scripts/**/*.test.ts', 'packages/mcp-server/test/**/*.test.ts'],
+    include: ['scripts/**/*.test.ts', 'packages/mcp-server/test/**/*.test.ts', 'packages/plugin-market-mcp/test/**/*.test.ts'],
   },
 });
