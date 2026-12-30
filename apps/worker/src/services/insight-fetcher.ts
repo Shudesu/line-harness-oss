@@ -6,6 +6,7 @@ import {
   getLineAccountById,
 } from '@line-crm/db'
 import { BroadcastSenderError, resolveSingleBroadcastClient } from './broadcast-sender.js'
+import { unitInsightPeriod, unitInsightTotals } from './unit-insight.js'
 
 // Only run once per day — check if 24 hours have passed
 const INSIGHT_INTERVAL_MS = 24 * 60 * 60 * 1000
@@ -72,7 +73,7 @@ export async function processInsightFetch(
         // account_ids をループして各アカウントの token で getUnitInsight を呼び合算する。
         // failed_account_ids は除外しない (途中まで送れたバッチがあるため、
         // 部分配信のメトリクスも拾いたい)。
-        const sentDate = item.sentAt.slice(0, 10).replace(/-/g, '')
+        const period = unitInsightPeriod(item.sentAt)
         const accountIds = item.accountIds ?? []
         const perAccountResponses: Array<{ accountId: string; data: unknown }> = []
 
@@ -93,16 +94,16 @@ export async function processInsightFetch(
           try {
             const response = (await accClient.getUnitInsight(
               item.aggregationUnit,
-              sentDate,
-              sentDate,
+              period.from,
+              period.to,
             )) as Record<string, unknown>
             perAccountResponses.push({ accountId: aid, data: response })
             allCallsFailed = false
             const messages = response.messages as Array<Record<string, unknown>> | undefined
-            const overview = messages?.[0] || {}
-            aggImpression += (overview.uniqueImpression as number) ?? 0
-            aggClick += (overview.uniqueClick as number) ?? 0
-            aggMedia += (overview.uniqueMediaPlayed as number) ?? 0
+            const totals = unitInsightTotals(response)
+            aggImpression += totals.uniqueImpression ?? 0
+            aggClick += totals.uniqueClick ?? 0
+            aggMedia += totals.uniqueMediaPlayed ?? 0
             if (messages && messages.length > 0) hasAnyData = true
           } catch (err) {
             console.error(`[insight-fetcher] dedup account ${aid} failed:`, err)
@@ -133,19 +134,15 @@ export async function processInsightFetch(
         // Multicast (single-account tag) — use unit insight
         const client = await clientFor(item.lineAccountId)
         if (!client) continue
-        const sentDate = item.sentAt.slice(0, 10).replace(/-/g, '')
+        const period = unitInsightPeriod(item.sentAt)
         const response = (await client.getUnitInsight(
           item.aggregationUnit,
-          sentDate,
-          sentDate,
+          period.from,
+          period.to,
         )) as Record<string, unknown>
-        const messages = response.messages as Array<Record<string, unknown>> | undefined
-        const overview = messages?.[0] || {}
         await updateInsightResult(db, item.insightId, {
           delivered: null,
-          uniqueImpression: (overview.uniqueImpression as number) ?? null,
-          uniqueClick: (overview.uniqueClick as number) ?? null,
-          uniqueMediaPlayed: (overview.uniqueMediaPlayed as number) ?? null,
+          ...unitInsightTotals(response),
           rawResponse: JSON.stringify(response),
         })
       } else {

@@ -1,5 +1,6 @@
 import { claimBroadcastStart } from '../services/broadcast-start-claim.js';
 import { editBroadcastSnapshot } from '../services/broadcast-edit-snapshot.js';
+import { unitInsightPeriod, unitInsightTotals } from '../services/unit-insight.js';
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { validateMessageContent, parseMessageGroup, packMessageItems } from '@line-crm/shared';
 import { buildMessages } from '../services/message-group.js';
@@ -300,7 +301,7 @@ broadcasts.get('/api/broadcasts/:id/per-account-stats', async (c) => {
     // 4 アカ夢中なら ~5 秒、シリアルだと ~20 秒の差。Worker / browser timeout 回避用。
     const insightMap = new Map<string, { uniqueImpression: number | null; uniqueClick: number | null }>();
     if (broadcast.status === 'sent' && aggregationUnit && broadcast.sent_at) {
-      const sentDate = broadcast.sent_at.slice(0, 10).replace(/-/g, '');
+      const period = unitInsightPeriod(broadcast.sent_at);
       const { getLineAccountById } = await import('@line-crm/db');
       await Promise.all(
         accountIds.map(async (aid) => {
@@ -308,13 +309,9 @@ broadcasts.get('/api/broadcasts/:id/per-account-stats', async (c) => {
           if (!account) return;
           try {
             const client = new LineClient(account.channel_access_token);
-            const response = await client.getUnitInsight(aggregationUnit, sentDate, sentDate) as Record<string, unknown>;
-            const messages = response.messages as Array<Record<string, unknown>> | undefined;
-            const overview = messages?.[0] || {};
-            insightMap.set(aid, {
-              uniqueImpression: (overview.uniqueImpression as number) ?? null,
-              uniqueClick: (overview.uniqueClick as number) ?? null,
-            });
+            const response = await client.getUnitInsight(aggregationUnit, period.from, period.to) as Record<string, unknown>;
+            const { uniqueImpression, uniqueClick } = unitInsightTotals(response);
+            insightMap.set(aid, { uniqueImpression, uniqueClick });
           } catch (err) {
             console.error(`[per-account-stats] account ${aid} insight failed:`, err);
           }
@@ -1033,7 +1030,7 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
     let uniqueMediaPlayed: number | null = null;
     let rawResponse: string = '{}';
 
-    const sentDate = broadcast.sent_at!.slice(0, 10).replace(/-/g, '');
+    const period = unitInsightPeriod(broadcast.sent_at!);
 
     if (lineRequestId) {
       // broadcast API ('all') 経由の insight: 単一 lineRequestId で取れる
@@ -1073,14 +1070,14 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
         if (!account) continue;
         const client = new LineClient(account.channel_access_token);
         try {
-          const response = await client.getUnitInsight(aggregationUnit, sentDate, sentDate) as Record<string, unknown>;
+          const response = await client.getUnitInsight(aggregationUnit, period.from, period.to) as Record<string, unknown>;
           responses.push({ accountId: aid, data: response });
           allCallsFailed = false;
           const messages = response.messages as Array<Record<string, unknown>> | undefined;
-          const overview = messages?.[0] || {};
-          aggImpression += (overview.uniqueImpression as number) ?? 0;
-          aggClick += (overview.uniqueClick as number) ?? 0;
-          aggMedia += (overview.uniqueMediaPlayed as number) ?? 0;
+          const totals = unitInsightTotals(response);
+          aggImpression += totals.uniqueImpression ?? 0;
+          aggClick += totals.uniqueClick ?? 0;
+          aggMedia += totals.uniqueMediaPlayed ?? 0;
           if (messages && messages.length > 0) hasAnyData = true;
         } catch (err) {
           console.error(`[fetch-insight] dedup account ${aid} failed:`, err);
@@ -1111,12 +1108,8 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       const lineClient = await resolveSingleBroadcastClient(
         c.env.DB, rawBroadcast?.line_account_id ?? null, new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN), 'insight',
       );
-      const response = await lineClient.getUnitInsight(aggregationUnit, sentDate, sentDate) as Record<string, unknown>;
-      const messages = response.messages as Array<Record<string, unknown>> | undefined;
-      const overview = messages?.[0] || {};
-      uniqueImpression = (overview.uniqueImpression as number) ?? null;
-      uniqueClick = (overview.uniqueClick as number) ?? null;
-      uniqueMediaPlayed = (overview.uniqueMediaPlayed as number) ?? null;
+      const response = await lineClient.getUnitInsight(aggregationUnit, period.from, period.to) as Record<string, unknown>;
+      ({ uniqueImpression, uniqueClick, uniqueMediaPlayed } = unitInsightTotals(response));
       rawResponse = JSON.stringify(response);
     }
 
