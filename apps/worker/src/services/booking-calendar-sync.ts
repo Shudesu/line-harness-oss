@@ -60,13 +60,11 @@ async function clientForConnection(
   return new GoogleCalendarClient({ calendarId: connection.calendar_id, accessToken });
 }
 
-export async function getStaffGoogleBusy(
-  db: D1Database,
+export async function getConnectionGoogleBusy(
+  connection: StaffCalendarConnection,
   credentials: GoogleCalendarCredentials,
-  input: { lineAccountId: string; staffId: string; timeMin: string; timeMax: string },
-): Promise<BusyInterval[] | null> {
-  const connection = await getStaffCalendarConnection(db, input.lineAccountId, input.staffId);
-  if (!connection) return null;
+  input: { timeMin: string; timeMax: string },
+): Promise<BusyInterval[]> {
   const client = await clientForConnection(connection, credentials);
   return client.getFreeBusy(input.timeMin, input.timeMax);
 }

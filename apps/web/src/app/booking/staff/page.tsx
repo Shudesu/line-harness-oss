@@ -140,7 +140,15 @@ export default function BookingStaffPage() {
                       )}
                     </Table.Cell>
                     <Table.Cell className="text-center">
-                      {s.has_working_hours === 0 ? (
+                      {s.is_designation_optional && s.has_working_hours === 0 ? (
+                        <Link
+                          href={`/booking/staff/shifts?staff_id=${s.id}`}
+                          className="text-xs text-gray-500 underline"
+                          title="受付時間なし。Google カレンダーも未接続なら、スタッフの空きから自動で割り当てます"
+                        >
+                          受付時間なし
+                        </Link>
+                      ) : s.has_working_hours === 0 ? (
                         <Link
                           href={`/booking/staff/shifts?staff_id=${s.id}`}
                           className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-800 text-xs hover:bg-amber-200"
@@ -268,6 +276,11 @@ function Modal({
               checked={Boolean(form.is_designation_optional)}
               onCheckedChange={(checked) => set('is_designation_optional', checked ? 1 : 0)}
             />
+          {form.is_designation_optional ? (
+            <p className="text-xs text-kumo-subtle">
+              受付時間と Google カレンダーを設定しなければ、対応できるスタッフの空きをまとめて表示し、予約はそのうちの 1 名に割り当てます。設定した場合は、この枠だけの受付時間で 1 件ずつ受け付けます。
+            </p>
+          ) : null}
           <Checkbox
               label="有効（顧客に表示する）"
               checked={Boolean(form.is_active)}
