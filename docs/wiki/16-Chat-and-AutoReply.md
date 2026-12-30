@@ -409,6 +409,41 @@ curl -X POST "https://your-worker.your-subdomain.workers.dev/api/chats/CHAT_UUID
 4. messages_logに `direction: 'outgoing'` で記録
 5. チャットステータスを `in_progress` に更新、`last_message_at` を更新
 
+### 友だち詳細の表示設定
+
+個別チャットの右側「友だち詳細」に出すメタ情報（`friends.metadata`）とタグを選べる。owner/admin は「友だち詳細」の見出しの「表示設定」から変更できる。
+
+- メタ情報: すべて表示（既定）／選んだキーだけを表示。選んだキーは表示順と表示名（空ならキーのまま）を設定でき、値が無い項目を「-」で出すかも選べる。
+- タグ: すべて表示（既定）／選んだタグだけを表示。
+- 隠れた項目・タグがあるときは「ほか N 件は表示設定で非表示」と出る。
+
+全スタッフ・全LINEアカウント共通のグローバル設定（`account_settings` の `chat_friend_info`、accountId=`'__global__'`）。未設定のときは従来どおりすべて表示する。**表示を整えるための設定で、権限の代わりではない**。非表示にした値も友だち管理画面や `GET /api/friends/:id` からは取得できる。
+
+```bash
+# 取得（staff も可。未設定なら既定値）
+curl -s "https://your-worker.your-subdomain.workers.dev/api/account-settings/chat-friend-info" \
+  -H "Authorization: Bearer $KEY"
+
+# 変更（owner/admin のみ。省略した項目は既定値になる）
+curl -X PUT "https://your-worker.your-subdomain.workers.dev/api/account-settings/chat-friend-info" \
+  -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{
+    "metadataMode": "selected",
+    "metadataFields": [
+      { "key": "company_name", "label": "会社名" },
+      { "key": "phone_number", "label": "電話番号" },
+      { "key": "consultation_topic", "label": "相談内容" }
+    ],
+    "showEmptyMetadata": false,
+    "tagMode": "selected",
+    "tagIds": ["TAG_UUID_1", "TAG_UUID_2"]
+  }'
+```
+
+上限はメタ情報のキー50件（キー100文字・表示名50文字まで）、タグ500件（ID100文字まで）。同じキーの重複や不正な値は 400 になる。
+
+処理量: チャット画面で「友だち詳細」が表示されたときに1回だけ取得する（チャットを切り替えても再取得しない）。取得・保存ともに `account_settings` の UNIQUE(line_account_id, key) 索引で1行を読む／書くだけで、友だち数・タグ数・ほかの設定の数には比例しない。設定画面は開くたびに現在の設定を読み直す。定期処理・ポーリング・自動再試行はない（`packages/db/test/chat-friend-info-cost.test.ts` を `pnpm check:cost` で実行）。
+
 ---
 
 ## 運用パターン
@@ -454,6 +489,7 @@ curl -X PUT ".../api/chats/$CHAT_ID" \
 ## ソースコード参照
 
 - オペレーター/チャットAPI: `apps/worker/src/routes/chats.ts`
+- 友だち詳細の表示設定API: `apps/worker/src/routes/account-settings.ts`（検証: `packages/db/src/account-settings.ts`）
 - LINE Webhook処理（自動応答含む）: `apps/worker/src/routes/webhook.ts`
 - DB オペレーター/チャット: `packages/db/src/chats.ts`
 - 自動応答テーブル: `packages/db/schema.sql` (auto_replies, 131-141行目)
