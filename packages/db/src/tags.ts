@@ -70,6 +70,33 @@ export async function createTag(
     .first<Tag>())!;
 }
 
+export interface UpdateTagInput {
+  name?: string;
+  color?: string;
+}
+
+/**
+ * Rename and/or recolor a tag in place. Tags are referenced by id everywhere
+ * (friend_tags, automations, scenarios, rich menus), so updating the row
+ * keeps every existing reference working. Omitted fields keep their value.
+ * Returns null when no tag with the given id exists.
+ */
+export async function updateTag(
+  db: D1Database,
+  id: string,
+  input: UpdateTagInput,
+): Promise<Tag | null> {
+  await db
+    .prepare(
+      `UPDATE tags
+          SET name = COALESCE(?, name), color = COALESCE(?, color)
+        WHERE id = ?`,
+    )
+    .bind(input.name ?? null, input.color ?? null, id)
+    .run();
+  return db.prepare(`SELECT * FROM tags WHERE id = ?`).bind(id).first<Tag>();
+}
+
 export async function deleteTag(db: D1Database, id: string): Promise<void> {
   await db.prepare(`DELETE FROM tags WHERE id = ?`).bind(id).run();
 }

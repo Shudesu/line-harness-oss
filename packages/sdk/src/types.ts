@@ -90,6 +90,11 @@ export interface CreateTagInput {
   color?: string
 }
 
+export interface UpdateTagInput {
+  name?: string
+  color?: string
+}
+
 // ─── Scenario ───────────────────────────────────────────
 /**
  * シナリオ配信モード:

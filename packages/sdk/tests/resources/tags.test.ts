@@ -31,6 +31,15 @@ describe('TagsResource', () => {
     expect(result).toEqual(tag)
   })
 
+  it('update() calls PUT /api/tags/:id with input', async () => {
+    const tag = { id: '1', name: '購入者', color: '#EF4444', createdAt: '2026-03-21' }
+    const http = mockHttp({ put: vi.fn().mockResolvedValue({ success: true, data: tag }) })
+    const resource = new TagsResource(http)
+    const result = await resource.update('1', { name: '購入者' })
+    expect(http.put).toHaveBeenCalledWith('/api/tags/1', { name: '購入者' })
+    expect(result).toEqual(tag)
+  })
+
   it('delete() calls DELETE /api/tags/:id', async () => {
     const http = mockHttp({ delete: vi.fn().mockResolvedValue({ success: true, data: null }) })
     const resource = new TagsResource(http)

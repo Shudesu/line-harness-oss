@@ -31,6 +31,7 @@ export type {
   ConversionEvent,
   TrackConversionInput,
   CreateTagInput,
+  UpdateTagInput,
   Scenario,
   ScenarioListItem,
   ScenarioWithSteps,
