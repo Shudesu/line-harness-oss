@@ -605,7 +605,7 @@ export async function evaluateCondition(
 
 
 /** Remove empty text nodes and boxes with empty text from Flex JSON */
-function cleanEmptyNodes(obj: unknown): void {
+export function cleanEmptyNodes(obj: unknown): void {
   if (!obj || typeof obj !== 'object') return;
   const node = obj as Record<string, unknown>;
   for (const key of ['header', 'body', 'footer']) {
@@ -620,6 +620,8 @@ function cleanEmptyNodes(obj: unknown): void {
       const child = c as Record<string, unknown>;
       // Remove empty text nodes
       if (child.type === 'text') {
+        // A text node may hold spans in `contents` instead of `text`
+        if (Array.isArray(child.contents) && child.contents.length > 0) return true;
         const text = child.text;
         return typeof text === 'string' && text.trim().length > 0;
       }

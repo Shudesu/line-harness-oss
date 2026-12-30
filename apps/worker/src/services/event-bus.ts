@@ -1,4 +1,4 @@
-import { sendOutboundWebhook } from '../lib/outbound-url.js';
+import { getOutboundConfig, sendOutboundWebhook } from '../lib/outbound-url.js';
 import { extractFlexAltText } from '../utils/flex-alt-text.js';
 
 /**
@@ -19,7 +19,10 @@ import {
   removeTagFromFriend,
   enrollFriendInScenario,
   jstNow,
+  getFriendById,
   getFriendScore,
+  getLineAccountById,
+  resolveDefaultLineAccount,
   getCompletedIdempotencyKeys,
   recordIdempotencyKeyCompleted,
 } from '@line-crm/db';
@@ -403,10 +406,7 @@ export async function executeAction(
 
     case 'send_message': {
       if (!lineAccessToken || !friendId) throw new Error('LINE account credentials are unavailable for this action');
-      const friend = await db
-        .prepare('SELECT line_user_id FROM friends WHERE id = ?')
-        .bind(friendId)
-        .first<{ line_user_id: string }>();
+      const friend = await getFriendById(db, friendId);
       if (!friend) break;
       const lineClient = new LineClient(lineAccessToken);
 
@@ -426,10 +426,32 @@ export async function executeAction(
         }
       }
 
+      // 自動応答・シナリオと同じく、送信前にテンプレート変数を展開する。
+      // 変数を含まない本文は DB を追加で引かず、そのまま送る。
+      const hasVariables = resolvedContent.includes('{{');
+      // Dynamic import avoids introducing a static event-bus ↔ step-delivery cycle.
+      const { cleanEmptyNodes, expandVariables, resolveMetadata } = await import('./step-delivery.js');
+      if (hasVariables) {
+        const { WORKER_URL, REQUEST_ORIGIN } = getOutboundConfig();
+        // アカウントを引けなくても送信は止めない ({{form_url:}} を置換しないだけ)。
+        const account = resolvedContent.includes('{{form_url:')
+          ? await (lineAccountId ? getLineAccountById(db, lineAccountId) : resolveDefaultLineAccount(db)).catch(() => null)
+          : null;
+        resolvedContent = expandVariables(
+          resolvedContent,
+          { ...friend, metadata: await resolveMetadata(db, friend) },
+          WORKER_URL || REQUEST_ORIGIN,
+          resolvedType,
+          account?.liff_id,
+        );
+      }
+
       let msg: Message;
       let logContent: string;
       if (resolvedType === 'flex') {
         const contents = JSON.parse(resolvedContent);
+        // 値のない変数が残す空の text は LINE に拒否されるので取り除く。
+        if (hasVariables) cleanEmptyNodes(contents);
         msg = { type: 'flex', altText: action.params.altText || extractFlexAltText(contents), contents };
         logContent = JSON.stringify(contents);
       } else if (resolvedType === 'image') {

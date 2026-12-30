@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import type { Friend, LineAccount } from '@line-crm/db';
 import { runWithOutboundConfig } from '../lib/outbound-url.js';
 import { fireEvent, fireOutgoingWebhooks } from './event-bus.js';
 
@@ -8,7 +9,8 @@ interface CapturedInsert {
 }
 
 function fakeDb(opts: {
-  friend?: { line_user_id: string };
+  friend?: { line_user_id: string } & Partial<Friend>;
+  account?: Pick<LineAccount, 'liff_id'>;
   capturedInserts: CapturedInsert[];
 }): D1Database {
   return {
@@ -26,6 +28,9 @@ function fakeDb(opts: {
         async first<T>(): Promise<T | null> {
           if (sql.includes('FROM friends WHERE id')) {
             return (opts.friend ?? null) as T | null;
+          }
+          if (sql.includes('FROM line_accounts WHERE id')) {
+            return (opts.account ?? null) as T | null;
           }
           return null;
         },
@@ -224,6 +229,125 @@ describe('fireEvent — send_message action logging', () => {
     // log には template から取得した messageType / content が記録される
     expect(captured[0].binds[2]).toBe('flex');
     expect(String(captured[0].binds[3])).toContain('from-template');
+  });
+});
+
+describe('fireEvent — send_message template variables', () => {
+  const friend = {
+    id: 'friend-1',
+    line_user_id: 'U_test',
+    display_name: '山田 "Taro"\n太郎',
+    user_id: null,
+    metadata: '{"plan":"gold"}',
+  };
+
+  async function send(
+    params: Record<string, string>,
+    opts: Omit<Parameters<typeof fakeDb>[0], 'capturedInserts'> = { friend },
+  ) {
+    const db = await import('@line-crm/db');
+    vi.mocked(db.getActiveAutomationsByEvent).mockResolvedValue([
+      {
+        id: 'auto-vars',
+        line_account_id: 'acc-1',
+        conditions: '{}',
+        actions: JSON.stringify([{ type: 'send_message', params }]),
+      } as never,
+    ]);
+    const captured: CapturedInsert[] = [];
+    await fireEvent(
+      fakeDb({ ...opts, capturedInserts: captured }),
+      'message_received',
+      { friendId: 'friend-1', eventData: { text: 'hi' } },
+      'channel-token',
+      'acc-1',
+    );
+    const { LineClient } = await import('@line-crm/line-sdk');
+    const client = vi.mocked(LineClient).mock.results[0].value;
+    expect(client.pushMessage).toHaveBeenCalledOnce();
+    return { message: client.pushMessage.mock.calls[0][1][0], logged: captured[0].binds[3] };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('expands variables in inline text and logs the expanded body', async () => {
+    const { message, logged } = await send({
+      messageType: 'text',
+      content: '{{name}}さん {{friend_id}} {{metadata.plan}}',
+    });
+
+    const text = '山田 "Taro"\n太郎さん friend-1 gold';
+    expect(message).toEqual({ type: 'text', text });
+    expect(logged).toBe(text);
+  });
+
+  it('keeps a flex template valid JSON and drops texts left empty', async () => {
+    const db = await import('@line-crm/db');
+    vi.mocked(db.getTemplateById).mockResolvedValueOnce({
+      id: 'tpl-1',
+      message_type: 'flex',
+      message_content: JSON.stringify({
+        type: 'bubble',
+        body: {
+          type: 'box',
+          layout: 'vertical',
+          contents: [
+            { type: 'text', text: '{{name}}さん' },
+            { type: 'text', text: '{{metadata.unknown}}' },
+            { type: 'text', contents: [{ type: 'span', text: '{{metadata.plan}}' }] },
+          ],
+        },
+      }),
+    } as never);
+
+    const { message, logged } = await send({ template_id: 'tpl-1' });
+
+    const text = '山田 "Taro"\n太郎さん';
+    expect(message.type).toBe('flex');
+    expect(message.altText).toBe(text);
+    expect(message.contents.body.contents).toEqual([
+      { type: 'text', text },
+      { type: 'text', contents: [{ type: 'span', text: 'gold' }] },
+    ]);
+    expect(JSON.parse(String(logged))).toEqual(message.contents);
+  });
+
+  it('builds auth_url and form_url from the worker URL and the sending account', async () => {
+    const content = '{{auth_url:ch-2}} {{form_url:form-1}}';
+    const opts = {
+      friend: { ...friend, user_id: 'uuid-1' },
+      account: { liff_id: 'liff-abc' },
+    };
+    const expected = (origin: string) =>
+      `${origin}/auth/line?account=ch-2&ref=cross-link&uid=uuid-1 https://liff.line.me/liff-abc?page=form&id=form-1`;
+
+    const configured = await runWithOutboundConfig(
+      { WORKER_URL: 'https://worker.example' },
+      () => send({ content }, opts),
+      'https://request.example',
+    );
+    expect(configured.message.text).toBe(expected('https://worker.example'));
+
+    vi.clearAllMocks();
+    const fallback = await runWithOutboundConfig({}, () => send({ content }, opts), 'https://request.example');
+    expect(fallback.message.text).toBe(expected('https://request.example'));
+  });
+
+  it('sends a flex body without variables as is', async () => {
+    const contents = {
+      type: 'bubble',
+      body: {
+        type: 'box',
+        layout: 'vertical',
+        contents: [{ type: 'text', contents: [{ type: 'span', text: 'a,, b' }] }],
+      },
+    };
+
+    const { message } = await send({ messageType: 'flex', content: JSON.stringify(contents) });
+
+    expect(message.contents).toEqual(contents);
   });
 });
 
