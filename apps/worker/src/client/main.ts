@@ -21,6 +21,7 @@ import { initBooking } from './booking.js';
 import { initXGate } from './x-gate.js';
 import { initForm } from './form.js';
 import { safeRedirectTarget } from '../lib/safe-redirect.js';
+import { readClickIds, readLiffRef } from '../lib/liff-click-ids.js';
 
 declare const liff: {
   init(config: { liffId: string }): Promise<void>;
@@ -77,8 +78,14 @@ function getRedirectUrl(): string | null {
 }
 
 function getRef(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  return params.get('ref');
+  return readLiffRef(window.location.search);
+}
+
+// Ad click IDs / UTM carried on the LIFF URL (from /r/:ref or a tracked link).
+// /api/liff/link needs the client to forward them, otherwise ref_tracking has no
+// click ID and sendAdConversions has nothing to send for LIFF-path friends.
+function getClickIds() {
+  return readClickIds(window.location.search);
 }
 
 function getSavedUuid(): string | null {
@@ -149,6 +156,7 @@ function showFriendAdd(profile: { displayName: string; pictureUrl?: string }) {
             body: JSON.stringify({
               idToken,
               displayName: fp.displayName,
+              ...getClickIds(),
               existingUuid: getSavedUuid(),
               ref: getRef() || undefined,
               igt: params.get('igt') ?? undefined,
@@ -262,6 +270,7 @@ async function linkAndAddFlow() {
       body: JSON.stringify({
         idToken: rawIdToken,
         displayName: profile.displayName,
+        ...getClickIds(),
         existingUuid: existingUuid,
         ref: ref,
         igt: linkParams.get('igt') ?? undefined,
@@ -387,6 +396,7 @@ async function initSalonBooking(): Promise<void> {
     body: JSON.stringify({
       idToken,
       displayName: profile.displayName,
+      ...getClickIds(),
       existingUuid,
       ref: ref || undefined,
       igt: igt ?? undefined,
@@ -462,6 +472,7 @@ async function initEventBooking(initialKind: 'detail' | 'history'): Promise<void
     body: JSON.stringify({
       idToken,
       displayName: profile.displayName,
+      ...getClickIds(),
       existingUuid,
       ref: ref || undefined,
       igt: eventParams.get('igt') ?? undefined,
@@ -530,6 +541,7 @@ async function initWebinar(): Promise<void> {
     body: JSON.stringify({
       idToken,
       displayName: profile.displayName,
+      ...getClickIds(),
       existingUuid,
       ref: ref || undefined,
     }),
@@ -594,6 +606,7 @@ async function initAffiliate(): Promise<void> {
       body: JSON.stringify({
         idToken: liff.getIDToken(),
         displayName: profile.displayName,
+        ...getClickIds(),
         existingUuid,
         ref: ref || undefined,
         igt: affParams.get('igt') ?? undefined,
