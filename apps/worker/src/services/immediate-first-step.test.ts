@@ -74,6 +74,7 @@ vi.mock('./event-bus.js', () => eventBusMocks);
 
 import { pushImmediateFirstStep } from './immediate-first-step.js';
 import { createTagAutomationDispatch } from './tag-automation-context.js';
+import { createStepDeliveryRetryKey } from './step-delivery-retry-key.js';
 
 const STEP1 = { id: 'step-1', step_order: 1, delay_minutes: 0, on_reach_tag_id: null };
 const STEP2 = { id: 'step-2', step_order: 2, delay_minutes: 60 };
@@ -167,7 +168,7 @@ describe("mode 'once' (default) — claim protocol with the cron", () => {
 
     expect(sent).toBe(true);
     expect(dbMocks.claimFriendScenarioForDelivery).toHaveBeenCalledWith(db, 'fs-1', 0);
-    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [{ type: 'text', text: 'welcome!' }]);
+    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [{ type: 'text', text: 'welcome!' }], expect.any(String));
     const log = insertedLog(calls);
     expect(log).toBeDefined();
     // delivery_type bind slot (7th value) stays NULL when not specified.
@@ -344,7 +345,7 @@ describe("mode 'every-click' — click-campaign re-delivery", () => {
     // could race the push — the claim fences it out.
     expect(dbMocks.claimFriendScenarioForDelivery).toHaveBeenCalledWith(db, 'fs-1', 0);
     // Push target is the id_token-derived LINE user id, not friend.line_user_id.
-    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-token', [{ type: 'text', text: 'welcome!' }]);
+    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-token', [{ type: 'text', text: 'welcome!' }], expect.any(String));
     expect(insertedLog(calls)).toBeDefined();
     expect(dbMocks.advanceFriendScenario).toHaveBeenCalledWith(db, 'fs-1', 1, expect.any(String));
   });
@@ -451,7 +452,7 @@ describe('decoration — cron parity via the shared decorateForFriendPush pipeli
     // message, mirroring the cron.
     expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [
       { type: 'flex', text: 'tracked!&f=friend-1' },
-    ]);
+    ], expect.any(String));
     const log = insertedLog(calls);
     expect(log!.args[2]).toBe('flex');
     expect(log!.args[3]).toBe('tracked!&f=friend-1');
@@ -520,7 +521,7 @@ describe('decoration — cron parity via the shared decorateForFriendPush pipeli
       undefined,
       { lineAccountId: null, friendId: 'friend-1' },
     );
-    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [{ type: 'text', text: 'welcome!' }]);
+    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [{ type: 'text', text: 'welcome!' }], expect.any(String));
   });
 
   it('decorates the reply-token path too — follow-webhook welcomes carry tracked links', async () => {
@@ -751,7 +752,7 @@ describe('step conditions — cron parity on the instant path', () => {
       enrollment: { id: 'fs-1', current_step_order: 0 },
     });
     expect(sent).toBe(true);
-    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [{ type: 'text', text: 'reward!' }]);
+    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-1', [{ type: 'text', text: 'reward!' }], expect.any(String));
     // advanced to step 1's order, next scheduled from step 2
     expect(dbMocks.advanceFriendScenario).toHaveBeenCalledWith(db, 'fs-1', 1, expect.any(String));
   });
@@ -815,3 +816,63 @@ describe('immediate sender resolution fails closed', () => {
     expect(sent).toBe(false);expect(lineClientMock.pushMessage).not.toHaveBeenCalled();
   });
 });
+
+describe('X-Line-Retry-Key — shared with the cron (OSS #533)', () => {
+  beforeEach(() => {
+    // The step-conditions suite above leaves evaluateCondition overridden.
+    stepDeliveryMocks.evaluateCondition.mockResolvedValue(true);
+  });
+
+  it('pushes a claimed step 1 with the key the cron derives for that enrollment', async () => {
+    const { db, calls } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(true);
+    expect(lineClientMock.pushMessage.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs-1', 'step-1', 0));
+    const count = calls.find((c) => c.sql.includes('COUNT(*) AS n FROM messages_log'));
+    expect(count?.args).toEqual(['friend-1', 'step-1']);
+  });
+
+  it('keys the step it actually sends when a condition skips step 1', async () => {
+    stepDeliveryMocks.evaluateCondition.mockImplementation(async (_db, _friendId, step) => step.id !== 'step-1');
+    dbMocks.getScenarioById.mockResolvedValue({
+      id: 'scn-1',
+      is_active: 1,
+      delivery_mode: 'relative',
+      steps: [STEP1, { ...STEP2, delay_minutes: 0 }],
+    });
+    const { db } = makeDb();
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      enrollment: { id: 'fs-1', current_step_order: 0 },
+    });
+    expect(sent).toBe(true);
+    expect(lineClientMock.pushMessage.mock.calls[0][2]).toBe(await createStepDeliveryRetryKey('fs-1', 'step-2', 0));
+  });
+
+  it('uses the same key again after a failed push (nothing was logged)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    lineClientMock.pushMessage.mockRejectedValueOnce(new Error('LINE API error: 500 Internal Server Error'));
+    const { db } = makeDb();
+    await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, { enrollment: { id: 'fs-1', current_step_order: 0 } });
+    await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, { enrollment: { id: 'fs-1', current_step_order: 0 } });
+    errorSpy.mockRestore();
+    const keys = lineClientMock.pushMessage.mock.calls.map((c) => c[2]);
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toEqual(expect.any(String));
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it('sends a pure re-click re-delivery without a key — every click is meant to deliver', async () => {
+    dbMocks.enrollFriendInScenario.mockResolvedValue(null);
+    const { db } = makeDb({ enrollmentLookup: { id: 'fs-1', current_step_order: 5 } });
+    const sent = await pushImmediateFirstStep(db, 'friend-1', 'scn-1', ctx, {
+      mode: 'every-click',
+      targetLineUserId: 'U-token',
+    });
+    expect(sent).toBe(true);
+    expect(dbMocks.claimFriendScenarioForDelivery).not.toHaveBeenCalled();
+    expect(lineClientMock.pushMessage).toHaveBeenCalledWith('U-token', [{ type: 'text', text: 'welcome!' }]);
+  });
+});
+

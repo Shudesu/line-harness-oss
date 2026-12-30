@@ -25,6 +25,7 @@ import {
 } from './step-delivery.js';
 import { decorateForFriendPush } from './auto-track.js';
 import { fireEvent } from './event-bus.js';
+import { stepDeliveryRetryKeyFor } from './step-delivery-retry-key.js';
 import { resolveTagEventAccount, type TagAutomationDispatch } from './tag-automation-context.js';
 
 export interface ImmediatePushContext {
@@ -409,7 +410,17 @@ export async function pushImmediateFirstStep(
         // どのアカウントにも解決できなければ env が最後の砦。
         const accessToken = sendAccount?.channel_access_token || ctx.defaultAccessToken;
         const lineClient = new LineClient(accessToken);
-        await lineClient.pushMessage(pushTarget, sentMessages);
+        if (claimedEnrollmentId) {
+          // This push owes the step to a claimed enrollment. If it fails the
+          // claim is released and the cron delivers the same step — use the
+          // cron's retry key so LINE drops the second push when the first one
+          // was in fact accepted.
+          const retryKey = await stepDeliveryRetryKeyFor(db, claimedEnrollmentId, [friendId], firstStep.id);
+          await lineClient.pushMessage(pushTarget, sentMessages, retryKey);
+        } else {
+          // Pure re-click re-delivery: every click is meant to send again.
+          await lineClient.pushMessage(pushTarget, sentMessages);
+        }
       }
     } catch (err) {
       // The message never left LINE's API — release so the cron retries on
