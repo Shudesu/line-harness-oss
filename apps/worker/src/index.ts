@@ -25,6 +25,7 @@ import {
 import { scheduled } from './scheduled.js';
 import { TenantScheduler } from './durable-objects/tenant-scheduler.js';
 import { authMiddleware } from './middleware/auth.js';
+import { schedulerNudgeMiddleware } from './middleware/scheduler-nudge.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
 import { webhook } from './routes/webhook.js';
 import { friends } from './routes/friends.js';
@@ -170,6 +171,8 @@ export type Env = {
     WORKER_PUBLIC_URL?: string;
     ADMIN_PUBLIC_URL?: string;
     LIFF_PUBLIC_URL?: string;
+    /** 何も無い環境の最大起床間隔（分）。未設定=15、"0"/"off"=毎分（従来どおり）。durable-objects/scheduler-wake.ts */
+    SCHEDULER_IDLE_MAX_MINUTES?: string;
     // Google Calendar booking sync. Store the private key as a Worker secret.
     // Calendar owners only enter/share their Google Calendar ID in admin UI.
     GOOGLE_SERVICE_ACCOUNT_EMAIL?: string;
@@ -242,6 +245,10 @@ app.use('*', rateLimitMiddleware);
 
 // Auth middleware — skips /webhook and /docs automatically
 app.use('*', authMiddleware);
+
+// 予約・シナリオ等を作り得るリクエストのあとに、スケジューラを次の分まで引き戻す
+// （何も無い環境は最大15分眠るため。middleware/scheduler-nudge.ts）。
+app.use('*', schedulerNudgeMiddleware);
 
 // Mount route groups — MVP & Round 2
 app.route('/', webhook);

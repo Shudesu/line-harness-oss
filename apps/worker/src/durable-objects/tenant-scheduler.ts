@@ -33,6 +33,16 @@
 import { DurableObject } from 'cloudflare:workers';
 import { scheduled } from '../scheduled.js';
 import type { Env } from '../index.js';
+import {
+  clearStaysOnMinuteTicks, decideNextWake, idleMaxMinutes, nextBoundary, recentlyNudged, takeStaysOnMinuteTicks,
+} from './scheduler-wake.js';
+import { probeSchedulerWork } from './scheduler-probe.js';
+import { xGateConfigured } from '../services/x-gate-client.js';
+
+/** 最後の nudge 時刻を残す storage のキー。 */
+export const LAST_NUDGE_KEY = 'scheduler:lastNudgeAt';
+/** nudge 時刻を storage に書く最短間隔。NUDGE_GRACE_MS（2分）より十分短くする。 */
+export const NUDGE_PERSIST_INTERVAL_MS = 30_000;
 
 /** 分足 cron ("* * * * *") と同じ粒度で自分自身を再アームする間隔。 */
 export const SCHEDULER_TICK_INTERVAL_MS = 60_000;
@@ -78,6 +88,16 @@ export interface SchedulerTickEvent {
 export type RunSchedulerJobs = (event: SchedulerTickEvent) => Promise<void>;
 
 /**
+ * 仕事のあとに「次はいつ起きればよいか」を決める関数（費用対策・scheduler-wake.ts）。
+ * 戻り値は次の分境界以上の時刻。null／例外なら毎分起床のまま。
+ * stillQuiet() が false（tick 中、または直前 NUDGE_GRACE_MS 以内に nudge が来た）なら延ばさない。
+ */
+export interface IdlePlan {
+  plan(now: Date): Promise<number | null>;
+  stillQuiet(): boolean | Promise<boolean>;
+}
+
+/**
  * DO の alarm ハンドラ本体。
  *
  * 最重要の順序: 次のアラームを "先に" セットしてから仕事をする。
@@ -96,10 +116,12 @@ export async function runSchedulerTick(
   storage: AlarmStorage,
   runJobs: RunSchedulerJobs,
   now: Date = new Date(),
+  idle?: IdlePlan,
 ): Promise<void> {
   // 1. 再アーム最優先。work の成否を待たない。分境界アライン (nextMinuteBoundary
   //    のコメント参照) — ドリフトで毎時 tick が飛ばないように。
-  await storage.setAlarm(nextMinuteBoundary(now.getTime()));
+  const nextMinute = nextMinuteBoundary(now.getTime());
+  await storage.setAlarm(nextMinute);
 
   // 2. 実ジョブ。cron trigger が発火したときと同じ event 形を渡し、
   //    scheduled() 内の event.cron 分岐 (mileage キュー / 6h ジョブ) を
@@ -116,6 +138,28 @@ export async function runSchedulerTick(
   } catch (err) {
     console.error('[TenantScheduler] tick failed (next alarm already armed):', err);
   }
+
+  // 2. 何も無ければ次の起床を延ばす。仕事のあとに照会するので、この tick で作られた
+  //    次の仕事（次のステップ等）も見える。失敗・nudge 済みなら毎分のまま。
+  if (!idle) return;
+  try {
+    const wake = await idle.plan(now);
+    if (wake !== null && wake > nextMinute && await idle.stillQuiet()) await storage.setAlarm(wake);
+  } catch (err) {
+    console.error('[TenantScheduler] idle plan failed (staying on minute ticks):', err);
+  }
+}
+
+/**
+ * HTTP からの書き込みで呼ぶ「次の分には起きる」。アラームが無い、または次の分境界より
+ * 先に延びていれば次の分境界へ引き戻す。延びていなければ getAlarm 1回だけ。
+ */
+export async function nudgeAlarm(storage: AlarmStorage, now: Date = new Date()): Promise<boolean> {
+  const nextMinute = nextMinuteBoundary(now.getTime());
+  const existing = await storage.getAlarm();
+  if (existing !== null && existing <= nextMinute) return false;
+  await storage.setAlarm(nextMinute);
+  return true;
 }
 
 /**
@@ -150,7 +194,47 @@ export class TenantScheduler extends DurableObject<Env['Bindings']> {
     });
   }
 
+  /** nudge() を受けた回数。tick の途中で書き込みがあったら起床を延ばさないために使う。 */
+  private nudges = 0;
+  /** 最後に nudge を受けた時刻（メモリ上。DO が退避されると消えるので storage にも残す）。 */
+  private lastNudgeAt: number | null = null;
+  /** storage に最後に書いた nudge 時刻。書き込みを NUDGE_PERSIST_INTERVAL_MS に1回へ抑える。 */
+  private lastPersistedNudgeAt: number | null = null;
+
+  /** tick の最後に「最後の nudge から猶予内か」を確かめる（メモリと storage の新しい方）。 */
+  private async nudgedRecently(nowMs: number): Promise<boolean> {
+    if (recentlyNudged(this.lastNudgeAt, nowMs)) return true;
+    const stored = await this.ctx.storage.get<number>(LAST_NUDGE_KEY);
+    // storage の値は書き込みを間引いた分（最大 NUDGE_PERSIST_INTERVAL_MS）古いことがある。
+    // 退避後も「最後の nudge から2分」を守れるよう、その分だけ新しい側に見なす。
+    return typeof stored === 'number' && recentlyNudged(stored + NUDGE_PERSIST_INTERVAL_MS, nowMs);
+  }
+
   async alarm(): Promise<void> {
+    const nudgesAtStart = this.nudges;
+    // 猶予は tick の開始時刻で測る（照会はこれより後に走るので、判定は早めに起きる側）。
+    const tickStartMs = Date.now();
+    const idleMinutes = idleMaxMinutes(this.env.SCHEDULER_IDLE_MAX_MINUTES);
+    clearStaysOnMinuteTicks(this.ctx);
+    // tick 中の nudge に加えて、直前の nudge の裏の書き込み（waitUntil）がまだ終わって
+    // いないかもしれない間も延ばさない。
+    const stillQuiet = async () => this.nudges === nudgesAtStart && !await this.nudgedRecently(tickStartMs);
+    const idle: IdlePlan | undefined = idleMinutes <= 1 ? undefined : {
+      plan: async (now) => {
+        // この tick のジョブが「毎分のまま」と分かっていれば照会を流さない（読み取りを増やさない）。
+        if (takeStaysOnMinuteTicks(this.ctx) !== null) return null;
+        // nudge の猶予内ならどうせ延ばせないので、ここでも照会を流さない。視聴の生存通知のように
+        // 書き込みが続く環境で、毎分の照会だけが上乗せされるのを防ぐ。照会中に来た nudge は
+        // このあとの stillQuiet() が拾う。
+        if (!await stillQuiet()) return null;
+        const horizon = nextBoundary(now.getTime(), idleMinutes);
+        const probe = await probeSchedulerWork(this.env.DB, now.getTime(), horizon, {
+          xGateConfigured: xGateConfigured(this.env),
+        });
+        return decideNextWake(now.getTime(), probe, idleMinutes);
+      },
+      stillQuiet,
+    };
     await runSchedulerTick(this.ctx.storage, (event) =>
       // scheduled() は ScheduledEvent (Event のサブクラス) を受け取る型だが、
       // 実際に読むのは .cron と .scheduledTime の2フィールドだけなので、
@@ -160,12 +244,27 @@ export class TenantScheduler extends DurableObject<Env['Bindings']> {
         event as unknown as ScheduledEvent,
         this.env,
         this.ctx as unknown as ExecutionContext,
-      ));
+      ), new Date(), idle);
   }
 
-  /** webhook など受信経路から叩かれる自己修復フック。毎リクエストで呼んでよい。 */
+  /** Cron の見張りから呼ぶ自己修復。アラームが無いときだけ張る（延びたアラームは引き戻さない）。 */
   async ensureArmed(): Promise<void> {
     await ensureAlarmArmed(this.ctx.storage);
+  }
+
+  /** webhook・管理画面・LIFF 等の書き込みから呼ぶ。眠っていても次の分には起きる。 */
+  async nudge(): Promise<void> {
+    this.nudges++;
+    const nowMs = Date.now();
+    this.lastNudgeAt = nowMs;
+    // 退避されても猶予を守れるよう storage にも残す。毎回書くと webhook ごとに書き込みが
+    // 増えるので、前回の書き込みから NUDGE_PERSIST_INTERVAL_MS 以上たったときだけ書く
+    // （storage の値は最大でその分だけ古いので、読む側 nudgedRecently がその分を足して判定する）。
+    if (this.lastPersistedNudgeAt === null || nowMs - this.lastPersistedNudgeAt >= NUDGE_PERSIST_INTERVAL_MS) {
+      await this.ctx.storage.put(LAST_NUDGE_KEY, nowMs);
+      this.lastPersistedNudgeAt = nowMs;
+    }
+    await nudgeAlarm(this.ctx.storage);
   }
 }
 
@@ -181,7 +280,9 @@ export async function ensureSchedulerArmed(env: {
     const ns = env.TENANT_SCHEDULER;
     if (!ns) return;
     const stub = ns.get(ns.idFromName(SCHEDULER_INSTANCE_NAME));
-    await stub.ensureArmed();
+    // アイドル時はアラームが最大15分先に延びているので、「無ければ張る」ではなく
+    // 「次の分まで引き戻す」。受信した出来事から作られた予約・シナリオを遅らせない。
+    await stub.nudge();
   } catch (err) {
     // 自己修復チェックの失敗で webhook 応答を止めない。次のリクエストで
     // また同じチェックが走るので、一時的な失敗は自然にリトライされる。
