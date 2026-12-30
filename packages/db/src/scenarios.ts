@@ -361,20 +361,112 @@ export async function getScenarioSteps(
 // Friend Scenario Enrollments
 // ============================================================
 
+/** Owning account of a scenario (primary-key read; does not load its steps). */
+export async function getScenarioAccountId(
+  db: D1Database,
+  scenarioId: string,
+): Promise<string | null> {
+  const row = await db
+    .prepare(`SELECT line_account_id FROM scenarios WHERE id = ?`)
+    .bind(scenarioId)
+    .first<{ line_account_id: string | null }>();
+  return row?.line_account_id ?? null;
+}
+
+/**
+ * Cross-account guard: may this friend be enrolled in a scenario owned by
+ * `scenarioAccountId`?
+ *
+ * LINE user ids are shared across channels of the same provider, so following a
+ * second account reuses the friend row and only rewrites line_account_id. The
+ * ref_code issued by the first account survives and can still resolve its
+ * entry_route, which must not enroll the friend on the new account.
+ *
+ * Allowed when any of these holds:
+ * - the scenario or the friend has no account (unassigned / single-account);
+ * - the friend row is on the scenario's account;
+ * - the caller verified that the current request came through the scenario's
+ *   account (`senderAccountId`). /auth/callback can run before the follow
+ *   webhook rebinds an existing row, so the row alone may be stale;
+ * - a UUID-linked friend row follows the scenario's account. Delivery sends
+ *   through that row (resolveScenarioDeliveryFriend).
+ *
+ * This only governs enrollment. Which bot may push right now is decided by the
+ * sender in pushImmediateFirstStep.
+ */
+export async function scenarioAllowedForFriendAccount(
+  db: D1Database,
+  friendId: string,
+  scenarioAccountId: string | null,
+  senderAccountId?: string | null,
+): Promise<boolean> {
+  if (!scenarioAccountId || senderAccountId === scenarioAccountId) return true;
+  const friend = await db
+    .prepare(`SELECT line_account_id FROM friends WHERE id = ?`)
+    .bind(friendId)
+    .first<{ line_account_id: string | null }>();
+  if (!friend?.line_account_id || friend.line_account_id === scenarioAccountId) return true;
+  return hasFollowingLinkedFriend(db, friendId, scenarioAccountId);
+}
+
+/**
+ * Does ANOTHER friend row UUID-linked to this one follow `accountId`?
+ * Reads this friend by primary key; an unlinked friend stops there, otherwise
+ * only that person's rows are read.
+ */
+export async function hasFollowingLinkedFriend(
+  db: D1Database,
+  friendId: string,
+  accountId: string,
+): Promise<boolean> {
+  const source = await db
+    .prepare(`SELECT user_id FROM friends WHERE id = ?`)
+    .bind(friendId)
+    .first<{ user_id: string | null }>();
+  if (!source?.user_id) return false;
+  const linked = await db
+    .prepare(LINKED_FRIEND_SQL)
+    .bind(source.user_id, friendId, accountId)
+    .first();
+  return linked !== null;
+}
+
+// INDEXED BY: with planner statistics on mostly-unlinked tenants SQLite would
+// otherwise prefer scanning every friend.
+export const LINKED_FRIEND_SQL = `SELECT 1 FROM friends INDEXED BY idx_friends_user_id
+  WHERE user_id = ? AND id <> ? AND line_account_id = ? AND is_following = 1
+  LIMIT 1`;
+
 export async function enrollFriendInScenario(
   db: D1Database,
   friendId: string,
   scenarioId: string,
+  options?: { senderAccountId?: string | null },
 ): Promise<FriendScenario | null> {
   const id = crypto.randomUUID();
   const now = jstNow();
 
   // delivery_mode を取得（migration 037 適用前の DB では 'relative' が DEFAULT で既に入っている）
   const scenarioRow = await db
-    .prepare(`SELECT delivery_mode FROM scenarios WHERE id = ?`)
+    .prepare(`SELECT delivery_mode, line_account_id FROM scenarios WHERE id = ?`)
     .bind(scenarioId)
-    .first<{ delivery_mode: DeliveryMode }>();
+    .first<{ delivery_mode: DeliveryMode; line_account_id: string | null }>();
   if (!scenarioRow) return null;
+
+  // Backstop for every enrollment path.
+  const allowed = await scenarioAllowedForFriendAccount(
+    db,
+    friendId,
+    scenarioRow.line_account_id,
+    options?.senderAccountId,
+  );
+  if (!allowed) {
+    console.error(
+      `[scenario] cross-account enrollment blocked: scenario=${scenarioId} ` +
+        `(account=${scenarioRow.line_account_id}) does not belong to friend=${friendId}'s account`,
+    );
+    return null;
+  }
 
   const firstStep = await db
     .prepare(
