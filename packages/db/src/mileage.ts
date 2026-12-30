@@ -294,6 +294,85 @@ function legacyMileageCounterpart(
   };
 }
 
+/**
+ * Reuse an immutable referral grant even after either person links a UUID.
+ * Candidate keys come only from today's explicit identities, so a friend moved
+ * to a different UUID is a different person. Each candidate is an exact lookup
+ * on the unique key index; cost does not grow with the introducer's history.
+ */
+function existingReferralMileageCounterpart(
+  input: PostMileageEntryInput,
+  programId: string,
+): { sql: string; values: (string | null)[] } | null {
+  if (programId !== DEFAULT_MILEAGE_PROGRAM_ID || input.entryType !== 'grant'
+      || input.amount <= 0 || input.reversesEntryId
+      || !input.beneficiaryFriendId || !input.mileageRuleId
+      || input.metadata?.beneficiaryType !== 'referrer'
+      || input.metadata.ruleId !== input.mileageRuleId) {
+    return null;
+  }
+
+  const rulePrefix = `rule:${input.mileageRuleId}:`;
+  const identity = input.beneficiaryUserId
+    ? `user:${input.beneficiaryUserId}` : `friend:${input.beneficiaryFriendId}`;
+  const scope = ['referrer', 'identity'].find((kind) => input.idempotencyKey.startsWith(
+    `${rulePrefix}${kind}:${identity}:`,
+  ));
+  if (!scope) return null;
+  const suffix = input.idempotencyKey.slice(`${rulePrefix}${scope}:${identity}:`.length);
+  const beneficiaryUserId = input.beneficiaryUserId ?? null;
+  const referredFriendId = typeof input.metadata.referredFriendId === 'string'
+    ? input.metadata.referredFriendId : null;
+  const referredUserId = typeof input.metadata.referredUserId === 'string'
+    ? input.metadata.referredUserId : null;
+  const referredPrefix = `referred:${referredUserId ? `user:${referredUserId}` : `friend:${referredFriendId}`}`;
+  let suffixSql = 'SELECT ? AS value';
+  let suffixValues: (string | null)[] = [suffix];
+  if (scope === 'referrer' && referredFriendId
+      && (suffix === referredPrefix || suffix.startsWith(`${referredPrefix}:subject:`))) {
+    // The referred person may have been keyed by UUID or by any of their
+    // currently linked friend rows. 'x' || NULL is NULL and never matches.
+    const tail = suffix.slice(referredPrefix.length);
+    suffixSql = `SELECT 'referred:user:' || ? || ? AS value
+      UNION SELECT 'referred:friend:' || ? || ?
+      UNION SELECT 'referred:friend:' || id || ? FROM friends WHERE user_id = ?`;
+    suffixValues = [referredUserId, tail, referredFriendId, tail, tail, referredUserId];
+  }
+  // The referred UUID is also an introducer candidate: older code stamped it on
+  // an unlinked introducer. Such a row records the same UUID as referredUserId,
+  // which a real grant never does (self-referrals are excluded), so a row the
+  // introducer earned under that UUID before moving away does not match.
+  // A grant under the introducer's current UUID counts even if the friend row
+  // that received it has since been unlinked.
+  // Probes grow with the two people's linked friend rows, not with the ledger.
+  return {
+    sql: `FROM mileage_ledger legacy
+      WHERE legacy.program_id = ? AND legacy.idempotency_key IN (
+          SELECT ? || introducer.value || ':' || suffix.value
+            FROM (SELECT 'user:' || ? AS value
+                  UNION SELECT 'user:' || ?
+                  UNION SELECT 'friend:' || ?
+                  UNION SELECT 'friend:' || id FROM friends WHERE user_id = ?) introducer
+           CROSS JOIN (${suffixSql}) suffix
+        )
+        AND +legacy.mileage_rule_id = ?
+        AND (+legacy.beneficiary_friend_id IN (
+            SELECT ? UNION SELECT id FROM friends WHERE user_id = ?
+          )
+          OR (legacy.beneficiary_user_id = ? AND legacy.beneficiary_user_id IS NOT
+            json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.referredUserId')))
+        AND legacy.entry_type = 'grant'
+        AND (legacy.beneficiary_user_id IS NULL OR legacy.beneficiary_user_id IS ?
+          OR legacy.beneficiary_user_id =
+            json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.referredUserId'))
+        AND json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.beneficiaryType') = 'referrer'
+        AND json_extract(CASE WHEN json_valid(legacy.metadata) THEN legacy.metadata END, '$.ruleId') = legacy.mileage_rule_id`,
+    values: [programId, `${rulePrefix}${scope}:`, beneficiaryUserId, referredUserId,
+      input.beneficiaryFriendId, beneficiaryUserId, ...suffixValues,
+      input.mileageRuleId, input.beneficiaryFriendId, beneficiaryUserId, beneficiaryUserId, beneficiaryUserId],
+  };
+}
+
 interface MileageDailyCap {
   sql: string;
   values: (string | number | null)[];
@@ -320,7 +399,8 @@ export async function postMileageEntry(
   const programId = input.programId ?? DEFAULT_MILEAGE_PROGRAM_ID;
   await ensureBuiltInProgram(db, programId);
   const occurredAt = input.occurredAt ?? now;
-  const legacy = legacyMileageCounterpart(input, programId, occurredAt);
+  const legacy = legacyMileageCounterpart(input, programId, occurredAt)
+    ?? existingReferralMileageCounterpart(input, programId);
   const insertPredicates = [
     ...(legacy ? [`NOT EXISTS (SELECT 1 ${legacy.sql})`] : []),
     ...(dailyCap ? [`(${dailyCap.sql}) < ?`] : []),
@@ -1248,7 +1328,9 @@ async function applyMileageRulesImmediately(
       : null;
     if (conditions.beneficiary === 'referrer' && !referrer) continue;
     const beneficiaryFriendId = referrer?.friendId ?? friend.id;
-    const beneficiaryUserId = referrer?.userId ?? friend.user_id;
+    // An unlinked referrer owns a friend-scoped wallet. Their null user ID
+    // must not fall back to the referred actor's linked identity.
+    const beneficiaryUserId = referrer ? referrer.userId : friend.user_id;
     const beneficiaryIdentityKey = beneficiaryUserId
       ? `user:${beneficiaryUserId}`
       : `friend:${beneficiaryFriendId}`;
