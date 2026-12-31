@@ -32,15 +32,16 @@ beforeEach(() => {
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-function setup(targetType: 'tag' | 'multi-account-dedup') {
+function setup(targetType: 'all' | 'tag' | 'multi-account-dedup') {
   const { db, sqlite } = sqliteD1();
   sqlite.exec(schema);
   sqlite.prepare(`INSERT INTO line_accounts(id,channel_id,name,channel_access_token,channel_secret)
     VALUES('account-a','channel-a','A','token-a','secret')`).run();
   sqlite.prepare(`INSERT INTO broadcasts(id,title,message_type,message_content,target_type,status,sent_at,
-      success_count,line_account_id,account_ids,aggregation_unit)
-    VALUES('send-a','Announcement','text','hello',?,'sent','2026-03-10T00:10:00.000+09:00',100,'account-a',?,'bcast_send_a')`)
-    .run(targetType, targetType === 'multi-account-dedup' ? '["account-a"]' : null);
+      success_count,line_account_id,account_ids,aggregation_unit,line_request_id)
+    VALUES('send-a','Announcement','text','hello',?,'sent','2026-03-10T00:10:00.000+09:00',100,'account-a',?,?,?)`)
+    .run(targetType, targetType === 'multi-account-dedup' ? '["account-a"]' : null,
+      targetType === 'all' ? null : 'bcast_send_a', targetType === 'all' ? 'request-a' : null);
   sqlite.exec("INSERT INTO broadcast_insights(id,broadcast_id,status) VALUES('insight-a','send-a','pending')");
   const app = new Hono();
   app.route('/', broadcasts);
@@ -78,6 +79,59 @@ describe.each(['tag', 'multi-account-dedup'] as const)('unit statistics for a %s
     const body = await (await s.request('per-account-stats')).json() as { data: unknown[] };
     expect(body.data[0]).toMatchObject({ uniqueImpression: 40, uniqueClick: 30 });
     s.sqlite.close();
+  });
+});
+
+describe.each(['all', 'tag', 'multi-account-dedup'] as const)('a manual fetch of a %s broadcast', targetType => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const saved = (s: ReturnType<typeof setup>) =>
+    s.sqlite.prepare('SELECT status,unique_impression,unique_click FROM broadcast_insights').all();
+
+  // getPendingInsights compares with SQLite's own clock, so these use the real time.
+  function sentDaysAgo(days: number, savedRow = true) {
+    vi.useRealTimers();
+    const s = setup(targetType);
+    const sentAt = new Date(Date.now() - days * DAY_MS + 9 * 60 * 60 * 1000).toISOString().replace('Z', '+09:00');
+    s.sqlite.prepare('UPDATE broadcasts SET sent_at = ?').run(sentAt);
+    if (!savedRow) s.sqlite.exec('DELETE FROM broadcast_insights');
+    return s;
+  }
+  function lineHasNoFiguresYet() {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ overview: {}, messages: [] }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    })));
+  }
+
+  test('on day 1 leaves the broadcast to the scheduled fetch, which fills it in after day 3', async () => {
+    const lineFetch = globalThis.fetch;
+    lineHasNoFiguresYet();
+    const s = sentDaysAgo(1);
+    expect((await s.request('fetch-insight', 'POST')).status).toBe(200);
+    expect(saved(s)).toEqual([{ status: 'pending', unique_impression: null, unique_click: null }]);
+
+    const later = new Date(Date.now() - 3 * DAY_MS + 9 * 60 * 60 * 1000).toISOString().replace('Z', '+09:00');
+    s.sqlite.prepare('UPDATE broadcasts SET sent_at = ?').run(later);
+    vi.stubGlobal('fetch', lineFetch);
+    vi.resetModules();
+    const { processInsightFetch } = await import('./insight-fetcher.js');
+    const { LineClient } = await import('@line-crm/line-sdk');
+    await processInsightFetch(s.db, new Map(), new LineClient('token-a'));
+    expect(saved(s)).toEqual([{ status: 'ready', unique_impression: 40, unique_click: 30 }]);
+    s.sqlite.close();
+  });
+
+  test.each([
+    [0, 'pending'],
+    [2.9, 'pending'],
+    [3.1, 'ready'],
+    [30, 'ready'],
+  ])('%s days after the send saves the figures as %s', async (days, status) => {
+    for (const savedRow of [true, false]) {
+      const s = sentDaysAgo(days, savedRow);
+      expect((await s.request('fetch-insight', 'POST')).status).toBe(200);
+      expect(saved(s)).toEqual([{ status, unique_impression: 40, unique_click: 30 }]);
+      s.sqlite.close();
+    }
   });
 });
 

@@ -1,6 +1,6 @@
 import { claimBroadcastStart } from '../services/broadcast-start-claim.js';
 import { editBroadcastSnapshot } from '../services/broadcast-edit-snapshot.js';
-import { unitInsightPeriod, unitInsightTotals } from '../services/unit-insight.js';
+import { manualInsightStatus, unitInsightPeriod, unitInsightTotals } from '../services/unit-insight.js';
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { validateMessageContent, parseMessageGroup, packMessageItems } from '@line-crm/shared';
 import { buildMessages } from '../services/message-group.js';
@@ -1122,6 +1122,7 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
     // SELECT で既存の pending 行を探して UPDATE、なければ INSERT する明示的 upsert に置き換え。
     const { jstNow } = await import('@line-crm/db');
     const now = jstNow();
+    const status = manualInsightStatus(broadcast.sent_at!);
     const existing = await c.env.DB.prepare(
       'SELECT id FROM broadcast_insights WHERE broadcast_id = ? ORDER BY created_at DESC LIMIT 1',
     ).bind(id).first<{ id: string }>();
@@ -1130,15 +1131,15 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       await c.env.DB.prepare(
         `UPDATE broadcast_insights SET
            delivered = ?, unique_impression = ?, unique_click = ?, unique_media_played = ?,
-           open_rate = ?, click_rate = ?, raw_response = ?, status = 'ready', fetched_at = ?
+           open_rate = ?, click_rate = ?, raw_response = ?, status = ?, fetched_at = ?
          WHERE id = ?`,
-      ).bind(delivered, uniqueImpression, uniqueClick, uniqueMediaPlayed, openRate, clickRate, rawResponse, now, existing.id).run();
+      ).bind(delivered, uniqueImpression, uniqueClick, uniqueMediaPlayed, openRate, clickRate, rawResponse, status, now, existing.id).run();
     } else {
       const insightId = crypto.randomUUID();
       await c.env.DB.prepare(
         `INSERT INTO broadcast_insights (id, broadcast_id, delivered, unique_impression, unique_click, unique_media_played, open_rate, click_rate, raw_response, status, fetched_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?, ?)`,
-      ).bind(insightId, id, delivered, uniqueImpression, uniqueClick, uniqueMediaPlayed, openRate, clickRate, rawResponse, now, now).run();
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(insightId, id, delivered, uniqueImpression, uniqueClick, uniqueMediaPlayed, openRate, clickRate, rawResponse, status, now, now).run();
     }
 
     return c.json({
