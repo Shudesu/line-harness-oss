@@ -229,6 +229,16 @@ describe('scheduler-probe — 本物のスキーマで', () => {
     expect(await wake(s)).toBe(Date.parse('2026-12-29T10:15:00Z'));
   });
 
+  test('リマインダ: SQLite では読めず JS では読める基準日も、JS の時刻で起きる', async () => {
+    const s = setup();
+    insert(s, 'reminders', { id: 'rm1', is_active: 1 });
+    insert(s, 'reminder_steps', { id: 'st1', reminder_id: 'rm1', offset_minutes: -60 });
+    insert(s, 'friend_reminders', { id: 'fr1', reminder_id: 'rm1', friend_id: 'f1', status: 'active', target_date: '2026-12-29T11:07:00+0000' });
+    expect(await wake(s)).toBe(Date.parse('2026-12-29T10:07:00Z'));
+    insert(s, 'friend_reminder_deliveries', { id: 'd1', friend_reminder_id: 'fr1', reminder_step_id: 'st1' });
+    expect(await wake(s)).toBe(Date.parse('2026-12-29T10:15:00Z'));
+  });
+
   test('トークン: 期限の分からない有効アカウントは今すぐ扱い（毎分）、期限が先なら眠る', async () => {
     const s = setup();
     insert(s, 'line_accounts', { id: 'a1', is_active: 1, token_expires_at: '2027-01-29T10:00:00.000+09:00' });

@@ -261,6 +261,7 @@ const webinarFollowups: Probe = async (db) => {
  * 1本目: 次の分境界までに時刻が来る未配信のステップが1件でもあれば打ち切る（EXISTS）。
  * 2本目: 無ければ、次の分境界より後〜horizon の最小時刻（idx_friend_reminders_due の範囲。
  *        期限の来た行は範囲の外）。
+ * 3本目: SQLite で読めない基準日（JS では読めることがある。普通は0件）は JS で時刻を出す。
  */
 const REMINDER_DELIVERY_FROM = `FROM reminders r CROSS JOIN reminder_steps rs ON rs.reminder_id = r.id
        CROSS JOIN friend_reminders fr ON fr.reminder_id = r.id
@@ -279,7 +280,17 @@ const reminderDeliveries: Probe = async (db, now, horizon) => {
     `SELECT MIN(julianday(fr.target_date) + rs.offset_minutes / 1440.0) AS jd ${REMINDER_DELIVERY_FROM}
         AND ${reminderTarget('>')} AND ${reminderTarget('<=')}
         AND ${REMINDER_NOT_DELIVERED}`, soon, iso(horizon));
-  return { dueAt: jdToMs(row?.jd) };
+  let min = jdToMs(row?.jd);
+  const { results } = await db.prepare(
+    `SELECT fr.target_date, rs.offset_minutes ${REMINDER_DELIVERY_FROM}
+        AND julianday(fr.target_date) IS NULL AND ${REMINDER_NOT_DELIVERED}`,
+  ).bind().all<{ target_date: string; offset_minutes: number }>();
+  for (const r of results ?? []) {
+    // 実ジョブ（getDueReminderDeliveries）と同じ JS の計算。読めない基準日は起床の理由にしない。
+    const t = new Date(r.target_date).getTime() + r.offset_minutes * 60_000;
+    if (Number.isFinite(t) && (min === null || t < min)) min = t;
+  }
+  return { dueAt: min };
 };
 
 /**
