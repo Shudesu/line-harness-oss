@@ -18,6 +18,15 @@ export function unitInsightPeriod(sentAt: string): { from: string; to: string } 
   return { from, to: last < today ? last : today }
 }
 
+/**
+ * Status to store after a manual fetch. The scheduled fetch only takes `pending`
+ * rows, 3 days after the send. LINE may have no figures before that, so an
+ * earlier manual fetch must not take the broadcast out of the schedule.
+ */
+export function manualInsightStatus(sentAt: string): 'pending' | 'ready' {
+  return Date.now() - Date.parse(sentAt) < 3 * DAY_MS ? 'pending' : 'ready'
+}
+
 /** Totals for the whole message. Per-bubble entries in `messages` have no click count. */
 export function unitInsightTotals(response: Record<string, unknown>) {
   const overview = (response.overview ?? {}) as Record<string, unknown>
