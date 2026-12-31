@@ -1406,6 +1406,8 @@ CREATE INDEX IF NOT EXISTS idx_form_submissions_form ON form_submissions (form_i
 
 CREATE INDEX IF NOT EXISTS idx_form_submissions_friend ON form_submissions (friend_id);
 
+CREATE INDEX IF NOT EXISTS idx_friend_reminders_due ON friend_reminders(reminder_id, julianday(target_date)) WHERE status='active';
+
 CREATE INDEX IF NOT EXISTS idx_friend_reminders_friend ON friend_reminders (friend_id);
 
 CREATE INDEX IF NOT EXISTS idx_friend_reminders_status ON friend_reminders (status);
@@ -1447,6 +1449,8 @@ CREATE INDEX IF NOT EXISTS idx_health_logs_account_created_at
 CREATE INDEX IF NOT EXISTS idx_idempotency_expires ON booking_idempotency_keys (expires_at);
 
 CREATE INDEX IF NOT EXISTS idx_ig_link_token_uses_expires ON ig_link_token_uses(expires_at);
+
+CREATE INDEX IF NOT EXISTS idx_line_accounts_active ON line_accounts(is_active, id);
 
 CREATE INDEX IF NOT EXISTS idx_line_accounts_display_order
   ON line_accounts (display_order, created_at);
@@ -1522,6 +1526,8 @@ CREATE INDEX IF NOT EXISTS idx_ref_tracking_ref_created ON ref_tracking(ref_code
 
 CREATE INDEX IF NOT EXISTS idx_reminder_steps_reminder ON reminder_steps (reminder_id);
 
+CREATE INDEX IF NOT EXISTS idx_reminders_active ON reminders(is_active, id);
+
 CREATE INDEX IF NOT EXISTS idx_reminders_status_scheduled ON booking_reminders (status, scheduled_at);
 
 CREATE INDEX IF NOT EXISTS idx_rich_menu_areas_page     ON rich_menu_areas(page_id);
@@ -1531,6 +1537,9 @@ CREATE INDEX IF NOT EXISTS idx_rich_menu_groups_account ON rich_menu_groups(acco
 CREATE INDEX IF NOT EXISTS idx_rich_menu_pages_group    ON rich_menu_pages(group_id, order_index);
 
 CREATE INDEX IF NOT EXISTS idx_scenario_steps_scenario_id ON scenario_steps (scenario_id);
+
+CREATE INDEX IF NOT EXISTS idx_scenarios_due_epoch ON friend_scenarios(julianday(next_delivery_at))
+  WHERE status='active' AND next_delivery_at IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_shifts_staff_date ON staff_shifts (staff_id, work_date);
 
@@ -1575,6 +1584,8 @@ CREATE INDEX IF NOT EXISTS idx_webauthn_challenge_expiry ON admin_webauthn_chall
 
 CREATE INDEX IF NOT EXISTS idx_webinar_comments_webinar
   ON webinar_comments (webinar_id, at_seconds);
+
+CREATE INDEX IF NOT EXISTS idx_webinar_config_active ON webinar_followup_configs(is_active, webinar_id);
 
 CREATE INDEX IF NOT EXISTS idx_webinar_ctas_webinar
   ON webinar_ctas (webinar_id, at_seconds);
