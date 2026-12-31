@@ -344,6 +344,9 @@ export async function authMiddleware(c: Context<Env>, next: Next): Promise<Respo
     (path === '/api/booking/google-calendar/oauth/callback' && method === 'GET') ||
     path === '/api/qr' || // Public QR proxy — used by desktop landing pages
     path === '/api/health' || // Liveness probe (update CLI / self-update verify)
+    // Control-plane read endpoint. The route verifies an ADMIN_SSO_SECRET HMAC and is 404 without the secret.
+    (path === '/internal/hc/quiesce' && method === 'GET') ||
+    (path === '/internal/hc/fence' && (method === 'POST' || method === 'DELETE')) ||
     // Public lead form. Origin validation and field validation happen in-route.
     (path === '/api/public/media-inquiries' && method === 'POST')
   ) {
