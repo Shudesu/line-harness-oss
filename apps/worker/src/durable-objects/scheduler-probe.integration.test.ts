@@ -22,8 +22,9 @@ describe('scheduler-probe — 本物のスキーマで', () => {
   test('すべての照会が空の環境で失敗せずに動き、15分境界まで眠る', async () => {
     const s = setup();
     for (const [name, probe] of Object.entries(SCHEDULER_PROBES)) {
-      // 旧形式マイルの記録表は移行した環境にしか無い（無ければ照会ごと無視される）。
-      if (name === 'legacyMileage') await expect(probe(s.db, NOW, HORIZON), name).rejects.toThrow(/no such table/);
+      // 旧形式マイルの記録表は移行した環境にしか無く、受信控えの表はこの版の初期スキーマに無い
+      // （どちらも無ければ照会ごと無視される）。
+      if (name === 'legacyMileage' || name === 'pendingInbound') await expect(probe(s.db, NOW, HORIZON), name).rejects.toThrow(/no such table/);
       else await expect(probe(s.db, NOW, HORIZON), name).resolves.toBeDefined();
     }
     expect(await probeSchedulerWork(s.db, NOW, HORIZON)).toEqual({ pendingNow: false, nextDueAt: null });
@@ -273,7 +274,7 @@ describe('scheduler-probe — 本物のスキーマで', () => {
 
   test('溜まり: 表が1つ無くても、ほかの表の溜まりは見落とさない', async () => {
     const s = setup();
-    s.sqlite.exec('DROP TABLE inbound_event_receipts; DROP TABLE mileage_event_queue;');
+    s.sqlite.exec('DROP TABLE mileage_event_queue;');
     insert(s, 'broadcasts', { id: 'b3', status: 'sending' });
     expect(await probeSchedulerWork(s.db, NOW, HORIZON)).toEqual({ pendingNow: true, nextDueAt: null });
     expect(await wake(s)).toBe(Date.parse('2026-12-29T10:04:00Z'));
@@ -409,6 +410,7 @@ describe('scheduler-probe — 読み取りを増やさない', () => {
     s.sqlite.exec(CLAIMS_DDL);
     const plans: Record<string, string> = {};
     for (const [name, probe] of Object.entries(SCHEDULER_PROBES)) {
+      if (name === 'pendingInbound') continue; // この版の初期スキーマに表が無い
       const r = recording(s);
       await probe(r.db, NOW, HORIZON, { xGateConfigured: true });
       expect(r.queries.length, name).toBeGreaterThan(0);
@@ -434,7 +436,7 @@ describe('scheduler-probe — 読み取りを増やさない', () => {
     const all = recording(s);
     await probeSchedulerWork(all.db, NOW, HORIZON);
     const total = all.queries.length;
-    expect(total).toBeGreaterThanOrEqual(Object.keys(SCHEDULER_PROBES).length - 1); // legacy は表が無く記録前に失敗
+    expect(total).toBeGreaterThanOrEqual(Object.keys(SCHEDULER_PROBES).length - 2); // 表が無い2本は記録前に失敗
 
     // ウェビナー追客が有効 → 最初の1本で終わる。
     insert(s, 'webinar_followup_configs', { webinar_id: 'w1', is_active: 1 });
@@ -443,11 +445,11 @@ describe('scheduler-probe — 読み取りを増やさない', () => {
     expect(r1.queries).toHaveLength(1);
     s.sqlite.exec('DELETE FROM webinar_followup_configs');
 
-    // 次の分までに送る1:1予約 → 溜まり5本＋その1本で終わる。
+    // 次の分までに送る1:1予約 → 溜まりの照会＋その1本で終わる。
     insert(s, 'friend_scheduled_messages', { id: 'm1', friend_id: 'f1', content: 'x', send_at: Date.parse('2026-12-29T10:03:50Z'), status: 'pending' });
     const r2 = recording(s);
     expect((await probeSchedulerWork(r2.db, NOW, HORIZON)).nextDueAt).toBe(Date.parse('2026-12-29T10:03:50Z'));
-    expect(r2.queries).toHaveLength(6);
+    expect(r2.queries).toHaveLength(5);
     expect(r2.queries.length).toBeLessThan(total);
   });
 

@@ -133,6 +133,13 @@ const IP_CEILING_WINDOW = 60_000; // 1 min
 export async function rateLimitMiddleware(c: Context<Env>, next: Next): Promise<Response | void> {
   const path = new URL(c.req.url).pathname;
 
+  // The control-plane-only endpoints budget themselves after signature
+  // verification (see hcInternalRejectBudget): a correctly signed request is
+  // never refused because of how many other requests arrived.
+  if (isHcInternalRequest(c.req.method, path)) {
+    return next();
+  }
+
   // /images/incoming-* は認証付きの旧受信画像URL（auth.ts の legacyIncoming）。
   // 公開画像ではないので、キーの総当たりを防ぐため共通の回数制限に残す。
   const isPublicImageRead =
@@ -217,3 +224,32 @@ export function publicBurstLimit(namespace:string,max:number,windowMs=60_000) {
 }
 
 export function checkNamedBurst(key:string,max:number,windowMs:number):boolean {return check(key,max,windowMs).ok;}
+
+// ---------------------------------------------------------------------------
+// Control-plane-only endpoints (/internal/hc/*): only requests that FAIL
+// signature verification are budgeted
+// ---------------------------------------------------------------------------
+
+// These requests carry no Authorization header, so rateLimitMiddleware would
+// count them in the shared per-IP bucket of unauthenticated traffic (100/min).
+// The control plane reaches a tenant from addresses it shares with other
+// callers, so a busy minute of unrelated requests would refuse the correctly
+// signed "stop intake / may it rest / resume intake" calls — and a refused
+// "resume" leaves the tenant answering 503 until the fence expires by itself.
+// The routes verify the HMAC first (no storage is read before that) and spend
+// this budget only for requests they reject. A source that has used up the
+// budget gets 429 for further bad requests; a valid signature still passes.
+export const HC_INTERNAL_REJECT_MAX = 100;
+export const HC_INTERNAL_REJECT_WINDOW = 60_000; // 1 min
+
+/** The exact method + path pairs that routes/hc-internal.ts serves. Anything else stays in the common limiter. */
+export function isHcInternalRequest(method: string, path: string): boolean {
+  return (path === '/internal/hc/quiesce' && method === 'GET')
+    || (path === '/internal/hc/fence' && (method === 'POST' || method === 'DELETE'));
+}
+
+/** Count one rejected control-plane request. `ok: false` means the budget was already used up (answer 429). */
+export function spendHcInternalReject(c: Context): { ok: boolean; retryAfter: number } {
+  const { ok, retryAfter } = check(`hc-internal-reject:${getClientIp(c)}`, HC_INTERNAL_REJECT_MAX, HC_INTERNAL_REJECT_WINDOW);
+  return { ok, retryAfter };
+}

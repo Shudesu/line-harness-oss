@@ -73,6 +73,7 @@ describe('processWebinarFollowups', () => {
             return { results: [] };
           },
           async first() {
+            if (sql.includes('SELECT 1 AS enabled')) return { enabled: 1 };
             if (sql.includes('SELECT id, retry_key, status FROM webinar_followups')) {
               return { id: 'followup-1', retry_key: 'retry-1', status: 'pending' };
             }

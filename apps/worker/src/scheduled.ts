@@ -24,6 +24,7 @@ import { sendEventBookingNotification } from './services/event-booking-notifier.
 import { sendBookingNotification } from './services/booking-notifier.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
 import { dispatchLineProxyLocally } from './services/local-line-proxy.js';
+import { noteStaysOnMinuteTicks } from './durable-objects/scheduler-wake.js';
 import type { Env } from './index.js';
 
 /**
@@ -204,6 +205,9 @@ async function runScheduled(
       defaultAccessToken: env.LINE_CHANNEL_ACCESS_TOKEN,
       defaultLiffId: liffMatch?.[1] ?? null,
       proxyDispatch: (request) => dispatchLineProxyLocally(request, env, ctx),
+      // 追客は時刻を列から出せないので、有効な環境のスケジューラは毎分のまま。
+      // ここで分かったことを伝え、アイドル判定の照会を流さない（読み取りを増やさない）。
+      onActive: () => noteStaysOnMinuteTicks(ctx, 'webinar-followups'),
     });
     if (result.sent + result.failed > 0) {
       console.log(`[webinar-followups] sent=${result.sent} failed=${result.failed}`);
