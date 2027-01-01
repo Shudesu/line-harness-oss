@@ -86,6 +86,7 @@ curl -s "https://your-worker.your-subdomain.workers.dev/api/friends?tagId=TAG_UU
 | `limit` | number | 50 | 取得件数 |
 | `offset` | number | 0 | オフセット |
 | `tagId` | string | — | タグIDで絞り込み |
+| `lineAccountId` | string | — | LINE公式アカウントのIDで絞り込み。`accountId` も同じ意味で使える |
 
 レスポンス:
 
