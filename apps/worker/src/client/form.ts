@@ -1,4 +1,12 @@
 import { initXGate } from './x-gate.js';
+import {
+  claimTokenRefreshAttempt,
+  describeSubmitFailure,
+  isIdTokenStale,
+  saveFormDraft,
+  takeFormDraft,
+  type KeyValueStorage,
+} from './id-token.js';
 /**
  * LIFF Form Page — Dynamic form renderer for LINE surveys / questionnaires
  *
@@ -15,6 +23,8 @@ declare const liff: {
   init(config: { liffId: string }): Promise<void>;
   isLoggedIn(): boolean;
   login(opts?: { redirectUri?: string }): void;
+  logout(): void;
+  permanentLink?: { createUrlBy(url: string): Promise<string> };
   getProfile(): Promise<{ userId: string; displayName: string; pictureUrl?: string }>;
   getIDToken(): string | null;
   isInClient(): boolean;
@@ -132,6 +142,65 @@ function apiCall(path: string, options?: RequestInit): Promise<Response> {
       ...options?.headers,
     },
   });
+}
+
+// localStorage (not sessionStorage): the re-open below may close and re-launch
+// the LIFF browser, and both the draft and the loop guard must survive it.
+function localStore(): KeyValueStorage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Re-open this page so LIFF issues a fresh ID token. Inside the LINE app a
+ * plain reload may keep the cached token, so navigate to the LIFF URL of the
+ * current page (a LIFF-to-LIFF transition re-launches the app) and fall back
+ * to a reload. In an external browser, go through LINE Login again.
+ */
+async function reopenForFreshIdToken(): Promise<void> {
+  if (liff.isInClient()) {
+    try {
+      const liffUrl = await liff.permanentLink?.createUrlBy(window.location.href);
+      if (liffUrl) {
+        window.location.replace(liffUrl);
+        return;
+      }
+    } catch { /* fall back to reload */ }
+    window.location.reload();
+    return;
+  }
+  try {
+    liff.logout();
+  } catch { /* ignore — login below still re-issues tokens */ }
+  liff.login({ redirectUri: window.location.href });
+}
+
+/** Put saved answers back into the rendered form fields. */
+function applyFormData(data: Record<string, unknown>): void {
+  const { formDef } = state;
+  if (!formDef) return;
+  for (const field of formDef.fields) {
+    if (!(field.name in data)) continue;
+    const value = data[field.name];
+    if (field.type === 'checkbox') {
+      const values = Array.isArray(value) ? value.map(String) : [];
+      document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]`).forEach((el) => {
+        el.checked = values.includes(el.value);
+      });
+    } else if (field.type === 'radio') {
+      document.querySelectorAll<HTMLInputElement>(`input[name="${field.name}"]`).forEach((el) => {
+        el.checked = el.value === String(value ?? '');
+      });
+    } else {
+      const el = document.querySelector<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(
+        `[name="${field.name}"]`,
+      );
+      if (el && typeof value === 'string') el.value = value;
+    }
+  }
 }
 
 function getGateId(): string | null {
@@ -995,6 +1064,21 @@ async function submitForm(): Promise<void> {
     const data = collectFormData();
     console.log('Form data collected:', JSON.stringify(data));
 
+    // A page left open for more than an hour still holds the ID token from
+    // launch, and the submit API would reject it with 401. Keep the answers,
+    // re-open the page for a fresh token, and restore them (see initForm).
+    if (
+      state.profile &&
+      isIdTokenStale(liff.getIDToken()) &&
+      claimTokenRefreshAttempt(localStore())
+    ) {
+      if (saveFormDraft(localStore(), state.formDef.id, state.profile.userId, data)) {
+        if (submitBtn) submitBtn.textContent = '再接続しています...';
+        await reopenForFreshIdToken();
+        return;
+      }
+    }
+
     // Webhook gate — pre-verified by /repliers endpoint
     if (state.formDef.hasSubmitWebhook) {
       if (submitBtn) submitBtn.textContent = '確認中...';
@@ -1014,7 +1098,7 @@ async function submitForm(): Promise<void> {
         const errText = await webhookSubmitRes.text().catch(() => '');
         let errMsg = '送信に失敗しました';
         try { const errData = JSON.parse(errText); errMsg = errData.error || errMsg; } catch { errMsg = errText || errMsg; }
-        throw new Error(`${webhookSubmitRes.status}: ${errMsg}`);
+        throw new Error(describeSubmitFailure(webhookSubmitRes.status, errMsg));
       }
       // Check server-side webhook recheck result
       const submitResult = await webhookSubmitRes.clone().json().catch(() => null) as { data?: { webhookPassed?: boolean } } | null;
@@ -1039,7 +1123,7 @@ async function submitForm(): Promise<void> {
       const errText = await res.text().catch(() => '');
       let errMsg = '送信に失敗しました';
       try { const errData = JSON.parse(errText); errMsg = errData.error || errMsg; } catch { errMsg = errText || errMsg; }
-      throw new Error(`${res.status}: ${errMsg}`);
+      throw new Error(describeSubmitFailure(res.status, errMsg));
     }
 
     if (state.formDef.consultationWebinarSlug) {
@@ -1164,6 +1248,20 @@ export async function initForm(formId: string | null): Promise<void> {
     }
 
     render();
+
+    // Answers kept before re-opening for a fresh ID token (see submitForm).
+    const draft = takeFormDraft(localStore(), state.formDef.id, profile.userId);
+    if (draft) {
+      applyFormData(draft);
+      const submitBtn = document.getElementById('submitBtn');
+      if (submitBtn) {
+        const note = document.createElement('p');
+        note.className = 'form-error-msg';
+        note.style.cssText = 'color:#2f855a;font-size:14px;margin:8px 0;text-align:center;';
+        note.textContent = '入力内容を復元しました。もう一度「送信する」を押してください。';
+        submitBtn.parentElement?.insertBefore(note, submitBtn);
+      }
+    }
 
     // Record form open event (fire-and-forget)
     apiCall(`/api/forms/${state.formDef!.id}/opened`, {
