@@ -18,6 +18,7 @@
  */
 
 import { initBooking } from './booking.js';
+import { isIdTokenStale } from './id-token.js';
 import { initXGate } from './x-gate.js';
 import { initForm } from './form.js';
 import { safeRedirectTarget } from '../lib/safe-redirect.js';
@@ -637,19 +638,8 @@ async function initAffiliate(): Promise<void> {
 // returning the cached id_token without refreshing it. LINE id_tokens expire
 // after 1h, so a returning PC visitor gets 401 from every verify-backed API
 // (/api/liff/link, webinar load, forms). In-client (LINE app) sessions get a
-// fresh token on every launch and never hit this.
-function isIdTokenStale(idToken: string | null): boolean {
-  if (!idToken) return true;
-  try {
-    const payloadB64 = idToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-    const payload = JSON.parse(atob(payloadB64)) as { exp?: number };
-    // 60s margin so a token about to expire mid-flow also counts as stale
-    return typeof payload.exp !== 'number' || payload.exp * 1000 < Date.now() + 60_000;
-  } catch {
-    return true;
-  }
-}
-
+// fresh token on every launch; a page left open past the expiry is handled at
+// submit time (see form.ts).
 const RELOGIN_GUARD_KEY = 'lh_relogin_at';
 
 function forceReloginForStaleToken(): boolean {
