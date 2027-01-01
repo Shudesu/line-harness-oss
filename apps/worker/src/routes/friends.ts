@@ -92,7 +92,20 @@ friends.get('/api/friends', async (c) => {
     const limit = Number(c.req.query('limit') ?? '50');
     const offset = Number(c.req.query('offset') ?? '0');
     const tagId = c.req.query('tagId');
-    const lineAccountId = c.req.query('lineAccountId');
+    // ?accountId= is the name most other routes use for the same filter. It is
+    // accepted as an alias, because ignoring it would return the friends of
+    // every account to a caller that asked for one.
+    const accountId = c.req.query('accountId');
+    const lineAccountId = c.req.query('lineAccountId') ?? accountId;
+    if (accountId !== undefined && accountId !== lineAccountId) {
+      return c.json(
+        { success: false, error: 'accountId and lineAccountId must be the same account' },
+        400,
+      );
+    }
+    if (accountId === '') {
+      return c.json({ success: false, error: 'accountId requires a non-empty value' }, 400);
+    }
     const search = c.req.query('search');
     // ?lineUserId=U... — exact-match lookup for external integrations
     // (payment webhooks, plugins) that only know the LINE user ID. It always

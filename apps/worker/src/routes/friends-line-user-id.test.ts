@@ -60,3 +60,35 @@ describe('GET /api/friends?lineUserId (exact, account-scoped lookup)', () => {
     expect((await s.list('search=U-synthetic-b')).ids).toEqual(['friend-a']);
   });
 });
+
+describe('GET /api/friends?accountId (alias of lineAccountId)', () => {
+  let s: ReturnType<typeof setup>;
+  beforeEach(() => { s = setup(); });
+  afterEach(() => { s.sqlite.close(); vi.restoreAllMocks(); });
+
+  it('returns only the friends of the requested account', async () => {
+    const byAlias = await s.list('accountId=b');
+    expect(byAlias).toEqual({ status: 200, ids: ['friend-b'], total: 1 });
+    expect(byAlias).toEqual(await s.list('lineAccountId=b'));
+  });
+
+  it('returns an empty list for an unknown account', async () => {
+    expect(await s.list('accountId=missing')).toEqual({ status: 200, ids: [], total: 0 });
+  });
+
+  it('also scopes the lineUserId lookup', async () => {
+    expect((await s.list('lineUserId=U-synthetic-a&accountId=a')).ids).toEqual(['friend-a']);
+    expect((await s.list('lineUserId=U-synthetic-a&accountId=b')).ids).toEqual([]);
+  });
+
+  it('accepts both names when they agree', async () => {
+    expect((await s.list('accountId=b&lineAccountId=b')).ids).toEqual(['friend-b']);
+  });
+
+  it.each(['accountId=', 'accountId=a&lineAccountId=b'])(
+    'rejects %s instead of widening or guessing the account',
+    async (query) => {
+      expect((await s.list(query)).status).toBe(400);
+    },
+  );
+});
