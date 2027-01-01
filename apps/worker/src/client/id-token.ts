@@ -49,6 +49,9 @@ export function claimTokenRefreshAttempt(storage: KeyValueStorage | null, now: n
 }
 
 // ─── Form draft (kept across the re-open) ───────────────────────────
+// Stored in localStorage: in Tall/Compact LIFF views a LIFF-to-LIFF transition
+// closes and re-opens the in-app browser, which would drop sessionStorage.
+// Drafts are bound to the LINE user, expire quickly and are removed on read.
 
 const FORM_DRAFT_PREFIX = 'lh_form_draft:';
 /** Drafts older than this are discarded instead of restored. */
@@ -57,22 +60,28 @@ export const FORM_DRAFT_TTL_MS = 30 * 60_000;
 export function saveFormDraft(
   storage: KeyValueStorage | null,
   formId: string,
+  owner: string,
   data: Record<string, unknown>,
   now: number = Date.now(),
 ): boolean {
   if (!storage) return false;
   try {
-    storage.setItem(FORM_DRAFT_PREFIX + formId, JSON.stringify({ savedAt: now, data }));
+    storage.setItem(FORM_DRAFT_PREFIX + formId, JSON.stringify({ savedAt: now, owner, data }));
     return true;
   } catch {
     return false;
   }
 }
 
-/** Returns the saved draft for the form (once) and removes it from storage. */
+/**
+ * Returns the saved draft for the form (once) and removes it from storage.
+ * Drafts saved by another LINE user or older than FORM_DRAFT_TTL_MS are
+ * discarded.
+ */
 export function takeFormDraft(
   storage: KeyValueStorage | null,
   formId: string,
+  owner: string,
   now: number = Date.now(),
 ): Record<string, unknown> | null {
   if (!storage) return null;
@@ -85,8 +94,9 @@ export function takeFormDraft(
   }
   if (!raw) return null;
   try {
-    const parsed = JSON.parse(raw) as { savedAt?: unknown; data?: unknown };
+    const parsed = JSON.parse(raw) as { savedAt?: unknown; owner?: unknown; data?: unknown };
     if (typeof parsed.savedAt !== 'number' || now - parsed.savedAt > FORM_DRAFT_TTL_MS) return null;
+    if (parsed.owner !== owner) return null;
     if (!parsed.data || typeof parsed.data !== 'object' || Array.isArray(parsed.data)) return null;
     return parsed.data as Record<string, unknown>;
   } catch {

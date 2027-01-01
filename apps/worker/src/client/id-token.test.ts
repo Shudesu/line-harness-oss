@@ -73,33 +73,40 @@ describe('form draft', () => {
 
   test('answers saved before re-opening are restored once', () => {
     const storage = memoryStorage();
-    expect(saveFormDraft(storage, 'form-1', answers, LAUNCH)).toBe(true);
-    expect(takeFormDraft(storage, 'form-2', LAUNCH + 1000)).toBeNull();
-    expect(takeFormDraft(storage, 'form-1', LAUNCH + 1000)).toEqual(answers);
-    expect(takeFormDraft(storage, 'form-1', LAUNCH + 2000)).toBeNull();
+    expect(saveFormDraft(storage, 'form-1', 'U1', answers, LAUNCH)).toBe(true);
+    expect(takeFormDraft(storage, 'form-2', 'U1', LAUNCH + 1000)).toBeNull();
+    expect(takeFormDraft(storage, 'form-1', 'U1', LAUNCH + 1000)).toEqual(answers);
+    expect(takeFormDraft(storage, 'form-1', 'U1', LAUNCH + 2000)).toBeNull();
     expect(storage.data.size).toBe(0);
   });
 
   test('old drafts are dropped instead of restored', () => {
     const storage = memoryStorage();
-    saveFormDraft(storage, 'form-1', answers, LAUNCH);
-    expect(takeFormDraft(storage, 'form-1', LAUNCH + FORM_DRAFT_TTL_MS + 1)).toBeNull();
+    saveFormDraft(storage, 'form-1', 'U1', answers, LAUNCH);
+    expect(takeFormDraft(storage, 'form-1', 'U1', LAUNCH + FORM_DRAFT_TTL_MS + 1)).toBeNull();
+    expect(storage.data.size).toBe(0);
+  });
+
+  test('a draft is never restored for a different LINE user', () => {
+    const storage = memoryStorage();
+    saveFormDraft(storage, 'form-1', 'U1', answers, LAUNCH);
+    expect(takeFormDraft(storage, 'form-1', 'U2', LAUNCH + 1000)).toBeNull();
     expect(storage.data.size).toBe(0);
   });
 
   test('corrupt drafts and unavailable storage are ignored', () => {
     const storage = memoryStorage();
     storage.setItem('lh_form_draft:form-1', '{broken');
-    expect(takeFormDraft(storage, 'form-1', LAUNCH)).toBeNull();
-    expect(saveFormDraft(null, 'form-1', answers, LAUNCH)).toBe(false);
-    expect(takeFormDraft(null, 'form-1', LAUNCH)).toBeNull();
+    expect(takeFormDraft(storage, 'form-1', 'U1', LAUNCH)).toBeNull();
+    expect(saveFormDraft(null, 'form-1', 'U1', answers, LAUNCH)).toBe(false);
+    expect(takeFormDraft(null, 'form-1', 'U1', LAUNCH)).toBeNull();
     const throwing: KeyValueStorage = {
       getItem: () => { throw new Error('denied'); },
       setItem: () => { throw new Error('denied'); },
       removeItem: () => { throw new Error('denied'); },
     };
-    expect(saveFormDraft(throwing, 'form-1', answers, LAUNCH)).toBe(false);
-    expect(takeFormDraft(throwing, 'form-1', LAUNCH)).toBeNull();
+    expect(saveFormDraft(throwing, 'form-1', 'U1', answers, LAUNCH)).toBe(false);
+    expect(takeFormDraft(throwing, 'form-1', 'U1', LAUNCH)).toBeNull();
   });
 });
 

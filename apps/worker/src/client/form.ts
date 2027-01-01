@@ -144,9 +144,11 @@ function apiCall(path: string, options?: RequestInit): Promise<Response> {
   });
 }
 
-function sessionStore(): KeyValueStorage | null {
+// localStorage (not sessionStorage): the re-open below may close and re-launch
+// the LIFF browser, and both the draft and the loop guard must survive it.
+function localStore(): KeyValueStorage | null {
   try {
-    return window.sessionStorage;
+    return window.localStorage;
   } catch {
     return null;
   }
@@ -1065,8 +1067,12 @@ async function submitForm(): Promise<void> {
     // A page left open for more than an hour still holds the ID token from
     // launch, and the submit API would reject it with 401. Keep the answers,
     // re-open the page for a fresh token, and restore them (see initForm).
-    if (isIdTokenStale(liff.getIDToken()) && claimTokenRefreshAttempt(sessionStore())) {
-      if (saveFormDraft(sessionStore(), state.formDef.id, data)) {
+    if (
+      state.profile &&
+      isIdTokenStale(liff.getIDToken()) &&
+      claimTokenRefreshAttempt(localStore())
+    ) {
+      if (saveFormDraft(localStore(), state.formDef.id, state.profile.userId, data)) {
         if (submitBtn) submitBtn.textContent = '再接続しています...';
         await reopenForFreshIdToken();
         return;
@@ -1244,7 +1250,7 @@ export async function initForm(formId: string | null): Promise<void> {
     render();
 
     // Answers kept before re-opening for a fresh ID token (see submitForm).
-    const draft = takeFormDraft(sessionStore(), state.formDef.id);
+    const draft = takeFormDraft(localStore(), state.formDef.id, profile.userId);
     if (draft) {
       applyFormData(draft);
       const submitBtn = document.getElementById('submitBtn');
