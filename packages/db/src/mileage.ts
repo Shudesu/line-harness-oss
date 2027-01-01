@@ -1092,6 +1092,19 @@ async function resolveReferralMileageBeneficiary(
     : null;
 }
 
+/**
+ * Pick the tier multiplier for one friend: among the multiplier tags held by
+ * this friend or by another friend row of the same user, the highest priority
+ * wins, then the most recently assigned, then the lowest tag id.
+ *
+ * This runs once per processed mileage event, so it must stay proportional to
+ * this identity's own tags. The joins are written as CROSS JOIN to pin the
+ * order friends -> friend_tags (primary key prefix friend_id) -> tags (primary
+ * key); starting from friend_tags instead reads every tag assignment in the
+ * database per call. When nobody holds a multiplier tag the lookup ends after
+ * this identity's few tag rows, which is cheaper than a separate "does any
+ * multiplier tag exist" check (that would scan tags, or need a new index).
+ */
 async function resolveMileageMultiplier(
   db: D1Database,
   friendId: string,
@@ -1099,19 +1112,24 @@ async function resolveMileageMultiplier(
 ): Promise<MileageMultiplier> {
   const row = await db
     .prepare(
-      `WITH identity AS (SELECT user_id FROM friends WHERE id = ?)
-       SELECT t.mileage_multiplier_bps AS bps, t.id AS tag_id, t.name AS tag_name
-         FROM friend_tags ft
-         JOIN friends f ON f.id = ft.friend_id
-         JOIN tags t ON t.id = ft.tag_id
-         LEFT JOIN identity i ON 1 = 1
-        WHERE t.mileage_multiplier_bps IS NOT NULL
+      `SELECT t.mileage_multiplier_bps AS bps, t.id AS tag_id, t.name AS tag_name
+         FROM friends f
+        CROSS JOIN friend_tags ft ON ft.friend_id = f.id
+        CROSS JOIN tags t ON t.id = ft.tag_id
+        WHERE f.id IN (
+                SELECT ?
+                UNION
+                SELECT linked.id
+                  FROM friends self
+                  JOIN friends linked ON linked.user_id = self.user_id
+                 WHERE self.id = ?
+              )
+          AND t.mileage_multiplier_bps IS NOT NULL
           AND ft.assigned_at <= ?
-          AND (f.id = ? OR (i.user_id IS NOT NULL AND f.user_id = i.user_id))
         ORDER BY t.mileage_multiplier_priority DESC, ft.assigned_at DESC, t.id ASC
         LIMIT 1`,
     )
-    .bind(friendId, occurredAt, friendId)
+    .bind(friendId, friendId, occurredAt)
     .first<{ bps: number; tag_id: string; tag_name: string }>();
   return row
     ? { bps: Number(row.bps), tagId: row.tag_id, tagName: row.tag_name }

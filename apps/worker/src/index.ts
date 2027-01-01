@@ -25,6 +25,7 @@ import {
 import { scheduled } from './scheduled.js';
 import { TenantScheduler } from './durable-objects/tenant-scheduler.js';
 import { authMiddleware } from './middleware/auth.js';
+import { schedulerNudgeMiddleware } from './middleware/scheduler-nudge.js';
 import { rateLimitMiddleware } from './middleware/rate-limit.js';
 import { webhook } from './routes/webhook.js';
 import { friends } from './routes/friends.js';
@@ -61,6 +62,8 @@ import { conversations } from './routes/conversations.js';
 import { notifications } from './routes/notifications.js';
 import { stripe } from './routes/stripe.js';
 import { health } from './routes/health.js';
+import { hcInternal } from './routes/hc-internal.js';
+import { hcFenceMiddleware } from './lib/hc-fence.js';
 import { automations } from './routes/automations.js';
 import { richMenus } from './routes/rich-menus.js';
 import { trackedLinks } from './routes/tracked-links.js';
@@ -170,6 +173,8 @@ export type Env = {
     WORKER_PUBLIC_URL?: string;
     ADMIN_PUBLIC_URL?: string;
     LIFF_PUBLIC_URL?: string;
+    /** 何も無い環境の最大起床間隔（分）。未設定=15、"0"/"off"=毎分（従来どおり）。durable-objects/scheduler-wake.ts */
+    SCHEDULER_IDLE_MAX_MINUTES?: string;
     // Google Calendar booking sync. Store the private key as a Worker secret.
     // Calendar owners only enter/share their Google Calendar ID in admin UI.
     GOOGLE_SERVICE_ACCOUNT_EMAIL?: string;
@@ -203,6 +208,9 @@ export type Env = {
 };
 
 const app = createAuthorizedRouter<Env>();
+// 管理側が受け付けを止めている間（休ませる直前の数分）は、管理側の口以外に 503 を返す。何よりも先に見る
+// （lib/hc-fence.ts。ADMIN_SSO_SECRET の無い環境では何もしない）。
+app.use('*', hcFenceMiddleware);
 app.use('*', (c, next) => runWithOutboundConfig(c.env, next, new URL(c.req.url).origin));
 
 // Private Workers Cache pilot: only responses that deliberately declare a
@@ -243,6 +251,10 @@ app.use('*', rateLimitMiddleware);
 // Auth middleware — skips /webhook and /docs automatically
 app.use('*', authMiddleware);
 
+// 予約・シナリオ等を作り得るリクエストのあとに、スケジューラを次の分まで引き戻す
+// （何も無い環境は最大15分眠るため。middleware/scheduler-nudge.ts）。
+app.use('*', schedulerNudgeMiddleware);
+
 // Mount route groups — MVP & Round 2
 app.route('/', webhook);
 app.route('/', friends);
@@ -277,6 +289,7 @@ app.route('/', notifications);
 app.route('/', conversations);
 app.route('/', stripe);
 app.route('/', health);
+app.route('/', hcInternal);
 app.route('/', xGates);
 app.route('/', machineKeys);
 app.route('/', setupCheck);

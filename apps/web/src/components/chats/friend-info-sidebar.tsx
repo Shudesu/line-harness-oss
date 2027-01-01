@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { SlidersHorizontalIcon } from '@phosphor-icons/react'
 import { api, type MileageHistoryItem, type MileageSummary } from '@/lib/api'
 import {
@@ -92,11 +92,13 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
   const [displaySettingsOpen, setDisplaySettingsOpen] = useState(false)
   // 設定を変えられるのは owner/admin だけ (Worker 側でも拒否する。ここは表示の出し分け)。
   const canEditDisplay = useStaffIsAdmin()
+  // 保存より後に届いた最初の読み込みは古いので捨てる。
+  const displaySettingsSaved = useRef(false)
 
   useEffect(() => {
     let cancelled = false
     api.accountSettings.getChatFriendInfo().then((res) => {
-      if (!cancelled && res.success) setDisplaySettings(res.data)
+      if (!cancelled && !displaySettingsSaved.current && res.success) setDisplaySettings(res.data)
     }).catch(() => {
       // 取得に失敗しても、既定の表示 (すべて表示) で友だち詳細を出す。
     }).finally(() => {
@@ -204,7 +206,9 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
           friendMetadata={friend?.metadata ?? null}
           onClose={() => setDisplaySettingsOpen(false)}
           onSaved={(saved) => {
+            displaySettingsSaved.current = true
             setDisplaySettings(saved)
+            setDisplaySettingsLoaded(true)
             setDisplaySettingsOpen(false)
           }}
         />

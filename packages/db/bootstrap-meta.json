@@ -84,7 +84,8 @@
     "076_api_idempotency_keys.sql",
     "077_api_line_sends.sql",
     "078_friend_scheduled_messages.sql",
-    "079_admin_security_keys_passkeys.sql"
+    "079_admin_security_keys_passkeys.sql",
+    "080_scheduler_due_index.sql"
   ],
-  "migrationCount": 85
+  "migrationCount": 86
 }
