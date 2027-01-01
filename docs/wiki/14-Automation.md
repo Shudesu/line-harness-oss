@@ -65,7 +65,7 @@ CREATE INDEX idx_automation_logs_automation ON automation_logs (automation_id);
 |---|---|---|
 | `friend_add` | 友だち追加 | `friendId`, `eventData.displayName` |
 | `message_received` | テキストメッセージ受信 | `friendId`, `eventData.text`, `eventData.matched` |
-| `tag_change` | タグ付与/削除 | `friendId`, `eventData.tagId` |
+| `tag_change` | タグ付与/削除 | `friendId`, `eventData.tagId`, `eventData.action`（`add` / `remove`） |
 | `score_threshold` | スコア閾値到達 | `friendId`, `eventData.currentScore` |
 | `cv_fire` | コンバージョン発生 | `friendId`, `eventData` |
 | `calendar_booked` | カレンダー予約 | `friendId`, `eventData` |
@@ -111,6 +111,18 @@ CREATE INDEX idx_automation_logs_automation ON automation_logs (automation_id);
 ```
 
 `payload.eventData.tagId` が指定値と一致する場合にマッチ。`tag_change` イベントで使用。
+
+`tag_id` だけを指定すると、タグが付いたときと外れたときの両方でマッチする。片方だけにする場合は `tag_action` を足す。
+
+### tag_action 条件
+
+```json
+{ "tag_id": "specific-tag-uuid", "tag_action": "add" }
+```
+
+`payload.eventData.action` が指定値と一致する場合にマッチ。`add` は付与のみ、`remove` は解除のみ。`tag_change` イベントで使用。それ以外の値はどのイベントにもマッチしない。
+
+オートメーションの `remove_tag` アクションによる解除は `tag_change` を発火しないため、`remove` にもマッチしない。
 
 ### 条件の組み合わせ
 

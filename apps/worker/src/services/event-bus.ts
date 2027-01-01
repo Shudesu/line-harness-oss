@@ -345,6 +345,11 @@ function matchConditions(
     if (payload.eventData.tagId !== conditions.tag_id) return false;
   }
 
+  // tag_action チェック（'add' = 付与のみ / 'remove' = 解除のみ。未指定なら両方）
+  if (conditions.tag_action !== undefined) {
+    if (payload.eventData?.action !== conditions.tag_action) return false;
+  }
+
   // keyword チェック（message_received / postback_received イベント用）
   if (conditions.keyword !== undefined && payload.eventData) {
     const text = payload.eventData.text as string | undefined;
