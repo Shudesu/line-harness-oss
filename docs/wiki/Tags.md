@@ -114,7 +114,7 @@ curl -X POST .../api/scenarios/SCENARIO_UUID/steps \
 {
   "name": "VIP自動リッチメニュー切替",
   "trigger_event": "tag_change",
-  "conditions": { "tag_id": "VIP_TAG_UUID" },
+  "conditions": { "tag_id": "VIP_TAG_UUID", "tag_action": "add" },
   "actions": [
     { "type": "switch_rich_menu", "params": { "richMenuId": "richmenu-vip-xxx" } }
   ]

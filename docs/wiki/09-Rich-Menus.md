@@ -102,7 +102,7 @@ L Harnessのオートメーション機能（14-Automation.md参照）と連携�
 ```json
 {
   "eventType": "tag_change",
-  "conditions": { "tag_id": "vip-tag-uuid" },
+  "conditions": { "tag_id": "vip-tag-uuid", "tag_action": "add" },
   "actions": [
     { "type": "switch_rich_menu", "params": { "richMenuId": "richmenu-xxx" } }
   ]
@@ -345,7 +345,7 @@ curl -X POST ".../api/automations" \
   -d '{
     "name": "VIPメニュー切替",
     "eventType": "tag_change",
-    "conditions": { "tag_id": "VIP_TAG_ID" },
+    "conditions": { "tag_id": "VIP_TAG_ID", "tag_action": "add" },
     "actions": [
       { "type": "switch_rich_menu", "params": { "richMenuId": "richmenu-vip-xxx" } }
     ]

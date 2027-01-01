@@ -228,6 +228,46 @@ describe('tag automation side effects with real SQLite and mocked LINE transport
     } finally { s.sqlite.close(); }
   });
 
+  it.each([
+    { name: 'no tag_action, as before', conditions: { tag_id: 'tag-a' }, added: 1, removed: 1 },
+    { name: 'add', conditions: { tag_id: 'tag-a', tag_action: 'add' }, added: 1, removed: 0 },
+    { name: 'remove', conditions: { tag_id: 'tag-a', tag_action: 'remove' }, added: 0, removed: 1 },
+    { name: 'add for any tag', conditions: { tag_action: 'add' }, added: 1, removed: 0 },
+    { name: 'add for another tag', conditions: { tag_id: 'tag-b', tag_action: 'add' }, added: 0, removed: 0 },
+    { name: 'an unknown value', conditions: { tag_id: 'tag-a', tag_action: 'added' }, added: 0, removed: 0 },
+  ])('sends a tag_change message by tag_action: $name', async ({ conditions, added, removed }) => {
+    const s = setup();
+    try {
+      s.automation('message-a', 'tag_change', 'a', conditions, [
+        { type: 'send_message', params: { content: 'Synthetic message' } },
+      ]);
+      const env = { DB: s.db, LINE_CHANNEL_ACCESS_TOKEN: 'wrong-synthetic-default' };
+      const add = await s.app.request('/api/friends/friend-a/tags', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tagId: 'tag-a' }),
+      }, env);
+      expect(add.status).toBe(201);
+      expect(s.requests).toHaveLength(added);
+      const remove = await s.app.request('/api/friends/friend-a/tags/tag-a', { method: 'DELETE' }, env);
+      expect(remove.status).toBe(200);
+      expect(s.requests).toHaveLength(added + removed);
+      expect(s.sqlite.prepare('SELECT COUNT(*) n FROM automation_logs').get()).toEqual({ n: added + removed });
+    } finally { s.sqlite.close(); }
+  });
+
+  it('runs a tag_action automation for a tag that another automation adds', async () => {
+    const s = setup();
+    try {
+      for (const action of ['add', 'remove']) {
+        s.automation(`menu-${action}`, 'tag_change', 'a', { tag_id: 'tag-a', tag_action: action }, [
+          { type: 'switch_rich_menu', params: { richMenuId: `synthetic-menu-${action}` } },
+        ]);
+      }
+      await attachTagAndFireSideEffects(s.db, 'friend-a', 'tag-a');
+      expect(s.requests).toHaveLength(1);
+      expect(s.requests[0].path).toContain('synthetic-menu-add');
+    } finally { s.sqlite.close(); }
+  });
+
   it('bounds an add/remove/add cycle to one tag effect, one enrollment and one menu action', async () => {
     const s = setup();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
